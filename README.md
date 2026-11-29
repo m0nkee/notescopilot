@@ -9,7 +9,7 @@
 
 Apple 备忘录与其他 Mac 应用里的原生写作工具，可连接自己的云端或本地模型。
 
-[下载 v2.13.0 · Apple Silicon](https://github.com/m0nkee/notescopilot/releases/download/v2.13.0/NotesCopilot-2.13.0-arm64.dmg) · [发布说明与 SHA-256](https://github.com/m0nkee/notescopilot/releases/tag/v2.13.0) · [English](README.en.md)
+[下载 v2.14.0 · Apple Silicon](https://github.com/m0nkee/notescopilot/releases/download/v2.14.0/NotesCopilot-2.14.0-arm64.dmg) · [发布说明与 SHA-256](https://github.com/m0nkee/notescopilot/releases/tag/v2.14.0) · [English](README.en.md)
 
 </div>
 

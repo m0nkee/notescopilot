@@ -9,7 +9,7 @@
 
 A native writing tool for Apple Notes and other Mac apps. Connect your own cloud or local model.
 
-[Download v2.13.0 for Apple silicon](https://github.com/m0nkee/notescopilot/releases/download/v2.13.0/NotesCopilot-2.13.0-arm64.dmg) · [Release notes and SHA-256](https://github.com/m0nkee/notescopilot/releases/tag/v2.13.0) · [简体中文](README.md)
+[Download v2.14.0 for Apple silicon](https://github.com/m0nkee/notescopilot/releases/download/v2.14.0/NotesCopilot-2.14.0-arm64.dmg) · [Release notes and SHA-256](https://github.com/m0nkee/notescopilot/releases/tag/v2.14.0) · [简体中文](README.md)
 
 </div>
 
