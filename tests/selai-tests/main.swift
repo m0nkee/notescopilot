@@ -55,6 +55,12 @@ do {
     let bounded = ExplainReference.nearby(left: String(repeating: emoji, count: 301), right: String(repeating: emoji, count: 301))
     check(bounded.before == String(repeating: emoji, count: 150) && bounded.after == bounded.before,
           "300 user-perceived characters without splitting scalars or joined emoji")
+    check(!ExplainCapture.allowsNearby(appID: "com.stablyai.orca", editable: false, editorClasses: ["ProseMirror"])
+          && !ExplainCapture.allowsNearby(appID: "com.stablyai.orca", editable: true, editorClasses: ["history"])
+          && !ExplainCapture.allowsNearby(appID: "com.stablyai.orca", editable: true, editorClasses: nil),
+          "Orca read-only transcripts and unknown editors cannot supply nearby messages")
+    check(ExplainCapture.allowsNearby(appID: "com.stablyai.orca", editable: true, editorClasses: ["ProseMirror"]),
+          "Orca requires a verified editable composer before taking either sentence")
     let isolated = ExplainReference.nearby(left: "another message\n", right: "\r\nanother message")
     check(isolated.fields.isEmpty, "no neighboring paragraph or message")
     check(candidate.verified(against: .init(application:"Notes",title:"different",before:"new",after:"fixture-suffix"))

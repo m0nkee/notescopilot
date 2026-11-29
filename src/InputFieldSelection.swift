@@ -405,7 +405,7 @@ enum InputFieldBridge {
         return [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole].contains(role)
     }
 
-    private static func isWritable(_ element: AXUIElement) -> Bool {
+    static func isWritable(_ element: AXUIElement) -> Bool {
         // WebKit advertises writable AXSelectedText even for readonly HTML inputs.
         AXText.attribute(element, kAXEnabledAttribute) as? Bool != false &&
             (AXText.isSettable(element, kAXValueAttribute) ||

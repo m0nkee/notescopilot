@@ -80,6 +80,13 @@ struct ExplainCapture {
 
     func verified() -> ExplainReference { original.verified(against: read()) }
 
+    // Orca also renders conversation history in its web view. An arbitrary
+    // text area is insufficient evidence that it holds a single draft.
+    nonisolated static func allowsNearby(appID: String?, editable: Bool, editorClasses: [String]?) -> Bool {
+        guard appID == "com.stablyai.orca" else { return true }
+        return editable && editorClasses?.contains("ProseMirror") == true
+    }
+
     static func capture(app: NSRunningApplication, window: AXUIElement, anchor: TextSelectionAnchor,
                         selected: String, noteID: String? = nil, notes: NotesBridge = .shared) -> Self? {
         guard !IsSecureEventInputEnabled(), !AXText.isProtected(anchor.element), !app.isTerminated,
@@ -100,6 +107,11 @@ struct ExplainCapture {
         let document = documentIdentity()
         let field = [kAXTextFieldRole, kAXTextAreaRole].contains(AXText.attribute(element, kAXRoleAttribute) as? String ?? "")
         let appOnly = ExplainReference(application: name)
+        func nearbyAllowed() -> Bool {
+            guard id == "com.stablyai.orca", case .input(let host) = anchor.source else { return true }
+            return allowsNearby(appID: id, editable: host.editable && InputFieldBridge.isWritable(element),
+                                editorClasses: AXText.attribute(element, "AXDOMClassList") as? [String])
+        }
         func bound() -> Bool {
             guard !app.isTerminated, !IsSecureEventInputEnabled(),
                   let front = NSWorkspace.shared.frontmostApplication?.processIdentifier,
@@ -134,9 +146,10 @@ struct ExplainCapture {
                     reference.title = title
                 }
             }
-            if field && (isNotes || page != nil), case .characters(let range) = anchor.extent,
+            if field && (isNotes || page != nil), nearbyAllowed(), case .characters(let range) = anchor.extent,
                let length = (AXText.attribute(element, kAXNumberOfCharactersAttribute) as? NSNumber)?.intValue,
                range.location >= 0, range.length > 0, range.location <= length, range.length <= length - range.location,
+               substring(element, range.location, range.length)?.utf16.elementsEqual(selected.utf16) == true,
                !selected.contains(where: \.isNewline) {
                 let end = range.location + range.length
                 let width = 1200 // UTF-16 units, bounded even for a very long paragraph
