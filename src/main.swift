@@ -80,9 +80,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.presentUpdateResult(userInitiated: userInitiated)
         }
         NSApp.servicesProvider = SelectionAIPanel.shared
-        if notification.userInfo?[NSApplication.launchIsDefaultUserInfoKey] as? Bool ?? true {
+        let ordinaryLaunch = notification.userInfo?[NSApplication.launchIsDefaultUserInfoKey] as? Bool ?? true
+        if ordinaryLaunch || (startBackgroundServices && UpdateInstaller.isUpdateRestartLaunch) {
             if startBackgroundServices { NSUpdateDynamicServices() }
-            showPrimaryWindow()
+            if AppUpdater.shared.installationStatusMessage.isEmpty {
+                showPrimaryWindow()
+            } else {
+                presentSettings(at: .general)
+            }
         } else if startBackgroundServices {
             if SelectionScope.allowsGlobalSelection() {
                 KeywordListener.shared.startIfNeeded()
@@ -100,6 +105,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         recordStartupState("启动完成")
+        if startBackgroundServices { UpdateInstaller.acknowledgeStartup() }
         // Status-bar window geometry settles after the launch callback returns.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
             self?.recordStartupState("启动界面就绪")
@@ -277,7 +283,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add(L10n.text("Note Library…"), #selector(showLibrary), "l", target: self)
         add(L10n.text("Settings…"), #selector(showSettings), ",", target: self)
         add(L10n.text("Check for Updates…"), #selector(checkForUpdates), target: self)
-        let updateItem = NSMenuItem(title: L10n.text("Update Available"), action: #selector(openUpdateDownload), keyEquivalent: "")
+        let updateItem = NSMenuItem(title: L10n.text("Download and Restart"), action: #selector(performUpdateAction), keyEquivalent: "")
         updateItem.target = self
         updateItem.isHidden = true
         menu.addItem(updateItem)
@@ -313,48 +319,76 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func checkForUpdates() {
+        if AppUpdater.shared.isUpdating {
+            presentSettings(at: .general)
+            return
+        }
         Task { await AppUpdater.shared.check() }
     }
 
-    @objc func openUpdateDownload() {
+    @objc private func performUpdateAction() {
         let updater = AppUpdater.shared
         if updater.isDownloading {
             updater.cancelDownload()
             return
         }
-        Task { @MainActor in
-            guard let fileURL = await AppUpdater.shared.download() else { return }
-            NSWorkspace.shared.activateFileViewerSelecting([fileURL])
-        }
+        presentSettings(at: .general)
+        guard !updater.isUpdating else { return }
+        Task { await updater.downloadAndRestart() }
     }
 
     private func refreshUpdateMenu() {
-        let release = AppUpdater.shared.availableRelease
-        updateMenuItem?.isHidden = release == nil
-        updateMenuItem?.title = AppUpdater.shared.isDownloading
-            ? L10n.format("Cancel Download v%@…", release?.version ?? "")
-            : L10n.format("Download Update v%@…", release?.version ?? "")
+        let updater = AppUpdater.shared
+        let release = updater.availableRelease
+        updateMenuItem?.isHidden = release == nil && !updater.isUpdating && updater.installationStatusMessage.isEmpty
+        if updater.isDownloading {
+            updateMenuItem?.title = release.map { L10n.format("Cancel Download v%@…", $0.version) }
+                ?? L10n.text("Cancel Download")
+            updateMenuItem?.action = #selector(performUpdateAction)
+        } else if updater.isInstalling {
+            updateMenuItem?.title = L10n.text("Preparing Installation…")
+            updateMenuItem?.action = nil
+        } else if updater.manualInstallationURL != nil {
+            updateMenuItem?.title = L10n.text("Manual Update…")
+            updateMenuItem?.action = #selector(openUpdateSettings)
+        } else if !updater.installationStatusMessage.isEmpty {
+            updateMenuItem?.title = L10n.text("View Update")
+            updateMenuItem?.action = #selector(openUpdateSettings)
+        } else {
+            updateMenuItem?.title = release.map { L10n.format("Download v%@ and Restart…", $0.version) }
+                ?? L10n.text("Download and Restart")
+            updateMenuItem?.action = #selector(performUpdateAction)
+        }
+    }
+
+    @objc private func openUpdateSettings() {
+        presentSettings(at: .general)
     }
 
     private func presentUpdateResult(userInitiated: Bool) {
         let updater = AppUpdater.shared
         refreshUpdateMenu()
-        guard userInitiated || updater.shouldRemind() else { return }
+        guard !updater.isUpdating,
+              userInitiated || (updater.installationStatusMessage.isEmpty && updater.shouldRemind()) else { return }
+        if !updater.installationStatusMessage.isEmpty {
+            presentSettings(at: .general)
+            return
+        }
         let alert = NSAlert()
         if updater.status == .available, let release = updater.availableRelease {
             alert.messageText = L10n.format("NotesCopilot v%@ Is Available", release.version)
             var informativeText = L10n.format(
-                "Current version: v%@\nDownload the update for the latest features and fixes. NotesCopilot verifies the DMG with SHA-256, saves it in Downloads, and reveals it in Finder. Drag the app into Applications to replace the previous version.\nIf macOS cannot verify the app, click Done, then Open Anyway in System Settings → Privacy & Security.",
+                "Current version: v%@\nNotesCopilot verifies the update before installing it and restarting. You can cancel while it downloads. If this installation needs a manual update, open the DMG from Settings.",
                 updater.currentVersion)
             if let notes = release.alertNotes {
                 informativeText += L10n.format("\n\nRelease Notes\n%@", notes)
             }
             alert.informativeText = informativeText
-            alert.addButton(withTitle: L10n.text("Download"))
+            alert.addButton(withTitle: L10n.text("Download and Restart"))
             alert.addButton(withTitle: L10n.text("Remind Later"))
             updater.markReminded()
             NSApp.activate(ignoringOtherApps: true)
-            if alert.runModal() == .alertFirstButtonReturn { openUpdateDownload() }
+            if alert.runModal() == .alertFirstButtonReturn { performUpdateAction() }
         } else {
             alert.messageText = updater.status == .current ? L10n.text("You're Up to Date") : L10n.text("Update Check Failed")
             alert.informativeText = updater.statusMessage
@@ -438,6 +472,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: 设置窗口
 
     @objc func showSettings() {
+        presentSettings()
+    }
+
+    private func presentSettings(at page: SettingsPage? = nil) {
         startRegularFeaturesIfNeeded()
         // The floating AI panel would otherwise cover the normal settings window.
         panel?.orderOut(nil)
@@ -447,7 +485,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                              backing: .buffered, defer: false)
             w.title = L10n.text("NotesCopilot Settings")
             w.isReleasedWhenClosed = false
-            w.contentView = NSHostingView(rootView: SettingsView(discoverLocalModels: startBackgroundServices))
+            w.contentView = NSHostingView(rootView: SettingsView(
+                discoverLocalModels: startBackgroundServices, initialPage: page ?? .model))
             w.center()
             // 双屏优先落在主屏（原点屏）；副屏 AX 窗口元素偶发不可用，取证/自动化也更稳
             if let primary = NSScreen.screens.first(where: { $0.frame.origin == .zero }),
@@ -459,6 +498,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             settingsWindow = w
         }
         if let window = settingsWindow { present(window) }
+        if page == .general {
+            NotificationCenter.default.post(name: SettingsView.showUpdatesNotification, object: nil)
+        }
     }
 
     @objc func openAXSettings() {
@@ -570,6 +612,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 // MARK: - 入口
 
 #if NC_APP && !NC_APP_TEST
+if let result = UpdateInstaller.handleHelperInvocation() { exit(result) }
 let app = NSApplication.shared
 let delegate = MainActor.assumeIsolated { AppDelegate() }
 app.delegate = delegate

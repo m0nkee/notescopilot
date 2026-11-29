@@ -32,7 +32,7 @@ if [ "$#" -gt 0 ]; then SUITES=("$@"); fi
 for suite in "${SUITES[@]}"; do
   case "$suite" in
     update-tests)
-      run_suite "$suite" tests/update-tests/main.swift src/AppUpdater.swift ;;
+      run_suite "$suite" tests/update-tests/main.swift src/AppUpdater.swift src/UpdateInstaller.swift ;;
     selai-tests|writeback-tests)
       run_suite "$suite" "tests/$suite/main.swift" src/SelectionAI.swift src/SelectionToolsView.swift "${COMMON_SOURCES[@]}" ;;
     slashgroup-tests|template-tests|urltitle-tests|template-runner-tests|chat-tests)

@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import Combine
 
 private final class UpdateProtocol: URLProtocol {
     private static let lock = NSLock()
@@ -90,6 +91,16 @@ private func runTests() async {
     for invalid in ["", "2..1", "2.7.0-beta.1", "2.7.0+build", "-1.0.0", "v", "2.7.0/evil", "2.7.0.1"] {
         check(ReleaseVersion(invalid) == nil, "拒绝非正式或异常版本：\(invalid)")
     }
+    check(UpdateInstaller.permitsParent(path: "/Applications", mode: 0o775, owner: 0, group: 80, currentUID: 501),
+          "标准 /Applications 的 root:admin 0775 允许继续检查实际写权限")
+    check(!UpdateInstaller.permitsParent(path: "/Applications", mode: 0o777, owner: 0, group: 80, currentUID: 501)
+          && !UpdateInstaller.permitsParent(path: "/Applications", mode: 0o775, owner: 0, group: 20, currentUID: 501)
+          && !UpdateInstaller.permitsParent(path: "/Applications", mode: 0o775, owner: 501, group: 80, currentUID: 501),
+          "系统应用目录例外要求 root、admin 且非全员可写")
+    check(!UpdateInstaller.permitsParent(path: "/Applications/Other", mode: 0o775, owner: 0, group: 80, currentUID: 501)
+          && !UpdateInstaller.permitsParent(path: "/applications", mode: 0o775, owner: 0, group: 80, currentUID: 501)
+          && UpdateInstaller.permitsParent(path: "/private/tmp/fixture", mode: 0o700, owner: 501, group: 20, currentUID: 501),
+          "其他目录沿用私有写权限规则")
 
     let suite = "nc.update-tests." + UUID().uuidString
     let defaults = UserDefaults(suiteName: suite)!
@@ -102,9 +113,12 @@ private func runTests() async {
         .appendingPathComponent("notescopilot-update-downloads-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: downloadDirectory) }
     var date = Date(timeIntervalSince1970: 1_800_000_000)
-    func make(_ version: String = "2.6.1") -> AppUpdater {
+    func make(_ version: String = "2.6.1",
+              installer: ((URL, String, String) async throws -> Void)? = nil,
+              terminate: @escaping () -> Void = {}) -> AppUpdater {
         AppUpdater(currentVersion: version, defaults: defaults, session: session,
-                   downloadDirectory: downloadDirectory, now: { date })
+                   downloadDirectory: downloadDirectory, now: { date },
+                   installUpdate: installer, terminateForUpdate: terminate)
     }
     func reset() { defaults.removePersistentDomain(forName: suite) }
 
@@ -184,11 +198,28 @@ private func runTests() async {
           && updater.downloadStatusMessage.contains("已取消下载")
           && !FileManager.default.fileExists(atPath: downloadDirectory.appendingPathComponent("NotesCopilot-2.7.0-arm64.dmg").path),
           "取消下载会停止写入并清理临时文件")
+    var installationStarted = false
+    var cancelledAfterVerification = false
+    let lateCancellation = make(installer: { _, _, _ in installationStarted = true })
+    UpdateProtocol.fixture(release(digest: "sha256:\(sha256("SYNTHETIC-DMG"))"))
+    await lateCancellation.check()
+    let downloadedPath = downloadDirectory.appendingPathComponent("NotesCopilot-2.7.0-arm64.dmg").path
+    let progressObserver = lateCancellation.$downloadState.sink { state in
+        guard state == .downloading(1) else { return }
+        cancelledAfterVerification = FileManager.default.fileExists(atPath: downloadedPath)
+        lateCancellation.cancelDownload()
+    }
+    UpdateProtocol.fixture("SYNTHETIC-DMG")
+    await lateCancellation.downloadAndRestart()
+    progressObserver.cancel()
+    check(cancelledAfterVerification && lateCancellation.downloadState == .cancelled && !installationStarted,
+          "校验完成后仍可取消尚未启动的安装")
     check(updater.shouldRemind(), "首次发现新版本需要提醒")
     updater.markReminded()
     check(!updater.shouldRemind(), "同一天不重复弹出提醒")
+    let requestCountAfterCancellation = UpdateProtocol.captured.count
     await updater.checkIfNeeded()
-    check(UpdateProtocol.captured.count == 1, "一天内不重复自动请求")
+    check(UpdateProtocol.captured.count == requestCountAfterCancellation, "一天内不重复自动请求")
     let restored = make()
     check(restored.availableRelease?.tag == updater.availableRelease?.tag && !restored.shouldRemind(),
           "重新启动保留新版本入口和提醒间隔")
@@ -207,9 +238,9 @@ private func runTests() async {
     date = date.addingTimeInterval(AppUpdater.checkInterval)
     check(restored.shouldRemind(), "稍后提醒满一天后可再次提示")
     await updater.checkIfNeeded()
-    check(UpdateProtocol.captured.count == 2, "常驻应用满一天后重新检查")
+    check(UpdateProtocol.captured.count == requestCountAfterCancellation + 1, "常驻应用满一天后重新检查")
     await updater.check()
-    check(UpdateProtocol.captured.count == 3 && completions.last == true, "手动检查绕过每日限制")
+    check(UpdateProtocol.captured.count == requestCountAfterCancellation + 2 && completions.last == true, "手动检查绕过每日限制")
 
     UpdateProtocol.fixture(release("v2.6.1"))
     await updater.check()
@@ -278,6 +309,50 @@ private func runTests() async {
     let unknownVersion = make("")
     await unknownVersion.check()
     check(UpdateProtocol.captured.isEmpty && unknownVersion.statusMessage.contains("当前版本"), "缺少本地版本时不误判最新版本")
+
+    reset()
+    var installations: [(URL, String, String)] = []
+    var terminations = 0
+    let checksum = sha256("VERIFIED-UPDATE")
+    let explicit = make(installer: { url, digest, version in
+        installations.append((url, digest, version))
+    }, terminate: { terminations += 1 })
+    UpdateProtocol.fixture(release(digest: "sha256:\(checksum)").replacingOccurrences(
+        of: "https://github.com/m0nkee/notescopilot/releases/download/", with: "https://evil.example/"))
+    await explicit.checkIfNeeded()
+    check(installations.isEmpty && terminations == 0 && UpdateProtocol.captured.count == 1,
+          "自动检查从不安装、下载或退出")
+    UpdateProtocol.fixture("VERIFIED-UPDATE")
+    await explicit.downloadAndRestart()
+    let installation = installations.first
+    check(installations.count == 1 && installation?.0.lastPathComponent == "NotesCopilot-2.7.0-arm64.dmg"
+          && installation?.1 == checksum && installation?.2 == "2.7.0"
+          && UpdateProtocol.captured.first?.url?.host == "github.com"
+          && explicit.isInstalling && terminations == 1,
+          "明确选择后才下载固定仓库的包，将版本和摘要交给安装器，再退出")
+    await explicit.downloadAndRestart()
+    check(installations.count == 1 && terminations == 1, "安装启动后忽略重复点击")
+
+    for (failure, allowsManual) in [(UpdateInstaller.Failure.unsupportedLocation, true), (.untrustedPackage, false)] {
+        let rejected = make(installer: { _, _, _ in throw failure },
+                            terminate: { terminations += 1 })
+        UpdateProtocol.fixture(release(digest: "sha256:\(checksum)"))
+        await rejected.check()
+        UpdateProtocol.fixture("VERIFIED-UPDATE")
+        await rejected.downloadAndRestart()
+        check(!rejected.isUpdating && !rejected.installationStatusMessage.isEmpty && terminations == 1
+              && (rejected.manualInstallationURL != nil) == allowsManual,
+              "安装拒绝后保持运行，只在包已验证且安装位置不支持时提供 DMG")
+    }
+
+    let corruptInstall = make(installer: { _, _, _ in installations.append((downloadDirectory, "", "")) },
+                              terminate: { terminations += 1 })
+    UpdateProtocol.fixture(release(digest: "sha256:\(checksum)"))
+    await corruptInstall.check()
+    UpdateProtocol.fixture("CORRUPTED-DMG")
+    await corruptInstall.downloadAndRestart()
+    check(installations.count == 1 && terminations == 1 && corruptInstall.manualInstallationURL == nil
+          && !corruptInstall.isUpdating, "摘要不匹配时不启动安装器且不提供手动安装")
 
     print("update-tests: \(passed) passed, \(failed) failed")
     exit(failed == 0 ? 0 : 1)

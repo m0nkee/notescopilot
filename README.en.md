@@ -9,7 +9,7 @@
 
 A native writing tool for Apple Notes and other Mac apps. Connect your own cloud or local model.
 
-[Download v2.12.0 for Apple silicon](https://github.com/m0nkee/notescopilot/releases/download/v2.12.0/NotesCopilot-2.12.0-arm64.dmg) · [Release notes and SHA-256](https://github.com/m0nkee/notescopilot/releases/tag/v2.12.0) · [简体中文](README.md)
+[Download v2.13.0 for Apple silicon](https://github.com/m0nkee/notescopilot/releases/download/v2.13.0/NotesCopilot-2.13.0-arm64.dmg) · [Release notes and SHA-256](https://github.com/m0nkee/notescopilot/releases/tag/v2.13.0) · [简体中文](README.md)
 
 </div>
 
@@ -43,7 +43,11 @@ A native writing tool for Apple Notes and other Mac apps. Connect your own cloud
 2. Choose a model provider in Settings, enter credentials if required, and click **Save Profiles**. Supported providers include DeepSeek, Kimi, Qwen, OpenAI, OpenRouter, SiliconFlow, and custom OpenAI-compatible endpoints. You can also connect to local Ollama, LM Studio, llama.cpp, and vLLM services.
 3. Enable NotesCopilot in **System Settings → Privacy & Security → Accessibility** so it can read selections and respond to the shortcut. Select a sentence in the body of an Apple Notes note and try `M`, `M`, `T`.
 
-The menu bar provides access to the AI panel, library, and settings. In **Settings → General & Diagnostics**, test the model connection, check permissions, and choose English, Simplified Chinese, or Follow System. **Check for Updates…** in the menu bar can download a new DMG. The app verifies its SHA-256 checksum and reveals it in Finder. Automatic checks run daily by default.
+The menu bar provides access to the AI panel, library, and settings. In **Settings → General & Diagnostics**, test the model connection, check permissions, and choose English, Simplified Chinese, or Follow System.
+
+**In-app updates.** Starting with v2.13.0, choose **Download and Restart** from the menu bar, the update reminder, or **Settings → General & Diagnostics → Updates**. You can cancel during the download. NotesCopilot verifies the DMG’s SHA-256 checksum, the app version, and its code signature, then replaces the installed copy and starts the new version. It keeps the old copy until the new one starts successfully. If the installation location or permissions require a manual update, use Settings to find the downloaded DMG or visit the releases page. Automatic checks run daily by default. Installation starts when you choose it.
+
+When upgrading from v2.12.0 or earlier, download the DMG using the existing update flow, quit NotesCopilot, then drag the new copy into Applications to replace the old one.
 
 ## Apple Notes and menu bar features
 
@@ -83,6 +87,8 @@ NC_TEST_INPUT_FIELDS=1 NC_TEST_SYSTEM_SERVICE=1 scripts/check-startup.sh
 NC_BUILD_OUTPUT=build/release/NotesCopilot.app ./build.sh
 scripts/package-dmg.sh
 ```
+
+With an Apple-issued code signing identity, run `scripts/check-update-install.sh` to test installation, restart, and rollback in an isolated directory.
 
 [Architecture (Chinese)](docs/ARCHITECTURE.md) · [Validation (Chinese)](docs/VALIDATION.md) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE)
 

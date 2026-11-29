@@ -164,7 +164,7 @@
 "Created ↑" = "创建时间 ↑";
 "Created ↓" = "创建时间 ↓";
 "Current version: v%@" = "当前版本：v%@";
-"Current version: v%@\nDownload the update for the latest features and fixes. NotesCopilot verifies the DMG with SHA-256, saves it in Downloads, and reveals it in Finder. Drag the app into Applications to replace the previous version.\nIf macOS cannot verify the app, click Done, then Open Anyway in System Settings → Privacy & Security." = "当前版本：v%@\n建议更新以获取最新功能和修复。\n点击「直接下载」后，DMG 会先校验 SHA-256，再下载到「下载」文件夹并在 Finder 中显示。安装时拖入「Applications」替换旧版本。\n若 macOS 提示无法验证应用，先点「完成」，再到「系统设置 → 隐私与安全性」点「仍要打开」。";
+"Current version: v%@\nNotesCopilot verifies the update before installing it and restarting. You can cancel while it downloads. If this installation needs a manual update, open the DMG from Settings." = "当前版本：v%@\nNotesCopilot 会先验证更新，再安装并重启。下载期间可取消。需要手动安装时，可从设置打开 DMG 所在位置。";
 "Custom AI Commands" = "自定义 AI 命令";
 "Custom AI · %@" = "自定义 AI · %@";
 "Custom Instruction" = "自定义指令";
@@ -186,12 +186,11 @@
 "Describe the change you want…" = "描述想做的修改…";
 "Discard Result" = "丢弃结果";
 "Display Mode" = "显示方式";
-"Download" = "直接下载";
+"Download and Restart" = "下载并重启";
 "Download canceled. You can try again later." = "已取消下载，可稍后重新下载。";
-"Download Update v%@…" = "下载新版本 v%@…";
-"Download v%@" = "直接下载 v%@";
+"Download v%@ and Restart…" = "下载 v%@ 并重启…";
 "Downloaded: %@" = "已下载：%@";
-"Downloading v%@%@. The download will appear in Finder when complete." = "正在下载 v%@%@，完成后会在 Finder 中显示。";
+"Downloading v%@%@…" = "正在下载 v%@%@…";
 "e.g. deepseek-chat or gemma4:latest" = "如 deepseek-chat / gemma4:latest";
 "Edit" = "编辑";
 "Edit AI Result" = "编辑 AI 结果";
@@ -360,6 +359,10 @@
 "Open NotesCopilot when you log in" = "登录时启动 NotesCopilot";
 "Open Panel (⇧⌘Space)" = "打开面板（全局快捷键 ⇧⌘Space）";
 "Open Releases" = "打开发布页";
+"Manual Update…" = "手动安装更新…";
+"Preparing Installation…" = "正在准备安装…";
+"Preparing the verified update…" = "正在准备已验证的更新…";
+"Quit NotesCopilot, open the DMG, then drag NotesCopilot to Applications to replace the installed copy." = "退出 NotesCopilot，打开 DMG，再将 NotesCopilot 拖入「应用程序」替换已安装的版本。";
 "Open Settings" = "打开设置";
 "Operation canceled." = "操作已取消。";
 "Original" = "原文";
@@ -458,6 +461,7 @@
 "Shorten" = "精简";
 "Show Changes" = "差异";
 "Show the command menu when you type / in a note" = "在 Notes 正文键入 / 显示命令菜单";
+"Show DMG in Finder" = "在 Finder 中显示 DMG";
 "Show writing tools when text is selected" = "选中文字时显示写作工具";
 "SiliconFlow" = "硅基流动";
 "Slash command: /command-name" = "斜杠命令：/命令名";
@@ -512,7 +516,15 @@
 "The command was canceled because its range is invalid." = "原命令范围无效，已取消执行。";
 "The command was canceled because its text wasn't fully removed or the original note changed." = "命令删除未完成或原笔记已变化，已取消执行。";
 "The default omits reasoning_effort. Choosing Minimal, Low, Medium, or High sends that value with each request. Availability depends on the model and provider." = "默认不发送 reasoning_effort；选择 Minimal／Low／Medium／High 后随请求发送。是否支持及可用档位以模型和服务商为准。";
-"The DMG is verified with SHA-256, saved to Downloads, and revealed in Finder. Drag the app into Applications to replace the previous version. If macOS cannot verify the app, click Done, then Open Anyway in System Settings → Privacy & Security." = "DMG 会先校验 SHA-256，下载到「下载」文件夹并在 Finder 中显示。安装时拖入「Applications」替换旧版本。若 macOS 提示无法验证应用，先点「完成」，再到「系统设置 → 隐私与安全性」点「仍要打开」。";
+"The app is ready to restart and install the update." = "已准备就绪，即将重启并安装更新。";
+"The downloaded DMG is not a valid NotesCopilot update." = "下载的 DMG 无法通过 NotesCopilot 更新验证。";
+"The update could not be prepared. Use the releases page to update manually." = "无法准备更新。请从发布页手动更新。";
+"The update package doesn’t match the expected app or version." = "更新包中的应用或版本与预期不符。";
+"The update package couldn’t be verified with the NotesCopilot signing identity." = "无法使用 NotesCopilot 的签名身份验证更新包。";
+"NotesCopilot can’t update itself from this location. Install the downloaded update manually." = "NotesCopilot 无法在当前位置自动更新。请手动安装已经下载的更新。";
+"Couldn’t prepare the update. Install the downloaded update manually." = "无法准备更新。请手动安装已经下载的更新。";
+"Couldn’t start the installer. Install the downloaded update manually." = "无法启动安装程序。请手动安装已经下载的更新。";
+"The update couldn’t start. The previous version is still installed. You can install the update manually." = "更新未能启动，旧版本仍可使用。你可以手动安装更新。";
 "The download failed verification and the incomplete DMG was deleted. Try again or visit the releases page." = "下载文件校验失败，已删除不完整的 DMG。请重试或前往发布页。";
 "The download was stopped because the release is missing a SHA-256 checksum. Check the releases page." = "发布包缺少 SHA-256 校验信息，已停止下载。请前往发布页确认。";
 "The image couldn't be read or is still over 10 MB after compression. Try a smaller image." = "图片无法读取或压缩后仍超过 10 MB，请换用较小图片";
@@ -567,7 +579,6 @@
 "Undo" = "撤销";
 "Unsaved changes" = "未保存的更改";
 "Untitled" = "无标题";
-"Update Available" = "有新版本可下载";
 "Update Check Failed" = "检查更新失败";
 "Updates" = "版本更新";
 "Use \\{{ for literal braces. Unknown variables are preserved. {{ai:}} uses your active model profile. Select text in Notes first if the template needs context." = "提示：\\{{ 可输出字面 {{；未知变量原样保留；{{ai:}} 走当前生效配置，需笔记上下文时先在 Notes 选中文字再触发。";
@@ -576,6 +587,7 @@
 "Use {{variable}} in template content." = "在模板内容里用 {{变量}} 引用；ProNotes 只有静态插入，这里是动态模板";
 "View Permissions" = "查看权限";
 "View Text" = "查看文本";
+"View Update" = "查看更新";
 "Window" = "窗口";
 "Working…" = "正在处理…";
 "Writing task" = "写作任务";

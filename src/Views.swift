@@ -906,6 +906,8 @@ enum SettingsPage: String, CaseIterable, Identifiable {
 }
 
 struct SettingsView: View {
+    static let showUpdatesNotification = Notification.Name("nc.showUpdates")
+
     @ObservedObject private var updater: AppUpdater
     @ObservedObject private var localization = L10n.shared
     private let discoverLocalModels: Bool
@@ -992,6 +994,9 @@ struct SettingsView: View {
         }
         .frame(minWidth: 900, minHeight: 620)
         .environment(\.locale, localization.locale)
+        .onReceive(NotificationCenter.default.publisher(for: Self.showUpdatesNotification)) { _ in
+            page = .general
+        }
         .onReceive(NotificationCenter.default.publisher(for: .init("nc.kwStatus")).receive(on: DispatchQueue.main)) { n in
             kwStatus = n.object as? KeywordListener.Status
             refreshPermissionStatus()
@@ -1138,54 +1143,22 @@ struct SettingsView: View {
             }
             .buttonStyle(.borderless)
             .font(.caption)
-            .disabled(updater.isChecking)
+            .disabled(updater.isChecking || updater.isUpdating)
             .accessibilityIdentifier("settings.checkForUpdates")
             .padding(.horizontal, 14)
             .padding(.bottom, 8)
-            if let release = updater.availableRelease {
-                if updater.isDownloading {
-                    Button(L10n.text("Cancel Download")) { updater.cancelDownload() }
-                        .buttonStyle(.borderless)
-                        .font(.caption2)
-                        .padding(.horizontal, 14)
-                        .padding(.bottom, 4)
-                    if let progress = updater.downloadProgress {
-                        ProgressView(value: progress)
-                            .padding(.horizontal, 14)
-                            .padding(.bottom, 4)
-                    } else {
-                        ProgressView()
-                            .controlSize(.small)
-                            .padding(.horizontal, 14)
-                            .padding(.bottom, 4)
+            if updater.availableRelease != nil || updater.isUpdating || !updater.installationStatusMessage.isEmpty {
+                Button(updater.isUpdating || !updater.installationStatusMessage.isEmpty
+                       ? L10n.text("View Update") : L10n.text("Download and Restart")) {
+                    page = .general
+                    if !updater.isUpdating && updater.installationStatusMessage.isEmpty {
+                        Task { await updater.downloadAndRestart() }
                     }
-                } else {
-                    Button(L10n.format("Download v%@", release.version)) {
-                        Task { @MainActor in
-                            guard let fileURL = await updater.download() else { return }
-                            NSWorkspace.shared.activateFileViewerSelecting([fileURL])
-                        }
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.caption2)
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 8)
                 }
-                if let notes = release.alertNotes {
-                    Text(notes)
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                        .lineLimit(3)
-                        .padding(.horizontal, 14)
-                        .padding(.bottom, 4)
-                }
-                if !updater.downloadStatusMessage.isEmpty {
-                    Text(updater.downloadStatusMessage)
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                        .padding(.horizontal, 14)
-                        .padding(.bottom, 8)
-                }
+                .buttonStyle(.borderless)
+                .font(.caption)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 8)
             }
             Text("v\(updater.currentVersion.isEmpty ? "-" : updater.currentVersion)")
                 .font(.caption2)
@@ -2210,56 +2183,69 @@ struct SettingsView: View {
                     Button(updater.isChecking ? L10n.text("Checking…") : L10n.text("Check for Updates")) {
                         Task { await updater.check() }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(updater.isChecking)
+                    .disabled(updater.isChecking || updater.isUpdating)
                     .accessibilityIdentifier("settings.updates.check")
                 }
                 Text(updater.statusMessage)
                     .font(.caption)
                     .foregroundColor(updater.availableRelease == nil ? .secondary : .orange)
                     .accessibilityIdentifier("settings.updates.status")
-                if let release = updater.availableRelease {
-                    if updater.isDownloading {
-                        HStack {
-                            Button(L10n.text("Cancel Download")) { updater.cancelDownload() }
+                if updater.isDownloading {
+                    HStack {
+                        if let progress = updater.downloadProgress {
+                            ProgressView(value: progress)
+                                .frame(maxWidth: 180)
+                        } else {
+                            ProgressView()
                                 .controlSize(.small)
-                                .accessibilityIdentifier("settings.updates.cancelDownload")
-                            if let progress = updater.downloadProgress {
-                                ProgressView(value: progress)
-                                    .frame(maxWidth: 180)
-                            } else {
-                                ProgressView()
-                                    .controlSize(.small)
-                            }
                         }
-                    } else {
-                        Button(L10n.format("Download v%@", release.version)) {
-                            Task { @MainActor in
-                                guard let fileURL = await updater.download() else { return }
-                                NSWorkspace.shared.activateFileViewerSelecting([fileURL])
-                            }
+                        Button(L10n.text("Cancel Download")) { updater.cancelDownload() }
+                            .controlSize(.small)
+                            .accessibilityIdentifier("settings.updates.cancelDownload")
+                    }
+                } else if updater.isInstalling {
+                    ProgressView(L10n.text("Preparing Installation…"))
+                        .controlSize(.small)
+                } else {
+                    if let fileURL = updater.manualInstallationURL {
+                        Button(L10n.text("Show DMG in Finder")) {
+                            NSWorkspace.shared.activateFileViewerSelecting([fileURL])
                         }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .accessibilityIdentifier("settings.updates.manualInstall")
+                        Text(L10n.text("Quit NotesCopilot, open the DMG, then drag NotesCopilot to Applications to replace the installed copy."))
+                            .font(.caption).foregroundColor(.secondary)
+                    } else if updater.availableRelease != nil {
+                        Button(L10n.text("Download and Restart")) {
+                            Task { await updater.downloadAndRestart() }
+                        }
+                        .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                         .accessibilityIdentifier("settings.updates.download")
                     }
-                    if let notes = release.alertNotes {
-                        ScrollView {
-                            Text(notes)
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .frame(maxHeight: 100)
-                        .background(.background.opacity(0.6), in: RoundedRectangle(cornerRadius: 5))
-                    }
-                    Text(L10n.text("The DMG is verified with SHA-256, saved to Downloads, and revealed in Finder. Drag the app into Applications to replace the previous version. If macOS cannot verify the app, click Done, then Open Anyway in System Settings → Privacy & Security."))
-                        .font(.caption2).foregroundColor(.secondary)
-                    if !updater.downloadStatusMessage.isEmpty {
-                        Text(updater.downloadStatusMessage)
+                }
+                if !updater.installationStatusMessage.isEmpty {
+                    Text(updater.installationStatusMessage)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .accessibilityIdentifier("settings.updates.installationStatus")
+                } else if !updater.downloadStatusMessage.isEmpty {
+                    Text(updater.downloadStatusMessage)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                if let notes = updater.availableRelease?.alertNotes {
+                    ScrollView {
+                        Text(notes)
                             .font(.caption2)
                             .foregroundColor(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
+                    .frame(maxHeight: 100)
+                    .background(.background.opacity(0.6), in: RoundedRectangle(cornerRadius: 5))
                 }
                 Toggle(L10n.text("Check for updates automatically"), isOn: $updater.automaticallyChecks)
                     .toggleStyle(.switch)

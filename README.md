@@ -9,7 +9,7 @@
 
 Apple 备忘录与其他 Mac 应用里的原生写作工具，可连接自己的云端或本地模型。
 
-[下载 v2.12.0 · Apple Silicon](https://github.com/m0nkee/notescopilot/releases/download/v2.12.0/NotesCopilot-2.12.0-arm64.dmg) · [发布说明与 SHA-256](https://github.com/m0nkee/notescopilot/releases/tag/v2.12.0) · [English](README.en.md)
+[下载 v2.13.0 · Apple Silicon](https://github.com/m0nkee/notescopilot/releases/download/v2.13.0/NotesCopilot-2.13.0-arm64.dmg) · [发布说明与 SHA-256](https://github.com/m0nkee/notescopilot/releases/tag/v2.13.0) · [English](README.en.md)
 
 </div>
 
@@ -43,7 +43,11 @@ Apple 备忘录与其他 Mac 应用里的原生写作工具，可连接自己的
 2. 在应用设置中选择模型服务商，按需填写 API Key 并点击「保存配置」。支持 DeepSeek、Kimi、通义千问、OpenAI、OpenRouter、硅基流动和自定义 OpenAI 兼容端点。也可连接本机的 Ollama、LM Studio、llama.cpp 或 vLLM。
 3. 打开「系统设置 → 隐私与安全性 → 辅助功能」，允许 NotesCopilot 读取选区并响应快捷键。然后在备忘录正文中选一句话，试试 `M`、`M`、`T`。
 
-菜单栏可以打开 AI 面板、笔记库或设置。「设置 → 通用与诊断」可测试模型连接、查看权限，并切换简体中文、English 或跟随系统。菜单栏的「检查更新…」支持下载新版 DMG，应用会先核对 SHA-256，再在 Finder 中显示下载文件。默认每天检查一次更新。
+菜单栏可以打开 AI 面板、笔记库或设置。「设置 → 通用与诊断」可测试模型连接、查看权限，并切换简体中文、English 或跟随系统。
+
+**应用内更新。** 从 v2.13.0 起，在菜单栏、更新提醒或「设置 → 通用与诊断 → 版本更新」点击「下载并重启」。可在下载时取消。NotesCopilot 会验证 DMG 的 SHA-256、应用版本和代码签名，更新已安装的应用并启动新版。新版成功启动前保留旧版备份。如果安装位置或权限不支持自动替换，可按设置提示从 Finder 打开已下载的 DMG，或前往发布页手动更新。自动检查默认每天一次，安装由你确认触发。
+
+从 v2.12.0 或更早版本首次升级时，按旧版流程下载 DMG，退出 NotesCopilot，再将新版拖入「应用程序」替换旧版。
 
 ## 备忘录与菜单栏功能
 
@@ -83,6 +87,8 @@ NC_TEST_INPUT_FIELDS=1 NC_TEST_SYSTEM_SERVICE=1 scripts/check-startup.sh
 NC_BUILD_OUTPUT=build/release/NotesCopilot.app ./build.sh
 scripts/package-dmg.sh
 ```
+
+有 Apple 签发的代码签名证书时，可用 `scripts/check-update-install.sh` 在隔离目录验证安装、重启及回退。
 
 [架构说明](docs/ARCHITECTURE.md) · [验证记录](docs/VALIDATION.md) · [版本历史](CHANGELOG.md) · [MIT 许可证](LICENSE)
 
