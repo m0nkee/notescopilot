@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import Accessibility
 import SwiftUI
 
@@ -42,6 +43,7 @@ enum SelectionReviewKey: String {
 enum WritingSelection {
     case notes(NotesBridge.SelectionSnapshot)
     case input(InputFieldSelection)
+    case readOnlyNotes(String)
     case service(String)
     case instruction
 
@@ -49,7 +51,7 @@ enum WritingSelection {
         switch self {
         case .notes(let snapshot): return snapshot.text
         case .input(let snapshot): return snapshot.text
-        case .service(let text): return text
+        case .service(let text), .readOnlyNotes(let text): return text
         case .instruction: return ""
         }
     }
@@ -317,7 +319,8 @@ final class SelectionAIRequest {
         let history: [ChatMessageRecord]
     }
 
-    private let complete: ConversationCompletion?
+    typealias ReferenceCompletion = (String, String, [ChatMessageRecord], ExplainReference) async throws -> String
+    private let complete: ReferenceCompletion?
     private var submittedPrompt: Prompt?
     private var answeredPrompt: Prompt?
     private var requestID: UUID?
@@ -332,7 +335,11 @@ final class SelectionAIRequest {
     private(set) var task: Task<Void, Never>?
     var onChange: (() -> Void)?
 
-    init(conversationCompletion: ConversationCompletion? = nil) { complete = conversationCompletion }
+    init(referenceCompletion: ReferenceCompletion? = nil) { complete = referenceCompletion }
+
+    convenience init(conversationCompletion: @escaping ConversationCompletion) {
+        self.init(referenceCompletion: { prompt, text, history, _ in try await conversationCompletion(prompt, text, history) })
+    }
 
     convenience init(complete: @escaping Completion) {
         self.init(conversationCompletion: { instruction, context, _ in try await complete(instruction, context) })
@@ -358,7 +365,7 @@ final class SelectionAIRequest {
         busy = false
     }
 
-    func run(instruction: String, followUp: Bool = false) {
+    func run(instruction: String, followUp: Bool = false, reference: @escaping () -> ExplainReference = { .init() }) {
         var history: [ChatMessageRecord] = []
         if followUp, case .instruction = selection, let answeredPrompt {
             // A follow-up refers to the version the user last saw or edited.
@@ -367,14 +374,14 @@ final class SelectionAIRequest {
             history.append(ChatMessageRecord(role: "assistant", content: resultText))
             history = Array(history.suffix(ChatEngine.historyMessageLimit))
         }
-        submit(Prompt(instruction: instruction, history: history))
+        submit(Prompt(instruction: instruction, history: history), reference: reference)
     }
 
-    func regenerate() {
-        if let submittedPrompt { submit(submittedPrompt) }
+    func regenerate(reference: @escaping () -> ExplainReference = { .init() }) {
+        if let submittedPrompt { submit(submittedPrompt, reference: reference) }
     }
 
-    private func submit(_ prompt: Prompt) {
+    private func submit(_ prompt: Prompt, reference: @escaping () -> ExplainReference) {
         guard let selection else { return }
         submittedPrompt = prompt
         writeOperationID = nil
@@ -383,15 +390,15 @@ final class SelectionAIRequest {
         task = nil
         lastError = nil
         needsConfiguration = false
-        let operation: ConversationCompletion
+        let operation: ReferenceCompletion
         do {
             if let complete {
                 operation = complete
             } else {
                 let configuration = try AIRequestConfiguration.current()
-                operation = { instruction, context, history in
+                operation = { instruction, context, history, reference in
                     try await AIService.complete(instruction: instruction, context: context,
-                                                 contextKind: .selection, configuration: configuration, history: history)
+                                                 contextKind: .selection, configuration: configuration, history: history, reference: reference)
                 }
             }
         } catch {
@@ -407,7 +414,8 @@ final class SelectionAIRequest {
         onChange?()
         task = Task { @MainActor [weak self] in
             do {
-                let text = try await operation(prompt.instruction, selection.text, prompt.history)
+                guard !Task.isCancelled, self?.requestID == id else { return }
+                let text = try await operation(prompt.instruction, selection.text, prompt.history, reference())
                 guard let self, !Task.isCancelled, self.requestID == id else { return }
                 guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     throw APIError(status: -2, message: L10n.text("The model returned no text. Try again."))
@@ -488,6 +496,42 @@ final class SelectionAIPanel: NSObject, ObservableObject {
     @Published var showingOriginal = false
     @Published var showingDiff = false
     @Published private(set) var isComposingFollowUp = false
+    private var explainCapture: ExplainCapture?
+    @Published private(set) var explainAvailable = ExplainReference()
+    @Published private(set) var explainOptions = ExplainOptions()
+    @Published private(set) var explainExpanded = false
+    @Published private(set) var explainSaved = false
+    var canRememberExplain: Bool { explainCapture?.bundleID != nil }
+    var explainPreview: ExplainReference { explainAvailable.choosing(explainOptions) }
+
+    func toggleExplainPreview() {
+        if phase == .menu { refreshExplain() }
+        explainExpanded.toggle()
+        present(phase)
+    }
+
+    func setExplainOption(_ key: WritableKeyPath<ExplainOptions, Bool>, _ value: Bool) {
+        explainOptions[keyPath: key] = value
+        explainSaved = false
+        refreshExplain()
+        present(phase)
+    }
+
+    func rememberExplain() {
+        guard let id = explainCapture?.bundleID else { return }
+        explainOptions.save(for: id, in: defaults)
+        explainSaved = true
+    }
+
+    private func refreshExplain() {
+        let live = explainCapture?.verified() ?? .init()
+        if live != explainAvailable { explainAvailable = live }
+    }
+
+    func updateOpenExplainPreview() {
+        if phase == .menu && explainExpanded { refreshExplain() }
+    }
+
     @Published var customInstruction = ""
 
     init(request: SelectionAIRequest? = nil, notes: NotesBridge = .shared, defaults: UserDefaults = .standard,
@@ -527,7 +571,7 @@ final class SelectionAIPanel: NSObject, ObservableObject {
 
     var sourceName: String? {
         switch request.selection {
-        case .notes: return "Notes"
+        case .notes, .readOnlyNotes: return "Notes"
         case .input(let field): return field.host.application.localizedName ?? L10n.text("Text Field")
         case .service: return L10n.text("Services Selection")
         case .instruction, nil: return nil
@@ -599,13 +643,18 @@ final class SelectionAIPanel: NSObject, ObservableObject {
         let selection: WritingSelection
         switch anchor.source {
         case .notes:
-            guard let snapshot = notes.readSelectionSnapshot(allowInactiveNotes: true),
-                  anchor.matches(snapshot.element, snapshot.range) else {
+            if notes.canIdentifyNoteWithoutPrompt, let snapshot = notes.readSelectionSnapshot(allowInactiveNotes: true),
+               anchor.matches(snapshot.element, snapshot.range) {
+                selection = .notes(snapshot)
+            } else if let current = notes.selectionAnchor(), current.signature == anchor.signature,
+                      CFEqual(current.element, anchor.element), current.extent.identity == anchor.extent.identity,
+                      let text = current.extent.text(in: current.element), !text.isEmpty {
+                selection = .readOnlyNotes(text)
+            } else {
                 status = notes.accessIssue?.message ?? L10n.text("Couldn’t verify this selection. Select the text again in Notes.")
                 present(.unavailable, focus: true)
                 return
             }
-            selection = .notes(snapshot)
         case .input:
             guard isSourceAllowed else { hide(); return }
             guard let field = InputFieldBridge.openSelection(anchor, excerpt: launcherExcerpt) else {
@@ -625,6 +674,25 @@ final class SelectionAIPanel: NSObject, ObservableObject {
 
     private func showMenu(for selection: WritingSelection) {
         request.select(selection)
+        switch selection {
+        case .input(let field):
+            explainCapture = ExplainCapture.capture(app: field.host.application, window: field.host.window,
+                                                   anchor: field.anchor, selected: field.text)
+        case .notes(let snap):
+            if let app = NSWorkspace.shared.frontmostApplication, app.bundleIdentifier == NotesBridge.notesBundleID,
+               let window = AXText.element(snap.element, kAXWindowAttribute), let anchor {
+                explainCapture = ExplainCapture.capture(app: app, window: window, anchor: anchor,
+                                                       selected: snap.text, noteID: snap.noteID, notes: notes)
+            }
+        case .readOnlyNotes(let text):
+            if let app = NSWorkspace.shared.frontmostApplication, app.bundleIdentifier == NotesBridge.notesBundleID,
+               let anchor, let window = AXText.element(anchor.element, kAXWindowAttribute) {
+                explainCapture = ExplainCapture.capture(app: app, window: window, anchor: anchor, selected: text)
+            }
+        default: explainCapture = nil
+        }
+        explainAvailable = explainCapture?.original ?? .init()
+        explainOptions = .saved(for: explainCapture?.bundleID, in: defaults)
         if case .input = selection { waitingForSourceGesture = true }
         if case .notes = selection { formats = NotesFormatButton.items(presenting: formatTitles()) }
         status = ""
@@ -644,7 +712,12 @@ final class SelectionAIPanel: NSObject, ObservableObject {
     @objc(openSelectionWritingTools:userData:error:)
     func openSelectionWritingTools(_ pasteboard: NSPasteboard, userData: String?,
                                    error: AutoreleasingUnsafeMutablePointer<NSString?>?) {
-        guard let text = pasteboard.string(forType: .string),
+        let source = NSWorkspace.shared.frontmostApplication
+        let secureFocus = source.flatMap { app -> AXUIElement? in
+            guard AXIsProcessTrusted(), app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return nil }
+            return AXText.element(AXUIElementCreateApplication(app.processIdentifier), kAXFocusedUIElementAttribute)
+        }.map(AXText.isProtected) == true
+        guard !IsSecureEventInputEnabled(), !secureFocus, let text = pasteboard.string(forType: .string),
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             error?.pointee = L10n.text("Select the text you want to work with first.") as NSString
             return
@@ -662,7 +735,7 @@ final class SelectionAIPanel: NSObject, ObservableObject {
                     target = .input(field)
                 } else { target = nil }
             case .notes:
-                if front.bundleIdentifier == NotesBridge.notesBundleID,
+                if front.bundleIdentifier == NotesBridge.notesBundleID, notes.canIdentifyNoteWithoutPrompt,
                    let snap = notes.readSelectionSnapshot(), anchor.matches(snap.element, snap.range) {
                     target = .notes(snap)
                 } else { target = nil }
@@ -683,6 +756,11 @@ final class SelectionAIPanel: NSObject, ObservableObject {
         hostInputMonitor = nil
         launcherExcerpt = nil
         waitingForSourceGesture = false
+        explainCapture = nil
+        explainAvailable = .init()
+        explainOptions = .init()
+        explainExpanded = false
+        explainSaved = false
         sessionID = UUID()
         request.cancel()
         anchor = nil
@@ -701,7 +779,7 @@ final class SelectionAIPanel: NSObject, ObservableObject {
     }
 
     func canReceiveHostShortcut(in app: NSRunningApplication, requiresCompositionCheck: Bool = false) -> Bool {
-        guard !writing, phase == .launcher || panel?.isVisible != true, allowsHost(app),
+        guard !writing, !IsSecureEventInputEnabled(), phase == .launcher || panel?.isVisible != true, allowsHost(app),
               AXIsProcessTrusted(), NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else { return false }
         if requiresCompositionCheck && Self.chineseCandidateWindowIsAbsent() != true { return false }
         let application = AXUIElementCreateApplication(app.processIdentifier)
@@ -833,9 +911,19 @@ final class SelectionAIPanel: NSObject, ObservableObject {
         status = ""
         showingOriginal = false
         showingDiff = false
+        explainExpanded = false
         present(.working)
-        request.run(instruction: action.instruction.prompt(for: original), followUp: isComposingFollowUp)
+        request.run(instruction: action.instruction.prompt(for: original), followUp: isComposingFollowUp,
+                    reference: referenceForSubmission)
         isComposingFollowUp = false
+    }
+
+    var explaining: Bool { action?.titleKey == "Explain" && !isStandaloneSession }
+
+    private func referenceForSubmission() -> ExplainReference {
+        guard explaining, explainOptions.source || explainOptions.nearby else { return .init() }
+        refreshExplain()
+        return explainPreview
     }
 
     func runCustom() {
@@ -883,6 +971,8 @@ final class SelectionAIPanel: NSObject, ObservableObject {
     func chooseAnotherTool() {
         guard !writing, let selection = request.selection else { return }
         request.select(selection)
+        explainExpanded = false
+        refreshExplain()
         action = nil
         status = ""
         showingOriginal = false
@@ -938,8 +1028,9 @@ final class SelectionAIPanel: NSObject, ObservableObject {
         status = ""
         showingOriginal = false
         showingDiff = false
+        explainExpanded = false
         present(.working)
-        request.regenerate()
+        request.regenerate(reference: referenceForSubmission)
     }
 
     var hasInsertionTarget: Bool { isStandaloneSession && insertionTarget != nil }

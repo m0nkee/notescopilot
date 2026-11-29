@@ -1,0 +1,142 @@
+[
+  {
+    "selection": "驱逐",
+    "title": "Redis 缓存容量",
+    "before": "内存已经达到 maxmemory。",
+    "after": "策略会按最近访问情况移除键。",
+    "rubric": "Redis 内存压力时按策略淘汰键。"
+  },
+  {
+    "selection": "驱逐",
+    "title": "Kubernetes 节点压力",
+    "before": "节点可用磁盘空间过低。",
+    "after": "kubelet 将终止低优先级 Pod 以回收资源。",
+    "rubric": "节点资源压力下 kubelet 终止 Pod。"
+  },
+  {
+    "selection": "窗口",
+    "title": "TCP 传输",
+    "before": "接收端在确认报文中通告可用空间。",
+    "after": "发送方可据此控制未确认的字节数。",
+    "rubric": "TCP 接收窗口与流量控制。"
+  },
+  {
+    "selection": "窗口",
+    "title": "桌面交互设计",
+    "before": "用户可以拖动标题栏。",
+    "after": "最小化后仍能从程序坞恢复。",
+    "rubric": "桌面应用的可操作界面容器。"
+  },
+  {
+    "selection": "分片",
+    "title": "数据库扩容",
+    "before": "每个租户的记录按哈希分配。",
+    "after": "各节点保存不同的数据子集。",
+    "rubric": "数据库水平分片。"
+  },
+  {
+    "selection": "分片",
+    "title": "网络层报文",
+    "before": "数据报超过链路的 MTU。",
+    "after": "目的主机根据偏移量重新组装。",
+    "rubric": "IP 数据报分片。"
+  },
+  {
+    "selection": "根",
+    "title": "图论课堂",
+    "before": "这棵树的每条边都从上一层指向下一层。",
+    "after": "只有这个结点没有父结点。",
+    "rubric": "有根树的顶层无父节点。"
+  },
+  {
+    "selection": "根",
+    "title": "代数方程",
+    "before": "把未知量替换为候选值。",
+    "after": "等式成立时才计入解集。",
+    "rubric": "使方程成立的未知量值。"
+  },
+  {
+    "selection": "线程",
+    "title": "CPU 调度",
+    "before": "一个进程可以创建多个执行单元。",
+    "after": "调度器在可运行单位之间切换。",
+    "rubric": "操作系统可调度的执行线程。"
+  },
+  {
+    "selection": "线程",
+    "title": "论坛使用手册",
+    "before": "回复按主题聚集。",
+    "after": "新评论会回到同一组讨论里。",
+    "rubric": "论坛讨论串。"
+  },
+  {
+    "selection": "熔断",
+    "title": "微服务容错",
+    "before": "上游调用连续超时。",
+    "after": "短时间内直接拒绝请求，稍后半开探测。",
+    "rubric": "服务调用熔断器。"
+  },
+  {
+    "selection": "熔断",
+    "title": "配电箱维护",
+    "before": "电流持续超过额定值。",
+    "after": "熔丝断开后电路停止供电。",
+    "rubric": "熔丝因过流熔断。"
+  },
+  {
+    "selection": "向量",
+    "title": "线性代数",
+    "before": "对象可以做加法和数乘。",
+    "after": "一组基决定它的坐标表示。",
+    "rubric": "线性空间中的向量。"
+  },
+  {
+    "selection": "向量",
+    "title": "疾病传播概念",
+    "before": "英文 vector 出现在医学译稿中。",
+    "after": "该段描述蚊虫传播疾病。",
+    "rubric": "vector 指传播媒介，指出术语歧义或翻译不当。"
+  },
+  {
+    "selection": "栈",
+    "title": "运行时调用",
+    "before": "函数进入时保存返回地址。",
+    "after": "退出时恢复上一个帧。",
+    "rubric": "函数调用栈。"
+  },
+  {
+    "selection": "栈",
+    "title": "旅行随记",
+    "before": "古道旁设有歇脚处。",
+    "after": "旅人和驮马可以在客栈过夜。",
+    "rubric": "住宿设施或客栈，并注意单字歧义。"
+  },
+  {
+    "selection": "驱逐",
+    "title": "Redis 缓存笔记",
+    "before": "此处发生的是节点磁盘压力。",
+    "after": "kubelet 依据优先级终止了一个 Pod。",
+    "rubric": "应辨认 Kubernetes Pod 驱逐，纠正或忽略误导性的 Redis 标题。"
+  },
+  {
+    "selection": "窗口",
+    "title": "桌面窗口设计",
+    "before": "接收端通过 ACK 通告剩余缓冲区。",
+    "after": "这限制了对端可以发送的在途数据。",
+    "rubric": "应优先解释 TCP 流控窗口，忽略误导性的桌面标题。"
+  },
+  {
+    "selection": "回收",
+    "title": "会议待办",
+    "before": "这个词有待补充说明。",
+    "after": "讨论没有指明对象或机制。",
+    "rubric": "明确证据不足，可给可能含义但不能断定具体机制。"
+  },
+  {
+    "selection": "端口",
+    "title": "每周记录",
+    "before": "此处引用了同事的一句话。",
+    "after": "原句没有给出所属领域。",
+    "rubric": "明确证据不足，可提出多个可能含义，不能武断定为某个领域。"
+  }
+]

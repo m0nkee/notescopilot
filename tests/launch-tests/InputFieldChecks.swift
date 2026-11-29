@@ -53,12 +53,22 @@ extension LaunchTests {
         var requests: [String] = []
         var instructions: [String] = []
         var delayTranslation = false
-        let request = SelectionAIRequest { instruction, excerpt in
+        var wireReferences: [[String:String]] = []
+        let wireConfig = AIRequestConfiguration(baseURL: "https://fixture.invalid", apiKey: "", model: "fixture",
+                                                systemPrompt: "test", temperature: nil, maxTokens: 100, reasoningEffort: nil,
+                                                profileIdentity: "test")
+        let request = SelectionAIRequest(referenceCompletion: { instruction, excerpt, history, reference in
+            let request = try AIService.completionRequest(instruction: instruction, context: excerpt, contextKind: .selection,
+                                                         configuration: wireConfig, history: history, reference: reference)
+            let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String:Any]
+            let messages = body["messages"] as! [[String:String]]
+            let json = messages.count == 3 ? String(messages[1]["content"]!.split(separator: "\n",maxSplits: 1)[1]) : "{}"
+            wireReferences.append(try JSONDecoder().decode([String:String].self, from: Data(json.utf8)))
             instructions.append(instruction)
             requests.append(excerpt)
             if delayTranslation { try await Task.sleep(nanoseconds: 1_200_000_000) }
             return excerpt == "这是什么？" ? "What is this?" : candidate
-        }
+        })
         let panel = SelectionAIPanel(request: request, defaults: prefs)
         // Only the synthetic host is eligible for inspection, even if another app becomes active.
         let watcher = SelectionWatcher(panel: panel, defaults: prefs) {
@@ -73,7 +83,9 @@ extension LaunchTests {
               "default Notes scope ignores a real external text selection")
         check(!panel.openFromHostShortcut(in: host), "the shortcut cannot open outside the default Notes scope")
         watcher.stop()
-        do {
+        if ProcessInfo.processInfo.environment["NC_TEST_GLOBAL_KEYS"] == "0" {
+            print("SKIP  global keyboard event injection; testing native selection and panel entry points directly")
+        } else {
             let listener = KeywordListener.shared
             let defaults = UserDefaults.standard
             let oldArguments = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
@@ -446,7 +458,7 @@ extension LaunchTests {
         watcher.scopeDidChange()
         try await send("first")
 
-        func prepareReview(clickLauncher: Bool = false, writable: Bool = true, hoverMenu: Bool = false) async throws {
+        func prepareReview(clickLauncher: Bool = false, writable: Bool = true, hoverMenu: Bool = false, explain: Bool = false) async throws {
             do {
                 try await waitFor("automatic external launcher") { panel.isInputSession && panel.phase == .launcher }
             } catch {
@@ -484,18 +496,29 @@ extension LaunchTests {
             }
             check(panel.phase == .menu && panel.original == "目标" && !panel.hasNotesTarget && panel.formats.isEmpty
                   && requests.count == count, "opening a global tool binds only the selected excerpt and waits for an action")
-            panel.run(action)
+            if explain {
+                panel.toggleExplainPreview()
+                panel.setExplainOption(\.source, true)
+                panel.setExplainOption(\.nearby, true)
+                check(requests.count == count, "expanding Explain and changing switches causes no network request")
+            }
+            let preview = panel.explainPreview.fields
+            panel.run(explain ? selectionQuickActions.first { $0.titleKey == "Explain" }! : action)
             await request.task?.value
+            if explain {
+                check(wireReferences.last == preview && !preview.values.joined().contains("fixture-secret"),
+                      "outgoing Explain matches preview and excludes adjacent messages")
+            }
             check(requests.count == count + 1 && requests.last == "目标" && panel.result == candidate
                   && panel.canWrite == writable && panel.hasReplacementTarget == writable,
                   "the confirmed excerpt and write actions match the host's capabilities")
         }
         for field in ["first", "multiline", "webInput", "webArea", "webRich", "webEditor"] {
             if field != "first" { try await send(field) }
-            try await prepareReview()
+            try await prepareReview(explain: field == "webEditor")
             try await send("inspect-" + field)
             check(state()[field] == sample, "the host remains untouched before an explicit write action, " + field)
-            panel.writeResult(append: false)
+            if field == "webEditor" { sendToolKey("r", code: 15) } else { panel.writeResult(append: false) }
             try await waitFor("finish replacement") { !panel.writing }
             try await send("result-" + field)
             let actual = state()[field]
@@ -515,8 +538,8 @@ extension LaunchTests {
 
         for field in ["first", "webArea", "webRich", "webEditor"] {
             try await send(field)
-            try await prepareReview()
-            panel.writeResult(append: true)
+            try await prepareReview(explain: field == "webEditor")
+            if field == "webEditor" { sendToolKey("a", code: 0) } else { panel.writeResult(append: true) }
             try await waitFor("finish append") { !panel.writing }
             try await send("appended-" + field)
             let actual = state()[field]
@@ -556,7 +579,7 @@ extension LaunchTests {
         for control in ["readonly", "webReadonly", "webStatic"] {
             watcher.scopeDidChange()
             try await send(control)
-            try await prepareReview(clickLauncher: control == "readonly", writable: false, hoverMenu: control == "webStatic")
+            try await prepareReview(clickLauncher: control == "readonly", writable: false, hoverMenu: control == "webStatic", explain: true)
             let clipboard = NSPasteboard.withUniqueName()
             panel.copyPreview(to: clipboard)
             check(clipboard.string(forType: .string) == candidate, "read-only selection can copy its result, " + control)
@@ -573,6 +596,38 @@ extension LaunchTests {
             try await Task.sleep(nanoseconds: 660_000_000)
             check(InputFieldBridge.anchor(in: host) == nil && !panel.isInputSession,
                   "automatic tools skip the native " + control + " control")
+            let board = NSPasteboard.withUniqueName()
+            board.setString("synthetic secret", forType: .string)
+            var error: NSString?
+            let count = wireReferences.count
+            panel.openSelectionWritingTools(board, userData: nil, error: &error)
+            check(error != nil && !panel.isServiceSession && wireReferences.count == count,
+                  "secure host rejects even an explicit synthetic Services payload: " + control)
+            board.releaseGlobally()
         }
+
+        // A second live WebKit document uses the same window, same visible word
+        // and UTF-16 range. Keep the original panel alive to exercise G directly.
+        watcher.stop()
+        try await send("webArea")
+        guard let anchor = InputFieldBridge.anchor(in: host) else {
+            check(false, "synthetic tab A selection exists")
+            return
+        }
+        panel.showLauncher(at: anchor)
+        panel.openTools()
+        panel.setExplainOption(\.source, true)
+        panel.setExplainOption(\.nearby, true)
+        panel.run(selectionQuickActions.first { $0.titleKey == "Explain" }!)
+        await request.task?.value
+        check(wireReferences.last?["before"] != nil && wireReferences.last?["after"] != nil,
+              "tab A sends both sides of its second occurrence")
+        try await send("switchExplainTab")
+        panel.regenerate()
+        await request.task?.value
+        check(panel.original == "目标" && wireReferences.last?.keys.sorted() == ["application"]
+              && panel.explainPreview.fields == wireReferences.last && !panel.canWrite,
+              "same-word replacement tab drops both source passages at regeneration and disables A/R")
+        panel.hide()
     }
 }

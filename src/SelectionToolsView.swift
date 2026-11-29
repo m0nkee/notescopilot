@@ -225,7 +225,10 @@ struct SelectionToolsView: View {
 
     private var menu: some View {
         Group {
-            if !model.isStandaloneSession { excerpt }
+            if !model.isStandaloneSession {
+                excerpt
+                explainContext
+            }
             if model.isComposingFollowUp {
                 Text(verbatim: model.result).font(.callout).foregroundStyle(.secondary)
                     .lineLimit(3).frame(maxWidth: .infinity, alignment: .leading)
@@ -278,8 +281,60 @@ struct SelectionToolsView: View {
             .lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    private func option(_ label: String, _ key: WritableKeyPath<ExplainOptions, Bool>, enabled: Bool) -> some View {
+        Toggle(L10n.text(label), isOn: Binding(get: { model.explainOptions[keyPath: key] },
+                                              set: { model.setExplainOption(key, $0) })).disabled(!enabled)
+    }
+
+    private var explainContext: some View {
+        let preview = model.explainPreview
+        return VStack(alignment: .leading, spacing: 6) {
+            Button(action: model.toggleExplainPreview) {
+                HStack(spacing: 4) {
+                    Image(systemName: model.explainExpanded ? "chevron.down" : "chevron.right")
+                    Text(L10n.text(preview.fields.isEmpty ? "Context: selection only" : "Context: selection + reference"))
+                }
+            }
+            .buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
+            .help(L10n.text("Preview what Explain will send"))
+            if model.explainExpanded {
+                if model.phase == .menu {
+                    HStack {
+                        option("Source", \.source, enabled: model.explainAvailable.application != nil)
+                        option("Title", \.title, enabled: model.explainOptions.source && model.explainAvailable.title != nil)
+                        option("Nearby text", \.nearby, enabled: model.explainAvailable.before != nil || model.explainAvailable.after != nil)
+                    }
+                }
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 4) {
+                        previewField("Selection", model.original)
+                        previewField("Application", preview.application)
+                        previewField("Title", preview.title)
+                        previewField("Before selection", preview.before)
+                        previewField("After selection", preview.after)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }.frame(height: 110)
+                .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
+                    model.updateOpenExplainPreview()
+                }
+                if model.phase == .menu && model.canRememberExplain {
+                    Button(L10n.text(model.explainSaved ? "Saved for this app" : "Remember Explain options for this app"),
+                           action: model.rememberExplain).disabled(model.explainSaved)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func previewField(_ label: String, _ text: String?) -> some View {
+        if let text {
+            Text(L10n.text(label)).font(.caption.bold())
+            Text(verbatim: text).font(.caption).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
     private var review: some View {
         Group {
+            if model.explaining { explainContext }
             if !model.isStandaloneSession && !model.result.isEmpty {
                 HStack(spacing: 6) {
                     Picker(L10n.text("View Text"), selection: $model.showingOriginal) {

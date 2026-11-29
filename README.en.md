@@ -28,6 +28,12 @@ A native writing tool for Apple Notes and other Mac apps. Connect your own cloud
   <img src="docs/images/selection-launcher-light.png" width="198" height="32" alt="The floating Copilot Writing Tools launcher showing the MM shortcut">
 </picture>
 
+### Explain a selection in context (2.14)
+
+Select “eviction” and press `M` twice. **Context: selection only** is the default. Expand it to see the full selection and choose **Source** and **Nearby text** independently. A Redis note title can help identify key eviction. A sentence about kubelet and Pods can identify Kubernetes eviction even when the title is misleading. Turn off **Title** to keep just the app name. Press `E` to explain immediately. **Remember Explain options for this app** saves the switches. You can override them for any selection.
+
+Nearby text comes from the same editor and paragraph, at most one sentence on each side and 300 visible characters combined. Apple Notes uses the editor, range and verified note identity. Safari and Chrome rely on the active page’s accessibility elements, so title and nearby text availability varies. Orca can use a verified composer; neighboring chat messages are excluded. Read-only pages may provide fewer fields. An unbound Services selection sends only the selected text. Explain rechecks its reference before sending and regenerating and drops fields it can no longer verify. The app holds reference text in memory and omits optional fields containing links or paths. Write actions still target the original selection. [Synthetic evaluation and host verification](docs/validation/explain-2.14.0.md)
+
 ### Working with a result
 
 - After selecting text, press `M` twice or click the floating launcher. Choose Proofread, Polish, Shorten, Summarize, Translate, or Explain, or press `I` and type your own instruction. Translate defaults to English for Chinese text and to Simplified Chinese for other languages. For a different target, try “Translate into Japanese.”

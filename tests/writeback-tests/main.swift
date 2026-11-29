@@ -537,6 +537,27 @@ Task { @MainActor in
     check(writes.isEmpty, "disabling URL conversion cancels pending writeback")
 
     let selectionGate = CompletionGate()
+    let originalFields = ExplainReference(application: "Browser", title: "Tab A", before: "left", after: "right")
+    var liveFields = originalFields
+    let capture = ExplainCapture(bundleID: "fixture", original: originalFields, read: { liveFields })
+    var wire: [[String:String]] = []
+    let wireRequest = SelectionAIRequest(referenceCompletion: { _, text, _, reference in
+        wire.append(reference.fields.merging(["selected":text]) { _, new in new })
+        return "answer"
+    })
+    wireRequest.select(.service("word"))
+    wireRequest.run(instruction: "Explain", reference: capture.verified)
+    await wireRequest.task?.value
+    check(wire.last?["title"] == "Tab A" && wire.last?["selected"] == "word", "first request uses the bound selection and preview")
+    liveFields = ExplainReference(application: "Browser", title: "Tab B", before: "B", after: "B")
+    wireRequest.regenerate(reference: capture.verified)
+    await wireRequest.task?.value
+    check(wire.last == ["selected":"word","application":"Browser"], "regenerate drops the previous tab's unverifiable fields")
+    wireRequest.run(instruction: "Explain", reference: capture.verified)
+    wireRequest.select(.service("new occurrence"))
+    wireRequest.run(instruction: "Translate")
+    await wireRequest.task?.value
+    check(wire.count == 3 && wire.last == ["selected":"new occurrence"], "rapid selection changes cancel unsent reference requests")
     let request = SelectionAIRequest(complete: { _, _ in await selectionGate.wait() })
     request.select(.notes(original))
     request.run(instruction: "rewrite")

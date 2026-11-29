@@ -358,10 +358,18 @@ struct LaunchTests {
         defer { board.releaseGlobally() }
         board.setString(excerpt, forType: .string)
         var instructions: [String] = []
-        let request = SelectionAIRequest { instruction, _ in
+        var bodies: [[[String:String]]] = []
+        let config = AIRequestConfiguration(baseURL: "https://fixture.invalid", apiKey: "", model: "fixture",
+                                            systemPrompt: "fixture", temperature: nil, maxTokens: 100, reasoningEffort: nil,
+                                            profileIdentity: "test")
+        let request = SelectionAIRequest(referenceCompletion: { instruction, selection, history, reference in
             instructions.append(instruction)
+            let outgoing = try AIService.completionRequest(instruction: instruction, context: selection, contextKind: .selection,
+                                                          configuration: config, history: history, reference: reference)
+            let body = try JSONSerialization.jsonObject(with: outgoing.httpBody!) as! [String:Any]
+            bodies.append(body["messages"] as! [[String:String]])
             return "工具结果"
-        }
+        })
         let panel = SelectionAIPanel(request: request)
         defer { panel.hide() }
         panel.openSelectionWritingTools(board, userData: nil, error: nil)
@@ -374,6 +382,10 @@ struct LaunchTests {
         let shortcuts: [(String, UInt16, String)] = [
             ("t", 17, "翻译"), ("p", 35, "校对"), ("r", 15, "润色"), ("c", 8, "精简"), ("s", 1, "总结"), ("e", 14, "解释")
         ]
+        panel.setExplainOption(\.source, true)
+        panel.setExplainOption(\.nearby, true)
+        check(panel.explainPreview.fields.isEmpty && bodies.isEmpty && !panel.canRememberExplain,
+              "unbound pasteboard content provides no source and opening the panel sends nothing")
         for (letter, code, title) in shortcuts {
             let previous = instructions.count
             sendToolKey(letter, code: code)
@@ -382,6 +394,13 @@ struct LaunchTests {
             check(panel.phase == .review && instructions.count == previous + 1 &&
                   instructions.last == selectionQuickActions.first(where: { $0.name == title })?.instruction.prompt(for: excerpt),
                   "the displayed \(letter.uppercased()) key runs \(title) once")
+            if letter == "e" {
+                let first = bodies.last
+                sendToolKey("g", code: 5)
+                await request.task?.value
+                check(first?.count == 2 && first?.last?["content"]?.contains(excerpt) == true && bodies.last == first,
+                      "an unbound service sends only its exact selection and task on E and G")
+            }
             sendToolKey("b", code: 11)
             check(panel.phase == .menu && panel.original == excerpt, "B returns to the same excerpt after \(title)")
         }

@@ -48,6 +48,12 @@ final class NotesBridge {
 
     // MARK: 辅助功能权限
 
+    var canIdentifyNoteWithoutPrompt: Bool {
+        if snapshotReader != nil || identityReader != nil { return true }
+        let target = NSAppleEventDescriptor(bundleIdentifier: Self.notesBundleID)
+        return AEDeterminePermissionToAutomateTarget(target.aeDesc, typeWildCard, typeWildCard, false) == noErr
+    }
+
     var isTrusted: Bool { trustChecker() }
 
     var accessIssue: NotesAccessIssue? { isTrusted ? identityIssue : .accessibilityRequired }
@@ -82,6 +88,24 @@ final class NotesBridge {
         identityIssue = result.errorNumber == -1743 ? .automationDenied : .identityUnavailable
         refreshAccessIssue()
         return nil
+    }
+
+    /// Query the visible name and ID together so a new note can never supply
+    /// the old selection's title. The preflight never asks for Automation.
+    func title(ofSelectedNote id: String) -> String? {
+        guard canIdentifyNoteWithoutPrompt else { return nil }
+        let source = """
+        tell application "Notes"
+            set picked to selection
+            if (count of picked) is not 1 then return {}
+            set n to item 1 of picked
+            return {id of n, name of n}
+        end tell
+        """
+        var error: NSDictionary?
+        guard let pair = NSAppleScript(source: source)?.executeAndReturnError(&error),
+              error == nil, pair.numberOfItems == 2, pair.atIndex(1)?.stringValue == id else { return nil }
+        return pair.atIndex(2)?.stringValue
     }
 
     /// 只保留身份及错误码用于诊断，不记录笔记、脚本或系统返回的原始错误描述。
@@ -384,7 +408,7 @@ final class NotesBridge {
     }
 
     private func selectedNotesRange() -> (AXUIElement, CFRange)? {
-        guard let focused = focusedNotesTextElement(),
+        guard !IsSecureEventInputEnabled(), let focused = focusedNotesTextElement(), !AXText.isProtected(focused),
               AXText.attribute(focused, kAXRoleAttribute) as? String == kAXTextAreaRole,
               let range = AXText.range(of: focused), range.location >= 0, range.length > 0 else { return nil }
         return (focused, range)
@@ -409,7 +433,7 @@ final class NotesBridge {
     /// 包含零长光标的快照，用于异步 URL/模板写回。
     func readTextSnapshot(allowInactiveNotes: Bool = false) -> SelectionSnapshot? {
         if let snapshotReader { return snapshotReader() }
-        guard let focused = focusedNotesTextElement(allowInactiveNotes: allowInactiveNotes),
+        guard !IsSecureEventInputEnabled(), let focused = focusedNotesTextElement(allowInactiveNotes: allowInactiveNotes), !AXText.isProtected(focused),
               let role = AXText.attribute(focused, kAXRoleAttribute) as? String,
               role == kAXTextAreaRole,
               let r = AXText.range(of: focused), r.location >= 0, r.length >= 0,

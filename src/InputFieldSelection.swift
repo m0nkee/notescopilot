@@ -385,7 +385,7 @@ enum InputFieldBridge {
 
     private enum CaretFocus: Equatable { case ready, restoring, changed }
 
-    private static func selection(in element: AXUIElement) -> SelectionExtent? {
+    static func selection(in element: AXUIElement) -> SelectionExtent? {
         if let ranges = AXText.attribute(element, kAXSelectedTextRangesAttribute) as? [Any], ranges.count > 1 { return nil }
         let range = AXText.range(of: element)
         if let range, range.location >= 0, range.length > 0 { return .characters(range) }
@@ -520,7 +520,7 @@ enum InputFieldBridge {
     }
 
     static func anchor(in app: NSRunningApplication, allowPointerLookup: Bool = true) -> TextSelectionAnchor? {
-        guard AXIsProcessTrusted(), !app.isTerminated, app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+        guard !IsSecureEventInputEnabled(), AXIsProcessTrusted(), !app.isTerminated, app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
               app.bundleIdentifier != NotesBridge.notesBundleID else { return nil }
         let axApp = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(axApp, 0.2)

@@ -619,3 +619,14 @@
 "Ask a follow-up…" = "继续追问…";
 
 "Insert" = "插入";
+
+"Context: selection only" = "上下文：仅选中文字";
+"Context: selection + reference" = "上下文：选中文字与参考信息";
+"Preview what Explain will send" = "预览解释工具发送的内容";
+"Source" = "来源";
+"Nearby text" = "附近原文";
+"Application" = "应用";
+"Before selection" = "选区之前";
+"After selection" = "选区之后";
+"Saved for this app" = "已为此应用记住";
+"Remember Explain options for this app" = "为此应用记住解释偏好";

@@ -41,6 +41,7 @@ final class InputFieldHostApp {
     private let composing = CompositionFixture()
     let webWindow = NSWindow(contentRect: NSRect(x: 180, y: 210, width: 480, height: 320),
                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+    let alternateTab: WKWebView
     let webView: WKWebView
     var webField: String?
     var shortcutKeys = ""
@@ -62,6 +63,8 @@ final class InputFieldHostApp {
         NSApp.mainMenu = mainMenu
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
+        alternateTab = WKWebView(frame: .zero, configuration: config)
+        alternateTab.loadHTMLString("<textarea id='editor'>开头🙂 目标 / 目标 OTHER-TAB</textarea>", baseURL: nil)
         webView = WKWebView(frame: .zero, configuration: config)
         webWindow.title = "NotesCopilot 网页输入框测试"
         webWindow.contentView = webView
@@ -70,8 +73,10 @@ final class InputFieldHostApp {
             <input id="webPassword" type="password"><input id="webReadonly" readonly>
             <div id="webRich" contenteditable="true" role="textbox"></div>
             <style>.ProseMirror { white-space: pre-wrap; white-space: break-spaces; }</style>
+            <p>Adjacent chat message before: fixture-secret-A.</p>
             <div id="webEditor" class="ProseMirror" data-native-chat-prompt-editor="true"
                  contenteditable="true" role="textbox" aria-multiline="true"></div>
+            <p>Adjacent chat message after: fixture-secret-B.</p>
             <p id="webStatic"></p>
             <script>var edits = 0; document.addEventListener('input', () => edits++);</script>
             """, baseURL: nil)
@@ -165,6 +170,17 @@ final class InputFieldHostApp {
                 """) { _, error in
                 self.writeState(command, webValue: error?.localizedDescription ?? "")
             }
+            return
+        case "switchExplainTab":
+            webWindow.contentView = alternateTab
+            NSApp.activate(ignoringOtherApps: true)
+            webWindow.makeKeyAndOrderFront(nil)
+            webWindow.makeFirstResponder(alternateTab)
+            alternateTab.evaluateJavaScript("""
+                const field = document.getElementById('editor');
+                field.focus();
+                field.setSelectionRange(\(range.location), \(NSMaxRange(range)));
+                """) { _, error in self.writeState(command, webValue: error?.localizedDescription ?? "") }
             return
         case "undoWeb":
             webView.evaluateJavaScript("document.execCommand('undo')") { _, _ in self.reportWebState(command) }
