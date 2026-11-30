@@ -62,7 +62,17 @@ do {
     check(ExplainCapture.allowsNearby(appID: "com.stablyai.orca", editable: true, editorClasses: ["ProseMirror"]),
           "Orca requires a verified editable composer before taking either sentence")
     let isolated = ExplainReference.nearby(left: "another message\n", right: "\r\nanother message")
-    check(isolated.fields.isEmpty, "no neighboring paragraph or message")
+    check(!isolated.hasNearbyText && isolated.fields.isEmpty, "no neighboring paragraph or message")
+    let leftOnly = ExplainReference.nearby(left: "Cache ", right: " https://example.com")
+    let rightOnly = ExplainReference.nearby(left: "  \t", right: " frees keys.")
+    check(leftOnly.hasNearbyText && leftOnly.before != nil && leftOnly.after == nil
+          && rightOnly.hasNearbyText && rightOnly.before == nil && rightOnly.after != nil,
+          "either safe side makes Nearby text available")
+    check(!leftOnly.choosing(ExplainOptions()).hasNearbyText,
+          "a default-off switch omits available text from the preview")
+    let changed = leftOnly.verified(against: rightOnly)
+    check(!changed.hasNearbyText && changed.choosing(ExplainOptions(nearby: true)).fields.isEmpty,
+          "a nearby opt-in cannot restore unverified text after a selection change")
     check(candidate.verified(against: .init(application:"Notes",title:"different",before:"new",after:"fixture-suffix"))
           == .init(application:"Notes",after:"fixture-suffix"), "verify each previewed field and omit changed data")
     let suite = "test-explain-options-" + UUID().uuidString, app = "test.bundle"
@@ -79,6 +89,16 @@ do {
           && candidate.choosing(saved) == .init(before: candidate.before, after: candidate.after)
           && (prefs.dictionary(forKey: key) as? [String: Bool]) == oldFlags,
           "upgrades respect an explicit source opt-out and nearby opt-in")
+    for (available, expected) in [(leftOnly, ["before"]), (rightOnly, ["after"]), (isolated, [])] {
+        let request = try AIService.completionRequest(instruction: "Explain", context: original, contextKind: .selection,
+                                                     configuration: config, reference: available.choosing(saved))
+        let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+        let messages = body["messages"] as! [[String: String]]
+        let reference = messages.count == 3 ? messages[1]["content"]!.components(separatedBy: "\n").dropFirst().joined(separator: "\n") : "{}"
+        let fields = try JSONDecoder().decode([String: String].self, from: Data(reference.utf8))
+        check(Set(fields.keys) == Set(expected) && messages.count == (expected.isEmpty ? 2 : 3),
+              "saved nearby opt-in sends only available sides: \(expected)")
+    }
     check(ExplainOptions.saved(for: "another.app", in: prefs) == initial
           && ExplainOptions.saved(for: nil, in: prefs) == initial, "saved options only apply to their host")
     let noTitle = ExplainOptions(source: true, title: false, nearby: false)

@@ -281,7 +281,7 @@ struct SelectionToolsView: View {
             .lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func option(_ label: String, _ key: WritableKeyPath<ExplainOptions, Bool>, enabled: Bool) -> some View {
+    private func option(_ label: String, _ key: WritableKeyPath<ExplainOptions, Bool>, enabled: Bool = true) -> some View {
         Toggle(L10n.text(label), isOn: Binding(get: { model.explainOptions[keyPath: key] },
                                               set: { model.setExplainOption(key, $0) })).disabled(!enabled)
     }
@@ -302,7 +302,9 @@ struct SelectionToolsView: View {
                     HStack {
                         option("Source", \.source, enabled: model.explainAvailable.application != nil)
                         option("Title", \.title, enabled: model.explainOptions.source && model.explainAvailable.title != nil)
-                        option("Nearby text", \.nearby, enabled: model.explainAvailable.before != nil || model.explainAvailable.after != nil)
+                        if model.explainAvailable.hasNearbyText {
+                            option("Nearby text", \.nearby)
+                        }
                     }
                 }
                 ScrollView {

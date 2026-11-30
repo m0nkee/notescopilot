@@ -505,7 +505,7 @@ final class SelectionAIPanel: NSObject, ObservableObject {
     var explainPreview: ExplainReference { explainAvailable.choosing(explainOptions) }
 
     func toggleExplainPreview() {
-        if phase == .menu { refreshExplain() }
+        if !explainExpanded { refreshExplain() }
         explainExpanded.toggle()
         present(phase)
     }
@@ -529,7 +529,7 @@ final class SelectionAIPanel: NSObject, ObservableObject {
     }
 
     func updateOpenExplainPreview() {
-        if phase == .menu && explainExpanded { refreshExplain() }
+        if explainExpanded && (phase == .menu || phase == .review) { refreshExplain() }
     }
 
     @Published var customInstruction = ""

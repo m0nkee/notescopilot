@@ -519,13 +519,26 @@ enum InputFieldBridge {
         return focus
     }
 
+    private static func focusedElement(in app: NSRunningApplication, application: AXUIElement) -> AXUIElement? {
+        if let focused = AXText.element(application, kAXFocusedUIElementAttribute) { return focused }
+        // Some Chromium hosts only publish the active field on the system-wide
+        // accessibility object. Accept that element only when it still belongs
+        // to the same frontmost application, then verify its window below.
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, 0.2)
+        guard let candidate = AXText.element(system, kAXFocusedUIElementAttribute) else { return nil }
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(candidate, &pid) == .success, pid == app.processIdentifier else { return nil }
+        return candidate
+    }
+
     static func anchor(in app: NSRunningApplication, allowPointerLookup: Bool = true) -> TextSelectionAnchor? {
         guard !IsSecureEventInputEnabled(), AXIsProcessTrusted(), !app.isTerminated, app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
               app.bundleIdentifier != NotesBridge.notesBundleID else { return nil }
         let axApp = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(axApp, 0.2)
         guard let window = AXText.element(axApp, kAXFocusedWindowAttribute) else { return nil }
-        let focused = AXText.element(axApp, kAXFocusedUIElementAttribute)
+        let focused = focusedElement(in: app, application: axApp)
         if let focused, AXText.isProtected(focused) { return nil }
 
         func find(from start: AXUIElement, focusedPath: Bool) -> TextSelectionAnchor? {

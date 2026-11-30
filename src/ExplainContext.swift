@@ -8,6 +8,8 @@ struct ExplainReference: Equatable {
     var before: String?
     var after: String?
 
+    var hasNearbyText: Bool { before != nil || after != nil }
+
     var fields: [String: String] {
         ["application": application, "title": title, "before": before, "after": after].compactMapValues { $0 }
     }
