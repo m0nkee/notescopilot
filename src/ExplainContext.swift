@@ -56,7 +56,7 @@ struct ExplainReference: Equatable {
 }
 
 struct ExplainOptions: Equatable {
-    var source = false
+    var source = true
     var title = true
     var nearby = false
 

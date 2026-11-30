@@ -68,11 +68,24 @@ do {
     let suite = "test-explain-options-" + UUID().uuidString, app = "test.bundle"
     let prefs = UserDefaults(suiteName: suite)!
     defer { prefs.removePersistentDomain(forName: suite) }
-    let selected = ExplainOptions(source: true, title: false, nearby: true)
-    selected.save(for: app, in: prefs)
-    check(ExplainOptions.saved(for: app, in: prefs) == selected && ExplainOptions.saved(for: "another.app", in: prefs) == .init()
-          && (prefs.dictionary(forKey: "nc.explain.options." + app) as? [String:Bool])?.count == 3,
-          "only explicitly saved flags are scoped to the application")
+    let initial = ExplainOptions(source: true, title: true, nearby: false)
+    let key = "nc.explain.options." + app
+    check(ExplainOptions.saved(for: app, in: prefs) == initial && prefs.object(forKey: key) == nil,
+          "without a saved preference Explain includes verified source and leaves nearby text off")
+    let oldFlags = ["source": false, "title": true, "nearby": true]
+    prefs.set(oldFlags, forKey: key)
+    let saved = ExplainOptions.saved(for: app, in: prefs)
+    check(saved == ExplainOptions(source: false, title: true, nearby: true)
+          && candidate.choosing(saved) == .init(before: candidate.before, after: candidate.after)
+          && (prefs.dictionary(forKey: key) as? [String: Bool]) == oldFlags,
+          "upgrades respect an explicit source opt-out and nearby opt-in")
+    check(ExplainOptions.saved(for: "another.app", in: prefs) == initial
+          && ExplainOptions.saved(for: nil, in: prefs) == initial, "saved options only apply to their host")
+    let noTitle = ExplainOptions(source: true, title: false, nearby: false)
+    noTitle.save(for: app, in: prefs)
+    check(ExplainOptions.saved(for: app, in: prefs) == noTitle
+          && candidate.choosing(noTitle) == .init(application: candidate.application),
+          "remembering a title opt-out keeps only the application name")
 } catch { check(false, "constructing Explain requests: \(error)") }
 
 typealias S = SelAIState

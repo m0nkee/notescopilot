@@ -9,7 +9,7 @@
 
 Apple 备忘录与其他 Mac 应用里的原生写作工具，可连接自己的云端或本地模型。
 
-[下载 v2.14.0 · Apple Silicon](https://github.com/m0nkee/notescopilot/releases/download/v2.14.0/NotesCopilot-2.14.0-arm64.dmg) · [发布说明与 SHA-256](https://github.com/m0nkee/notescopilot/releases/tag/v2.14.0) · [English](README.en.md)
+[下载 v2.14.1 · Apple Silicon](https://github.com/m0nkee/notescopilot/releases/download/v2.14.1/NotesCopilot-2.14.1-arm64.dmg) · [发布说明与 SHA-256](https://github.com/m0nkee/notescopilot/releases/tag/v2.14.1) · [English](README.en.md)
 
 </div>
 
@@ -30,7 +30,7 @@ Apple 备忘录与其他 Mac 应用里的原生写作工具，可连接自己的
 
 ### 解释时带上上下文（2.14）
 
-选中「驱逐」，按两次 `M`。摘录旁的「上下文：仅选中文字」是默认值。展开后可查看选区全文，并分别启用「来源」和「附近原文」。例如，Redis 缓存笔记的标题可以帮助解释键淘汰，而提到 kubelet 和 Pod 的同段原文可以把同一个词定位到 Kubernetes。关闭「标题」可只保留应用名。按 `E` 直接解释，只有点「为此应用记住解释偏好」才会保存开关，本次可随时覆盖。
+选中「驱逐」，按两次 `M`，展开摘录下的「上下文」可预览解释将发送的内容。从 v2.14.1 起，若尚未为这个应用保存偏好，「来源」默认开启，会附带可核实的应用名和标题。「附近原文」默认关闭。关闭「标题」可只保留应用名，关闭「来源」则两者都省略。例如，Redis 缓存笔记的标题有助于解释键淘汰。若同段提到了 kubelet 和 Pod，可勾选「附近原文」，帮助判断这里是否指 Kubernetes 驱逐。按 `E` 发送。只有点「为此应用记住解释偏好」才会保存开关，升级后仍沿用已保存的选择。
 
 附近原文限同一编辑器、同段内的前后各一句，合计最多 300 个用户可见字符。Apple 备忘录依靠原编辑器、范围和可核对的笔记身份；Safari、Chrome 依靠当前网页的辅助功能节点，标题或附近文字可能缺失；Orca 仅尝试当前输入框，聊天消息之间不会补文。只读页面可用的字段取决于宿主；来源无法绑定的系统服务仅发送选区。切换页面或选区后，发送和重新生成会重新核对并移除失效字段。附加字段仅在本机内存短暂保留，含链接或路径的附加字段会省略。结果仍写回原选区。[合成评测与宿主验证](docs/validation/explain-2.14.0.md)
 

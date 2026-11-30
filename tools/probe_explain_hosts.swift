@@ -57,11 +57,10 @@ import Carbon
         let panel = SelectionAIPanel(request: req, defaults: prefs)
         panel.showLauncher(at: anchor)
         panel.openTools()
-        print("Menu", panel.original == term, "noRequest", req.task == nil, "default", panel.explainPreview.fields.isEmpty)
+        print("Menu", panel.original == term, "noRequest", req.task == nil, "options", panel.explainOptions,
+              "collapsedFields", panel.explainPreview.fields.keys.sorted())
         await pause(180)
         panel.toggleExplainPreview()
-        panel.setExplainOption(\.source, true)
-        panel.setExplainOption(\.nearby, true)
         func report(_ step: String) {
             let p = panel.explainPreview
             print(step, "fields", p.fields.keys.sorted(), "app", p.application == host.localizedName,
@@ -69,14 +68,27 @@ import Carbon
                   "before", p.before?.contains("Cache") == true, "after", p.after?.contains("frees keys") == true,
                   "other paragraph", (p.before ?? "").contains("Previous") || (p.after ?? "").contains("Other message"))
         }
-        report("Preview")
-        panel.run(selectionQuickActions.first { $0.titleKey == "Explain" }!)
-        await req.task?.value
-        report("First")
-        panel.regenerate()
-        await req.task?.value
-        report("Regenerate")
-        print("Wire equals preview", payloads.count == 2 && payloads.allSatisfy { $0 == panel.explainPreview.fields })
+        func checkRequests(_ label: String) async {
+            let start = payloads.count
+            let preview = panel.explainPreview.fields
+            report(label)
+            panel.run(selectionQuickActions.first { $0.titleKey == "Explain" }!)
+            await req.task?.value
+            panel.regenerate()
+            await req.task?.value
+            print(label, "wire equals preview", payloads.count == start + 2
+                  && payloads.dropFirst(start).allSatisfy { $0 == preview } && panel.explainPreview.fields == preview)
+            panel.chooseAnotherTool()
+        }
+        await checkRequests("Default")
+        panel.setExplainOption(\.title, false)
+        await checkRequests("Title off")
+        panel.setExplainOption(\.source, false)
+        await checkRequests("Source off")
+        panel.setExplainOption(\.source, true)
+        panel.setExplainOption(\.title, true)
+        panel.setExplainOption(\.nearby, true)
+        await checkRequests("With nearby text")
         panel.hide()
     }
 
