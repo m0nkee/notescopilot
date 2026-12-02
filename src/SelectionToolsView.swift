@@ -365,7 +365,7 @@ struct SelectionToolsView: View {
                 .buttonStyle(.borderless)
                 .disabled(model.writing || model.original.isEmpty || model.result.isEmpty)
             }
-            if !model.result.isEmpty {
+            if !model.result.isEmpty || model.resultEdited {
                 if model.showingDiff {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 2) {

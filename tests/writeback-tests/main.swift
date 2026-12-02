@@ -147,6 +147,12 @@ Task { @MainActor in
     check(cancelledDuringLookup != nil && pasteMenus == ["Paste and Retain Style"] && standardPastes == 1,
           "cancellation after a missing menu prevents all later menu actions")
 
+    check(MarkdownDocument.selectionHTML(" 术语 & <字>\n\n第二句。 ") == nil,
+          "plain Notes selection edits preserve the user's whitespace and paragraph boundaries")
+    check(MarkdownDocument.selectionHTML("一个**术语**") == "一个<strong>术语</strong>",
+          "inline formatting in a Notes selection does not add a paragraph break before the suffix")
+    check(MarkdownDocument.selectionHTML("# 标题\n- 清单") == MarkdownDocument.html("# 标题\n- 清单"),
+          "structured Notes results keep their native block formatting")
     let htmlText = "用于验证中文😀 & < > \" ' 粗体 链接"
     let htmlFragment = "<p>用于验证中文😀 &amp; &lt; &gt; &quot; &#39; <strong>粗体</strong> <a href=\"https://example.invalid/path?a=1&amp;b=2\">链接</a></p>"
     do {

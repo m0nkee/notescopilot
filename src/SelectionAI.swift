@@ -194,7 +194,9 @@ final class SelectionWatcher {
     private func poll() {
         guard SelectionScope.isEnabled(in: defaults) else { return }
         if !panel.isSourceAllowed { scopeDidChange() }
-        if panel.writing { return }
+        if panel.writing || (panel.hasOpenedSelection && (panel.phase == .working || panel.phase == .review || panel.isComposingFollowUp)) {
+            return
+        }
         if panel.isStandaloneSession || panel.isServiceSession
             || (panel.hasOpenedSelection && !panel.isInputSession && panel.panelIsKey) {
             polling = SelectionPollingState()
@@ -450,7 +452,6 @@ final class SelectionAIRequest {
         guard !busy, resultText != text else { return }
         writeOperationID = nil
         resultText = text
-        onChange?()
     }
 
     var resultEdited: Bool { !generatedText.isEmpty && resultText != generatedText }
@@ -790,15 +791,14 @@ final class SelectionAIPanel: NSObject, ObservableObject {
     func canReceiveHostShortcut(in app: NSRunningApplication, requiresCompositionCheck: Bool = false) -> Bool {
         guard !writing, !IsSecureEventInputEnabled(), phase == .launcher || panel?.isVisible != true, allowsHost(app),
               AXIsProcessTrusted(), NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else { return false }
-        if requiresCompositionCheck && Self.chineseCandidateWindowIsAbsent() != true { return false }
         let application = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(application, 0.03)
+        if requiresCompositionCheck && Self.chineseCandidateWindowIsAbsent(in: application) != true { return false }
         var value: CFTypeRef?
         let focus = AXUIElementCopyAttributeValue(application, kAXFocusedUIElementAttribute as CFString, &value)
-        guard focus == .success, let value, CFGetTypeID(value) == AXUIElementGetTypeID() else {
-            return focus == .noValue || (!requiresCompositionCheck && focus == .attributeUnsupported)
+        guard let field = InputFieldBridge.focusedElement(in: app, application: application, appFocus: (focus, value)) else {
+            return !requiresCompositionCheck && (focus == .noValue || focus == .attributeUnsupported)
         }
-        let field = value as! AXUIElement
         guard !AXText.isProtected(field) else { return false }
         if !requiresCompositionCheck { return !AXText.isComposing(field) }
 
@@ -823,9 +823,7 @@ final class SelectionAIPanel: NSObject, ObservableObject {
         }
     }
 
-    private static func chineseCandidateWindowIsAbsent() -> Bool? {
-        // Inspect only WindowServer metadata. No window title, pixels, or
-        // screen recording permission is needed.
+    static func chineseCandidateWindowIsAbsent(in application: AXUIElement) -> Bool? {
         guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]] else { return nil }
         let inputPIDs = Set(NSWorkspace.shared.runningApplications.compactMap { app -> pid_t? in
@@ -833,17 +831,26 @@ final class SelectionAIPanel: NSObject, ObservableObject {
                   id == "com.apple.inputmethod.SCIM" || id == "com.apple.inputmethod.TCIM" else { return nil }
             return app.processIdentifier
         })
-        return !windows.contains { info in
-            guard let owner = info[kCGWindowOwnerPID as String] as? pid_t else { return false }
-            return inputPIDs.contains(owner)
+        if windows.contains(where: { ($0[kCGWindowOwnerPID as String] as? pid_t).map(inputPIDs.contains) == true }) { return false }
+        guard let hostWindows = AXText.attribute(application, kAXWindowsAttribute) as? [AXUIElement] else { return nil }
+        for window in hostWindows where AXText.attribute(window, kAXSubroleAttribute) as? String == kAXDialogSubrole {
+            guard let children = AXText.attribute(window, kAXChildrenAttribute) as? [AXUIElement] else { return nil }
+            if children.contains(where: { AXText.attribute($0, kAXIdentifierAttribute) as? String == "InputMethodCandidateList" }) {
+                return false
+            }
         }
+        return true
     }
 
-    func openFromHostShortcut(in app: NSRunningApplication, requiresCompositionCheck: Bool = false) -> Bool {
+    func openFromHostShortcut(in app: NSRunningApplication, requiresCompositionCheck: Bool = false,
+                              onUnavailable: @escaping () -> Void = {}) -> Bool {
         guard canReceiveHostShortcut(in: app, requiresCompositionCheck: requiresCompositionCheck) else { return false }
         // Resolve the live selection and focus the panel outside the event tap.
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.canReceiveHostShortcut(in: app, requiresCompositionCheck: requiresCompositionCheck) else { return }
+            guard let self, self.canReceiveHostShortcut(in: app, requiresCompositionCheck: requiresCompositionCheck) else {
+                onUnavailable()
+                return
+            }
             var current: TextSelectionAnchor?
             if app.bundleIdentifier == NotesBridge.notesBundleID {
                 current = self.notes.selectionAnchor()
@@ -851,7 +858,7 @@ final class SelectionAIPanel: NSObject, ObservableObject {
                 input.bounds = input.extent.bounds(in: input.element)
                 current = input
             }
-            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else { return }
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else { onUnavailable(); return }
             if let current {
                 self.prepareLauncher(at: current)
                 self.openTools()
@@ -1022,11 +1029,14 @@ final class SelectionAIPanel: NSObject, ObservableObject {
     }
 
     func updateResult(_ text: String) {
+        guard phase == .review, !writing, result != text else { return }
+        objectWillChange.send()
         request.editResult(text)
-        if request.resultEdited {
-            status = L10n.text("Your edits will be used when writing the result.")
+        if !staleSelection {
+            status = request.resultEdited ? L10n.text("Your edits will be used when writing the result.") : ""
         }
-        present(.review)
+        panel?.contentView?.layoutSubtreeIfNeeded()
+        if let size = panel?.contentView?.fittingSize { panel?.setContentSize(size) }
     }
 
     func showDiff() {
@@ -1130,7 +1140,7 @@ final class SelectionAIPanel: NSObject, ObservableObject {
         request.writeResult(using: { target, text, valid, completed in
             let end = target.range.location + target.range.length
             let range = append ? CFRange(location: end, length: 0) : target.range
-            self.notes.writeWhenNotesActive(in: target, text: text, range: range, html: MarkdownDocument.html(text),
+            self.notes.writeWhenNotesActive(in: target, text: text, range: range, html: MarkdownDocument.selectionHTML(text),
                                             isOperationValid: valid, completion: completed)
         }) { [weak self] error in
             guard let self else { return }
@@ -1235,7 +1245,9 @@ final class SelectionAIPanel: NSObject, ObservableObject {
                 window.makeFirstResponder(nil)
             }
         }
-        window.cancelInstruction = phase == .menu && isComposingFollowUp ? { [weak self] in self?.cancelFollowUp() } : nil
+        window.cancelInstruction = nil
+        if phase == .menu && isComposingFollowUp { window.cancelInstruction = { [weak self] in self?.cancelFollowUp() } }
+        else if phase == .menu && isStandaloneSession { window.cancelInstruction = { [weak self] in self?.dismiss() } }
     }
 
     private static func screenRect(for quartz: CGRect?) -> NSRect {

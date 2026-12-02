@@ -48,7 +48,10 @@ enum SelectionScope: String {
     }
 
     static func allows(identity: String, in defaults: UserDefaults = .standard) -> Bool {
-        guard allowsGlobalSelection(in: defaults) else { return false }
+        allowsGlobalSelection(in: defaults) && passesAppList(identity, in: defaults)
+    }
+
+    static func passesAppList(_ identity: String, in defaults: UserDefaults = .standard) -> Bool {
         let apps = Set(privacyApps(in: defaults))
         return privacyMode(in: defaults) == .allowlist ? apps.contains(identity) : !apps.contains(identity)
     }
@@ -466,7 +469,7 @@ enum InputFieldBridge {
         let application = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(application, 0.15)
         guard let window = AXText.element(application, kAXFocusedWindowAttribute),
-              let element = AXText.element(application, kAXFocusedUIElementAttribute),
+              let element = focusedElement(in: app, application: application),
               let field = instructionField(in: element) else { return nil }
         let caret = InstructionCaret(host: InputFieldHost(application: app, window: window, editable: true),
                                      element: element, field: field, document: document(of: window),
@@ -489,8 +492,8 @@ enum InputFieldBridge {
         var focused: CFTypeRef?
         let status = AXUIElementCopyAttributeValue(application, kAXFocusedUIElementAttribute as CFString, &focused)
         let focus: CaretFocus
-        if status == .success, let focused {
-            guard CFGetTypeID(focused) == AXUIElementGetTypeID(), CFEqual(focused, element) else { return .changed }
+        if let live = focusedElement(in: app, application: application, appFocus: (status, focused)) {
+            guard CFEqual(live, element) else { return .changed }
             focus = .ready
         } else if status == .noValue || (status == .success && focused == nil) {
             // The same editor may briefly lose reported focus during an
@@ -513,14 +516,24 @@ enum InputFieldBridge {
 
         if focus == .ready {
             guard let liveWindow = AXText.element(application, kAXFocusedWindowAttribute), CFEqual(liveWindow, window),
-                  let liveEditor = AXText.element(application, kAXFocusedUIElementAttribute), CFEqual(liveEditor, element)
+                  let liveEditor = focusedElement(in: app, application: application), CFEqual(liveEditor, element)
             else { return .changed }
         }
         return focus
     }
 
-    private static func focusedElement(in app: NSRunningApplication, application: AXUIElement) -> AXUIElement? {
-        if let focused = AXText.element(application, kAXFocusedUIElementAttribute) { return focused }
+    static func focusedElement(in app: NSRunningApplication, application: AXUIElement,
+                               appFocus: (AXError, CFTypeRef?)? = nil) -> AXUIElement? {
+        var value: CFTypeRef?
+        let status: AXError
+        if let appFocus { (status, value) = appFocus }
+        else { status = AXUIElementCopyAttributeValue(application, kAXFocusedUIElementAttribute as CFString, &value) }
+        if status == .success, let value {
+            guard CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+            return (value as! AXUIElement)
+        }
+        guard status == .noValue || status == .attributeUnsupported || status == .success,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else { return nil }
         // Some Chromium hosts only publish the active field on the system-wide
         // accessibility object. Accept that element only when it still belongs
         // to the same frontmost application, then verify its window below.
@@ -528,7 +541,9 @@ enum InputFieldBridge {
         AXUIElementSetMessagingTimeout(system, 0.2)
         guard let candidate = AXText.element(system, kAXFocusedUIElementAttribute) else { return nil }
         var pid: pid_t = 0
-        guard AXUIElementGetPid(candidate, &pid) == .success, pid == app.processIdentifier else { return nil }
+        guard AXUIElementGetPid(candidate, &pid) == .success, pid == app.processIdentifier,
+              let owner = AXText.element(candidate, kAXWindowAttribute),
+              let window = AXText.element(application, kAXFocusedWindowAttribute), CFEqual(owner, window) else { return nil }
         return candidate
     }
 
@@ -828,10 +843,10 @@ enum InputFieldBridge {
         let element = original.anchor.element
         let axApp = AXUIElementCreateApplication(app.processIdentifier)
         func ready(at range: CFRange) -> Bool {
-            guard isValid(), NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier,
+            guard isValid(), !IsSecureEventInputEnabled(), NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier,
                   let window = AXText.element(axApp, kAXFocusedWindowAttribute), CFEqual(window, original.host.window),
-                  let focused = AXText.element(axApp, kAXFocusedUIElementAttribute), CFEqual(focused, element),
-                  !AXText.isProtected(element), isWritable(element),
+                  let focused = focusedElement(in: app, application: axApp), CFEqual(focused, element),
+                  !AXText.isProtected(element), !AXText.isComposing(element), isWritable(element),
                   let current = AXText.range(of: element), current.location == range.location, current.length == range.length,
                   let currentValue = AXText.attribute(element, kAXValueAttribute) as? String,
                   currentValue.utf16.elementsEqual(value.utf16) else { return false }

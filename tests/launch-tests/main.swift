@@ -462,6 +462,13 @@ struct LaunchTests {
         await request.task?.value
         check(panel.phase == .review && panel.original == "  蓝色雨伞\n" && panel.action?.name == "翻译",
               "T starts a translation review before a selection follow-up")
+        let reviewContent = window.contentView
+        panel.updateResult("")
+        check(panel.resultEdited && window.contentView === reviewContent && !panel.canFollowUp,
+              "clearing a draft keeps its editor and disables submitting an empty follow-up")
+        panel.updateResult("手工术语")
+        check(panel.result == "手工术语" && window.contentView === reviewContent && panel.canFollowUp,
+              "typing a new draft preserves the editing view")
         sendToolKey("f", code: 3)
         settle()
         guard panel.isComposingFollowUp, let followUpEditor = window.firstResponder as? NSTextView, followUpEditor.isEditable else {
@@ -480,6 +487,7 @@ struct LaunchTests {
               && followUpMessages[1]["role"] == "user"
               && followUpMessages[1]["content"]?.contains("蓝色雨伞") == true
               && followUpMessages[2]["role"] == "assistant"
+              && followUpMessages[2]["content"] == "手工术语"
               && followUpMessages[3]["role"] == "user"
               && followUpMessages[3]["content"] == "请把蓝色改成红色",
               "the selection follow-up wire keeps the original task and edited answer before the new question")

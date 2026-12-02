@@ -521,8 +521,7 @@ struct DoubleMShortcut {
     }
 }
 
-#if NC_APP
-private enum HostShortcutInputSource {
+enum HostShortcutInputSource {
     case layout, chineseIME, unsupported
 
     static var current: Self {
@@ -558,7 +557,6 @@ private enum HostShortcutInputSource {
         return result == noErr && count == 1 && char == 109
     }
 }
-#endif
 
 final class KeywordListener {
     static let shared = KeywordListener()
@@ -824,10 +822,14 @@ final class KeywordListener {
         let app = hostShortcutApp
         let events = heldKeys
         clearHostShortcut()
-        guard let app, !app.isTerminated, !events.isEmpty else { return }
+        guard let app else { return }
+        replay(events, to: app, before: proxy, targetPID: targetPID)
+    }
+
+    private func replay(_ events: [CGEvent], to app: NSRunningApplication,
+                        before proxy: CGEventTapProxy? = nil, targetPID: Int64? = nil) {
+        guard !app.isTerminated, !events.isEmpty, !IsSecureEventInputEnabled() else { return }
         let isFrontmost = NSWorkspace.shared.frontmostApplication == app
-        // Never inject a key buffered in ordinary input into a newly secured field.
-        guard !isFrontmost || !IsSecureEventInputEnabled() else { return }
         for event in events {
             event.setIntegerValueField(.eventSourceUserData, value: Self.replayTag)
             if let proxy, isFrontmost, targetPID == 0 || targetPID == Int64(app.processIdentifier) {
@@ -845,12 +847,12 @@ final class KeywordListener {
         var source: HostShortcutInputSource?
         let key = DoubleMShortcut.key(for: event) { keyCode in
             source = .current
-            guard source == .chineseIME else { return false }
+            guard source != .unsupported else { return false }
             return HostShortcutInputSource.isMInCurrentLayout(
                 keyCode, keyboardType: UInt32(clamping: event.getIntegerValueField(.keyboardEventKeyboardType)))
         }
         guard key == .down || hostShortcut.pendingPID != nil else { return false }
-        let time = ProcessInfo.processInfo.systemUptime
+        let time = TimeInterval(event.timestamp) / 1_000_000_000
         let target = event.getIntegerValueField(.eventTargetUnixProcessID)
         let app = key == .other ? nil : NSWorkspace.shared.frontmostApplication
         let inputSource: HostShortcutInputSource = app == nil ? .unsupported : source ?? .current
@@ -886,8 +888,11 @@ final class KeywordListener {
             replayHostShortcut(before: proxy, targetPID: target)
             return false
         case .match:
-            if let app, MainActor.assumeIsolated({
-                hostShortcutPanel.openFromHostShortcut(in: app, requiresCompositionCheck: requiresCompositionCheck)
+            if let app, let release = event.copy(), MainActor.assumeIsolated({
+                let matched = heldKeys + [release]
+                return hostShortcutPanel.openFromHostShortcut(in: app, requiresCompositionCheck: requiresCompositionCheck) { [weak self] in
+                    self?.replay(matched, to: app)
+                }
             }) {
                 clearHostShortcut()
                 buffer = ""

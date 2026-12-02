@@ -1,5 +1,35 @@
 /* Simplified Chinese interface strings. The keys are the English source text. */
 
+"Check Current App" = "检查当前应用";
+"App: %@" = "应用：%@";
+"Unknown" = "未知";
+"Writing tools: %@ · %@" = "选区写作工具：%@ · %@";
+"On" = "已开启";
+"Off" = "已关闭";
+"Global tools are paused." = "全局工具已暂停。";
+"Global tools are not paused." = "全局工具未暂停。";
+"%@: %@" = "%@：%@";
+"Allowed" = "允许";
+"Excluded" = "排除";
+"Accessibility: %@ · Double M: %@" = "辅助功能：%@ · 双按 M：%@";
+"Granted" = "已授权";
+"Listening" = "监听中";
+"Inactive" = "未监听";
+"Notes Automation: %@" = "备忘录自动化：%@";
+"Unconfirmed" = "未确认";
+"Selection and editing are unknown. Check Selection Writing Tools in Settings › Commands & Expansion." = "选区与编辑能力未知。请在「设置 → 斜杠与文本扩展 → 选区写作工具」检查开关和应用范围。";
+"Selection and editing are unknown. Grant Accessibility access, then check the app again." = "选区与编辑能力未知。请授予辅助功能权限，再检查当前应用。";
+"Focus a text field or select some text in the app, then open this menu again." = "请先在目标应用中点击输入框或选中文字，再打开此菜单。";
+"Until the keyboard listener is active, click the writing tools button beside a selection." = "键盘监听恢复前，可点击选区旁的写作工具浮钮。";
+"Selection or editing is unknown. Focus the original field or select text, then check again." = "选区或编辑能力未知。请点击原输入框或选中文字，再检查一次。";
+"Secure input is active. Try an ordinary text field." = "当前为安全输入。请改用普通输入框。";
+"Finish composing or choosing a candidate, then press M twice." = "请先完成组词或选词，再双按 M。";
+"Selected: %lld characters." = "已选中 %lld 个字符。";
+"Press M twice to open tools. R replaces the selection and A appends to it." = "双按 M 可打开工具。生成后按 R 替换选区，按 A 在选区末尾追加。";
+"Read-only selection. Press M twice, then copy the result with C." = "选区只读。双按 M 使用工具，生成后按 C 复制。";
+"Write-back could not be verified. Copy the result with C." = "无法核实写回位置。生成后可按 C 复制。";
+"No selection. Editable cursor verified. Press M twice to draft, then I to insert here." = "无选区，已核实可编辑光标。双按 M 起草，生成后按 I 插入此处。";
+"No selection. Insertion is unconfirmed. Try the document body or a standard text field." = "无选区，插入能力未确认。请尝试正文或标准输入框。";
 "%@ · %lld character" = "%@ · %lld 字";
 "%@ · %lld characters" = "%@ · %lld 字";
 "%lld note" = "%lld 条笔记";

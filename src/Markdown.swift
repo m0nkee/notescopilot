@@ -145,7 +145,22 @@ enum MarkdownDocument {
     }
 
     static func html(_ markdown: String) -> String {
-        blocks(markdown).map { block in
+        html(for: blocks(markdown))
+    }
+
+    static func selectionHTML(_ markdown: String) -> String? {
+        let content = blocks(markdown)
+        for block in content {
+            if case .paragraph = block { continue }
+            return html(for: content)
+        }
+        let inline = inlineHTML(markdown)
+        let plain = escape(markdown).replacingOccurrences(of: "\n", with: "<br>")
+        return inline == plain ? nil : inline
+    }
+
+    private static func html(for content: [MarkdownBlock]) -> String {
+        content.map { block in
             switch block {
             case .heading(let level, let text): return "<h\(level)>\(inlineHTML(text))</h\(level)>"
             case .paragraph(let text): return "<p>\(inlineHTML(text))</p>"

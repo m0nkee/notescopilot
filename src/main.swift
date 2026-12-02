@@ -16,6 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     let engine = ChatEngine()
     private var statusItem: NSStatusItem!
+    private var menuTarget: NSRunningApplication?
     private var panel: NSPanel!
     private var settingsWindow: NSWindow?
     private var libraryWindow: NSWindow?
@@ -277,6 +278,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let statusLine = NSMenuItem(title: L10n.text("Keyboard listener: Checking…"), action: nil, keyEquivalent: "")
         statusLine.isEnabled = false
         menu.addItem(statusLine)
+        add(L10n.text("Check Current App"), #selector(checkCurrentApp), target: self)
         add(L10n.text("Check Permissions and Log"), #selector(selfCheck), target: self)
         menu.addItem(.separator())
         add(L10n.text("Open Panel (⇧⌘Space)"), #selector(showPanel), target: self)
@@ -293,6 +295,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         add(L10n.text("Quit NotesCopilot"), #selector(NSApplication.terminate(_:)), "q", target: nil)
         statusItem.menu = menu
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        if menu === statusItem.menu { menuTarget = FrontmostTracker.shared.menuTarget }
+    }
+
+    @objc private func checkCurrentApp() {
+        let alert = NSAlert()
+        alert.messageText = L10n.text("Check Current App")
+        alert.informativeText = WritingToolsInspection.report(for: menuTarget)
+        alert.addButton(withTitle: L10n.text("OK"))
+        alert.runModal()
     }
 
     /// 菜单展开时刷新监听状态行，让「斜杠不生效」一眼可诊断

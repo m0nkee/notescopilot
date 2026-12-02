@@ -82,6 +82,23 @@ extension LaunchTests {
         check(SelectionScope.current(in: prefs) == .notes && !panel.isInputSession && requests.isEmpty,
               "default Notes scope ignores a real external text selection")
         check(!panel.openFromHostShortcut(in: host), "the shortcut cannot open outside the default Notes scope")
+        check(WritingToolsInspection.report(for: host, defaults: prefs).contains(L10n.text(
+            "Selection and editing are unknown. Check Selection Writing Tools in Settings › Commands & Expansion.")),
+            "inspection reports scope before inspecting an excluded editor")
+        prefs.set(SelectionScope.global.rawValue, forKey: SelectionScope.defaultsKey)
+        let selectionReport = WritingToolsInspection.report(for: host, defaults: prefs)
+        check(selectionReport.contains(L10n.format("Selected: %lld characters.", Int64(2)))
+              && selectionReport.contains(L10n.text("Press M twice to open tools. R replaces the selection and A appends to it."))
+              && !selectionReport.contains(sample), "inspection verifies a writable selection without displaying field contents")
+        prefs.set(true, forKey: SelectionScope.pausedKey)
+        prefs.set([host.bundleIdentifier!], forKey: SelectionScope.privacyAppsKey)
+        let excludedReport = WritingToolsInspection.report(for: host, defaults: prefs)
+        check(excludedReport.contains(L10n.text("Global tools are paused.")) && excludedReport.contains(L10n.text("Excluded"))
+              && !excludedReport.contains(L10n.format("Selected: %lld characters.", Int64(2))),
+              "paused and excluded states are visible without inspecting the selection")
+        prefs.removeObject(forKey: SelectionScope.pausedKey)
+        prefs.removeObject(forKey: SelectionScope.privacyAppsKey)
+        prefs.removeObject(forKey: SelectionScope.defaultsKey)
         watcher.stop()
         if ProcessInfo.processInfo.environment["NC_TEST_GLOBAL_KEYS"] == "0" {
             print("SKIP  global keyboard event injection; testing native selection and panel entry points directly")
@@ -453,7 +470,8 @@ extension LaunchTests {
 
         try await send("second")
         try await Task.sleep(nanoseconds: 750_000_000)
-        check(panel.phase == .launcher && panel.isInputSession, "a new selection reopens the launcher after a detached result")
+        check(panel.phase == .review && panel.result == "What is this?" && !panel.canWrite,
+              "a new host selection leaves the detached result available to copy")
         panel.hide()
         watcher.scopeDidChange()
         try await send("first")
