@@ -185,19 +185,21 @@ extension LaunchTests {
             try await send("inspect-intervening-key")
             check(!panel.panelIsKey && state()["shortcutKeys"] == "mam" && (!directKeyboard || state()["first"] == "fixture mam"),
                   "the event tap does not reorder ordinary typing")
-            try await prepareHost("shortcutDraft")
-            try postHostKey(46, "m", down: true)
-            try await Task.sleep(nanoseconds: 65_000_000)
-            try postHostKey(46, "m", down: true, repeating: true)
-            try await Task.sleep(nanoseconds: 65_000_000)
-            try postHostKey(46, "m", down: true, repeating: true)
-            try await Task.sleep(nanoseconds: 65_000_000)
-            try postHostKey(46, "m", down: false)
-            try await Task.sleep(nanoseconds: 500_000_000)
-            try await send("inspect-held-m")
-            let receivedKeys = state()["shortcutKeys"] ?? ""
-            check(!panel.panelIsKey && receivedKeys == "mmm",
-                  "holding M preserves the original key and the host's repeats (received \(receivedKeys.debugDescription))")
+            for (control, repeatDelay) in [("shortcutDraft", UInt64(65_000_000)), ("first", UInt64(460_000_000))] {
+                try await prepareHost(control)
+                try postHostKey(46, "m", down: true)
+                try await Task.sleep(nanoseconds: repeatDelay)
+                for _ in 0..<2 {
+                    try postHostKey(46, "m", down: true, repeating: true)
+                    try await Task.sleep(nanoseconds: 65_000_000)
+                }
+                try postHostKey(46, "m", down: false)
+                try await Task.sleep(nanoseconds: 500_000_000)
+                try await send("inspect-held-m-" + control)
+                let receivedKeys = state()["shortcutKeys"] ?? ""
+                check(!panel.panelIsKey && receivedKeys == "mmm",
+                      "holding M preserves the key and repeats in \(control) (received \(receivedKeys.debugDescription))")
+            }
             try await prepareHost("shortcutDraft")
             for _ in 0..<2 {
                 try postHostKey(46, "M", down: true, flags: .maskShift)

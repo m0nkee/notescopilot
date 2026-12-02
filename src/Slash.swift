@@ -598,6 +598,7 @@ final class KeywordListener {
     private var slashBuf = ""
     #if NC_APP
     private static let replayTag: Int64 = 0x4E_43_4D_52
+    private static let timeoutTag: Int64 = 0x4E_43_4D_54
     private var hostShortcut = DoubleMShortcut()
     private var hostShortcutApp: NSRunningApplication?
     private var hostShortcutInputSource: HostShortcutInputSource?
@@ -690,7 +691,7 @@ final class KeywordListener {
     }
 
     private static func createTap(options: CGEventTapOptions) -> CFMachPort? {
-        let types: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown]
+        let types: [CGEventType] = [.null, .keyDown, .keyUp, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown]
         let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
         return CGEvent.tapCreate(
             tap: .cgSessionEventTap,
@@ -826,6 +827,23 @@ final class KeywordListener {
         replay(events, to: app, before: proxy, targetPID: targetPID)
     }
 
+    private func flushTimedOutHostShortcut() {
+        guard let first = heldKeys.first, let tick = CGEvent(source: nil), isRunning else {
+            replayHostShortcut()
+            return
+        }
+        // Resume on the event tap so the IME receives the original down on the same stream as its repeats.
+        let timestamp = first.timestamp
+        tick.type = .null
+        tick.timestamp = timestamp
+        tick.setIntegerValueField(.eventSourceUserData, value: Self.timeoutTag)
+        tick.post(tap: .cgSessionEventTap)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            guard self?.heldKeys.first?.timestamp == timestamp else { return }
+            self?.replayHostShortcut()
+        }
+    }
+
     private func replay(_ events: [CGEvent], to app: NSRunningApplication,
                         before proxy: CGEventTapProxy? = nil, targetPID: Int64? = nil) {
         guard !app.isTerminated, !events.isEmpty, !IsSecureEventInputEnabled() else { return }
@@ -878,7 +896,7 @@ final class KeywordListener {
                 hostShortcutInputSource = inputSource
                 hostShortcutInputID = HostShortcutInputSource.currentID
                 let timer = Timer(timeInterval: DoubleMShortcut.interval, repeats: false) { [weak self] _ in
-                    self?.replayHostShortcut()
+                    self?.flushTimedOutHostShortcut()
                 }
                 hostShortcutTimeout = timer
                 RunLoop.main.add(timer, forMode: .common)
@@ -908,6 +926,15 @@ final class KeywordListener {
     /// 正文命令统一交给 AX，键盘 tap 处理显式快捷键、菜单和关键词。
     fileprivate func handle(_ event: CGEvent, proxy: CGEventTapProxy? = nil) -> Unmanaged<CGEvent>? {
         #if NC_APP
+        if event.type == .null {
+            guard event.getIntegerValueField(.eventSourceUserData) == Self.timeoutTag else {
+                return Unmanaged.passUnretained(event)
+            }
+            if heldKeys.first?.timestamp == event.timestamp {
+                replayHostShortcut(before: proxy, targetPID: 0)
+            }
+            return nil
+        }
         if event.getIntegerValueField(.eventSourceUserData) == Self.replayTag {
             return Unmanaged.passUnretained(event)
         }
