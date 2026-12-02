@@ -272,11 +272,16 @@ enum AIService {
     static func completionRequest(instruction: String, context: String, contextKind: ContextKind,
                                   configuration: AIRequestConfiguration, history: [ChatMessageRecord] = [],
                                   reference: ExplainReference = .init()) throws -> URLRequest {
-        var user = instruction
-        let trimmed = context.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty {
-            let content = contextKind == .selection ? context : trimmed
-            user = "【\(contextKind.rawValue)】\n\(content)\n\n【任务】\n\(instruction)"
+        let user: String
+        if contextKind == .selection {
+            user = selectionUserMessage(instruction: instruction, context: context)
+        } else {
+            var rendered = instruction
+            let trimmed = context.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                rendered = "【\(contextKind.rawValue)】\n\(trimmed)\n\n【任务】\n\(instruction)"
+            }
+            user = rendered
         }
         guard let url = URL(string: configuration.baseURL + "/chat/completions") else {
             throw APIError(status: -1, message: L10n.text("The Base URL is invalid."))
@@ -307,6 +312,13 @@ enum AIService {
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
         return req
+    }
+
+    /// 选区请求的最终用户消息；追问时把首轮完整任务放进历史，最终只提交追问本身。
+    static func selectionUserMessage(instruction: String, context: String) -> String {
+        let trimmed = context.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return instruction }
+        return "【选中文本】\n\(context)\n\n【任务】\n\(instruction)"
     }
 
     private static func decodeCompletion(_ data: Data, _ resp: URLResponse) throws -> String {

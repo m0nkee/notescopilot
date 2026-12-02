@@ -647,6 +647,102 @@ Task { @MainActor in
     conversation.regenerate()
     check(conversation.task == nil && submittedTurns.count == countBeforeRetry, "cancel clears the prompt retained for regeneration")
 
+    let selectionText = "  蓝色雨伞\n"
+    let translationPrompt = WritingInstruction.translate.prompt(for: selectionText)
+    var selectionTurns: [(context: String, history: [ChatMessageRecord], prompt: String)] = []
+    var selectionAnswer = "What is the blue umbrella?"
+    let selectionConversation = SelectionAIRequest(conversationCompletion: { prompt, context, history in
+        selectionTurns.append((context, history, prompt))
+        return selectionAnswer
+    })
+    selectionConversation.select(.service(selectionText))
+    selectionConversation.run(instruction: translationPrompt)
+    await selectionConversation.task?.value
+    check(selectionTurns.last?.context == selectionText && selectionTurns.last?.history == []
+          && selectionTurns.last?.prompt == translationPrompt,
+          "a selection tool first submits the original selection with its instruction")
+    selectionConversation.editResult("What is the blue parasol?")
+    let firstSelectionMessage = AIService.selectionUserMessage(instruction: translationPrompt, context: selectionText)
+    let selectionPair = [message("user", firstSelectionMessage), message("assistant", "What is the blue parasol?")]
+    selectionAnswer = "Use \"umbrella\" and keep the tone neutral."
+    selectionConversation.run(instruction: "把蓝色雨伞改成红伞", followUp: true)
+    await selectionConversation.task?.value
+    let selectionSecond = selectionPair + [message("user", "把蓝色雨伞改成红伞")]
+    check(selectionTurns.last?.context == "" && selectionTurns.last?.history == selectionPair
+          && selectionTurns.last?.prompt == "把蓝色雨伞改成红伞",
+          "a selection follow-up keeps the first full task in history and sends only the new question")
+    selectionAnswer = "把红色雨伞译成英语"
+    selectionConversation.run(instruction: "再改成黄伞", followUp: true)
+    await selectionConversation.task?.value
+    let selectionThirdHistory = selectionSecond + [message("assistant", "Use \"umbrella\" and keep the tone neutral.")]
+    check(selectionTurns.last?.history == selectionThirdHistory && selectionTurns.last?.context == ""
+          && selectionTurns.last?.prompt == "再改成黄伞"
+          && selectionConversation.resultText == selectionAnswer,
+          "a second selection follow-up appends the next user turn without repeating earlier prompts")
+    selectionAnswer = "Retry once."
+    selectionConversation.regenerate()
+    await selectionConversation.task?.value
+    check(selectionTurns.last?.history == selectionThirdHistory && selectionTurns.last?.context == ""
+          && selectionTurns.last?.prompt == "再改成黄伞",
+          "regenerating a selection follow-up replays the same turn without adding history")
+    selectionAnswer = ""
+    selectionConversation.run(instruction: "再改成绿伞", followUp: true)
+    await selectionConversation.task?.value
+    let selectionFourthHistory = selectionThirdHistory + [message("user", "再改成黄伞"), message("assistant", "Retry once.")]
+    check(selectionConversation.resultText == "Retry once." && selectionConversation.lastError != nil
+          && selectionTurns.last?.history == selectionFourthHistory && selectionTurns.last?.prompt == "再改成绿伞",
+          "a failed selection follow-up keeps the previous success and its earlier turns")
+    selectionConversation.regenerate()
+    await selectionConversation.task?.value
+    check(selectionTurns.last?.history == selectionFourthHistory && selectionTurns.last?.prompt == "再改成绿伞",
+          "retrying a failed selection follow-up preserves its original history")
+
+    let polishText = "这句话需要润色。"
+    let polishPrompt = selectionQuickActions.first { $0.name == "润色" }!.instruction.prompt(for: polishText)
+    var polishTurns: [(context: String, history: [ChatMessageRecord], prompt: String)] = []
+    var polishAnswer = "润色稿"
+    let polishConversation = SelectionAIRequest(conversationCompletion: { prompt, context, history in
+        polishTurns.append((context, history, prompt))
+        return polishAnswer
+    })
+    polishConversation.select(.service(polishText))
+    polishConversation.run(instruction: polishPrompt)
+    await polishConversation.task?.value
+    polishConversation.editResult("手改术语后的润色稿")
+    let polishFirstMessage = AIService.selectionUserMessage(instruction: polishPrompt, context: polishText)
+    let polishPair = [message("user", polishFirstMessage), message("assistant", "手改术语后的润色稿")]
+    polishAnswer = "更正式的润色稿"
+    polishConversation.run(instruction: "把术语改成“确认会议时间”", followUp: true)
+    await polishConversation.task?.value
+    check(polishTurns.last?.context == "" && polishTurns.last?.history == polishPair
+          && polishTurns.last?.prompt == "把术语改成“确认会议时间”",
+          "polish follow-up uses the hand-edited previous draft as the prior assistant")
+    polishAnswer = "更简洁的润色稿"
+    polishConversation.run(instruction: "再简洁一些", followUp: true)
+    await polishConversation.task?.value
+    let polishSecondHistory = polishPair + [message("user", "把术语改成“确认会议时间”"), message("assistant", "更正式的润色稿")]
+    check(polishTurns.last?.history == polishSecondHistory && polishTurns.last?.context == ""
+          && polishTurns.last?.prompt == "再简洁一些",
+          "polish supports two follow-up rounds without repeating the original selection")
+
+    var followUpWrittenText = ""
+    var followUpWrittenRange = NSRange(location: -1, length: 0)
+    let followUpWriteRequest = SelectionAIRequest(complete: { _, _ in "follow-up draft" })
+    followUpWriteRequest.select(.notes(original))
+    followUpWriteRequest.run(instruction: "翻译")
+    await followUpWriteRequest.task?.value
+    followUpWriteRequest.editResult("edited draft")
+    followUpWriteRequest.run(instruction: "改成术语", followUp: true)
+    await followUpWriteRequest.task?.value
+    followUpWriteRequest.writeResult(using: { target, text, valid, done in
+        followUpWrittenText = text
+        followUpWrittenRange = NSRange(location: target.range.location, length: target.range.length)
+        done(nil)
+    }) { _ in }
+    check(followUpWrittenText == "follow-up draft"
+          && followUpWrittenRange == NSRange(location: original.range.location, length: original.range.length),
+          "a selection follow-up still writes its latest draft to the original selection")
+
     let repeatGate = CompletionGate()
     let repeatService = SelectionAIRequest(complete: { _, _ in await repeatGate.wait() })
     repeatService.select(.service(serviceText))

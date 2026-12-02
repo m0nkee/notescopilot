@@ -38,7 +38,7 @@ Nearby text comes from the same editor and paragraph, at most one sentence on ea
 
 - After selecting text, press `M` twice or click the floating launcher. Choose Proofread, Polish, Shorten, Summarize, Translate, or Explain, or press `I` and type your own instruction. Translate defaults to English for Chinese text and to Simplified Chinese for other languages. For a different target, try “Translate into Japanese.”
 - The actions at the bottom of the result panel share one row by default, with **Copy on the far right**. You can edit the answer before appending, replacing, or inserting it. Clicking a write action or pressing its shortcut applies it immediately. Press `G` to regenerate the current answer.
-- In a custom prompt started without a selection, choose **Follow Up** to continue with the preceding questions and answers. If you edited the last answer, the follow-up uses your edited version. Press `B` to return to the instruction and start fresh.
+- Choose **Follow Up** to continue with the preceding questions and answers. A custom prompt started without a selection can first draft and then shorten, and a translation or polish result can keep refining terminology, tone, or length with `F`. If you edited the last answer, the follow-up uses your edited version. Press `B` to return to the instruction or tools.
 - In Apple Notes, **Notes Formatting** also offers native headings, lists, and other formatting. Apps that support macOS text services can open the tools from **Services → Process Selected Text with NotesCopilot**. [Selection behavior and host compatibility (Chinese)](docs/WRITING-TOOLS.md)
 
 ![The result toolbar with Back to Tools, Regenerate, Append, Replace and Copy Result in one row](docs/images/selection-review.png)

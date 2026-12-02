@@ -454,6 +454,40 @@ struct LaunchTests {
             check(panel.original == source && panel.phase == .review && instructions.last?.hasPrefix("请将原文翻译成" + target) == true,
                   "T sends the direction for the current selection, target=\(target)")
         }
+
+        board.clearContents()
+        board.setString("  蓝色雨伞\n", forType: .string)
+        panel.openSelectionWritingTools(board, userData: nil, error: nil)
+        sendToolKey("t", code: 17)
+        await request.task?.value
+        check(panel.phase == .review && panel.original == "  蓝色雨伞\n" && panel.action?.name == "翻译",
+              "T starts a translation review before a selection follow-up")
+        sendToolKey("f", code: 3)
+        settle()
+        guard panel.isComposingFollowUp, let followUpEditor = window.firstResponder as? NSTextView, followUpEditor.isEditable else {
+            check(false, "F opens the focused follow-up editor for a selection result")
+            return
+        }
+        check(followUpEditor.string.isEmpty && panel.action?.name == "翻译",
+              "selection follow-up keeps the original tool and starts with a blank input")
+        followUpEditor.insertText("请把蓝色改成红色", replacementRange: followUpEditor.selectedRange())
+        sendToolKey("\r", code: 36)
+        await request.task?.value
+        check(panel.phase == .review && panel.action?.name == "翻译" && instructions.last == "请把蓝色改成红色",
+              "Return submits a selection follow-up and returns to the existing review")
+        let followUpMessages = bodies.last ?? []
+        check(followUpMessages.count == 4
+              && followUpMessages[1]["role"] == "user"
+              && followUpMessages[1]["content"]?.contains("蓝色雨伞") == true
+              && followUpMessages[2]["role"] == "assistant"
+              && followUpMessages[3]["role"] == "user"
+              && followUpMessages[3]["content"] == "请把蓝色改成红色",
+              "the selection follow-up wire keeps the original task and edited answer before the new question")
+        sendToolKey("f", code: 3)
+        settle()
+        sendToolKey("\u{1b}", code: 53)
+        check(panel.phase == .review && !panel.isComposingFollowUp && panel.result == "工具结果",
+              "Escape cancels follow-up input and returns to the existing result")
     }
 
     static func checkResultToolbar(_ keys: [String], unavailable: [String] = []) async {

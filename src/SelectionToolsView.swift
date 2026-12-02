@@ -9,6 +9,8 @@ final class SelectionKeyPanel: NSPanel {
     weak var instructionField: NSTextField?
     var performToolKey: ((String) -> Bool)?
     var dismiss: (() -> Void)?
+    /// 追问输入时按 Esc 应回到结果，而不是像普通指令那样只取消第一响应者。
+    var cancelInstruction: (() -> Void)?
     private var consumedKey: UInt16?
 
     func focusInstruction() -> Bool {
@@ -44,7 +46,13 @@ final class SelectionKeyPanel: NSPanel {
 
     override func cancelOperation(_ sender: Any?) {
         if let editor = firstResponder as? NSTextView, editor.isEditable {
-            if !editor.hasMarkedText() { makeFirstResponder(nil) }
+            if !editor.hasMarkedText() {
+                if let cancelInstruction {
+                    cancelInstruction()
+                } else {
+                    makeFirstResponder(nil)
+                }
+            }
         } else {
             dismiss?()
         }
@@ -435,21 +443,29 @@ struct SelectionToolsView: View {
             if !model.result.isEmpty {
                 Spacer(minLength: 4)
                 if model.isStandaloneSession {
-                    shortcutButton(L10n.text("Follow Up"), key: SelectionReviewKey.followUp.rawValue,
-                                   symbol: compact ? "bubble.left" : nil, action: model.beginFollowUp)
+                    if model.canFollowUp {
+                        shortcutButton(L10n.text("Follow Up"), key: SelectionReviewKey.followUp.rawValue,
+                                       symbol: compact ? "bubble.left" : nil, action: model.beginFollowUp)
+                    }
                     if model.hasInsertionTarget {
                         shortcutButton(L10n.text("Insert"), key: SelectionReviewKey.insert.rawValue, primary: true,
                                        symbol: compact ? "arrow.down.to.line" : nil, action: model.insertResult)
                             .disabled(!model.canInsert)
                     }
-                } else if model.hasReplacementTarget && !model.staleSelection {
-                    shortcutButton(L10n.text("Append"), key: SelectionReviewKey.append.rawValue,
-                                   symbol: compact ? "plus" : nil) { model.writeResult(append: true) }
-                        .disabled(!model.canWrite)
-                    shortcutButton(L10n.text("Replace"), key: SelectionReviewKey.replace.rawValue,
-                                   primary: model.canWrite && model.action?.group == .edit,
-                                   symbol: compact ? "arrow.left.arrow.right" : nil) { model.writeResult(append: false) }
-                        .disabled(!model.canWrite)
+                } else {
+                    if model.canFollowUp {
+                        shortcutButton(L10n.text("Follow Up"), key: SelectionReviewKey.followUp.rawValue,
+                                       symbol: compact ? "bubble.left" : nil, action: model.beginFollowUp)
+                    }
+                    if model.hasReplacementTarget && !model.staleSelection {
+                        shortcutButton(L10n.text("Append"), key: SelectionReviewKey.append.rawValue,
+                                       symbol: compact ? "plus" : nil) { model.writeResult(append: true) }
+                            .disabled(!model.canWrite)
+                        shortcutButton(L10n.text("Replace"), key: SelectionReviewKey.replace.rawValue,
+                                       primary: model.canWrite && model.action?.group == .edit,
+                                       symbol: compact ? "arrow.left.arrow.right" : nil) { model.writeResult(append: false) }
+                            .disabled(!model.canWrite)
+                    }
                 }
                 let copyTitle = model.showingOriginal ? "Copy Original" : "Copy Result"
                 shortcutButton(L10n.text(copyTitle), key: SelectionReviewKey.copy.rawValue,

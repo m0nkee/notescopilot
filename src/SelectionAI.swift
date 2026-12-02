@@ -317,6 +317,10 @@ final class SelectionAIRequest {
     private struct Prompt {
         let instruction: String
         let history: [ChatMessageRecord]
+        /// 最终发给模型的用户消息；追问时用于把完整首轮任务放进历史。
+        let user: String
+        /// 首轮把当前选区放进最终消息，追问则只放进历史，避免重复附带原文。
+        let wrapsContext: Bool
     }
 
     typealias ReferenceCompletion = (String, String, [ChatMessageRecord], ExplainReference) async throws -> String
@@ -367,14 +371,18 @@ final class SelectionAIRequest {
 
     func run(instruction: String, followUp: Bool = false, reference: @escaping () -> ExplainReference = { .init() }) {
         var history: [ChatMessageRecord] = []
-        if followUp, case .instruction = selection, let answeredPrompt {
+        let wrapsContext = !followUp
+        if followUp, let answeredPrompt {
             // A follow-up refers to the version the user last saw or edited.
             history = answeredPrompt.history
-            history.append(ChatMessageRecord(role: "user", content: answeredPrompt.instruction))
+            history.append(ChatMessageRecord(role: "user", content: answeredPrompt.user))
             history.append(ChatMessageRecord(role: "assistant", content: resultText))
             history = Array(history.suffix(ChatEngine.historyMessageLimit))
         }
-        submit(Prompt(instruction: instruction, history: history), reference: reference)
+        let user = AIService.selectionUserMessage(instruction: instruction,
+                                                  context: wrapsContext ? (selection?.text ?? "") : "")
+        submit(Prompt(instruction: instruction, history: history, user: user, wrapsContext: wrapsContext),
+               reference: reference)
     }
 
     func regenerate(reference: @escaping () -> ExplainReference = { .init() }) {
@@ -415,7 +423,8 @@ final class SelectionAIRequest {
         task = Task { @MainActor [weak self] in
             do {
                 guard !Task.isCancelled, self?.requestID == id else { return }
-                let text = try await operation(prompt.instruction, selection.text, prompt.history, reference())
+                let context = prompt.wrapsContext ? selection.text : ""
+                let text = try await operation(prompt.instruction, context, prompt.history, reference())
                 guard let self, !Task.isCancelled, self.requestID == id else { return }
                 guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     throw APIError(status: -2, message: L10n.text("The model returned no text. Try again."))
@@ -929,6 +938,18 @@ final class SelectionAIPanel: NSObject, ObservableObject {
     func runCustom() {
         let instruction = customInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !instruction.isEmpty else { return }
+        if isComposingFollowUp, !isStandaloneSession {
+            guard action != nil, !writing else { return }
+            guard isSourceAllowed else { hide(); return }
+            status = ""
+            showingOriginal = false
+            showingDiff = false
+            explainExpanded = false
+            present(.working)
+            request.run(instruction: instruction, followUp: true, reference: referenceForSubmission)
+            isComposingFollowUp = false
+            return
+        }
         run(.init(name: "自定义", titleKey: "Custom Prompt", group: .edit, shortcut: nil, instruction: .text(instruction)))
     }
 
@@ -947,7 +968,7 @@ final class SelectionAIPanel: NSObject, ObservableObject {
                 guard action != nil else { return false }
                 regenerate()
             case .followUp:
-                guard isStandaloneSession, !result.isEmpty else { return false }
+                guard canFollowUp else { return false }
                 beginFollowUp()
             case .insert:
                 guard canInsert else { return false }
@@ -1015,11 +1036,19 @@ final class SelectionAIPanel: NSObject, ObservableObject {
     }
 
     func beginFollowUp() {
-        guard phase == .review, isStandaloneSession, !writing, !result.isEmpty else { return }
+        guard canFollowUp else { return }
         customInstruction = ""
         status = ""
         isComposingFollowUp = true
         present(.menu, focus: true)
+    }
+
+    func cancelFollowUp() {
+        guard phase == .menu, isComposingFollowUp, !writing else { return }
+        customInstruction = ""
+        isComposingFollowUp = false
+        status = ""
+        present(.review, focus: true)
     }
 
     func regenerate() {
@@ -1036,6 +1065,10 @@ final class SelectionAIPanel: NSObject, ObservableObject {
     var hasInsertionTarget: Bool { isStandaloneSession && insertionTarget != nil }
     var canInsert: Bool {
         hasInsertionTarget && phase == .review && !writing && !result.isEmpty && isSourceAllowed
+    }
+    var canFollowUp: Bool {
+        phase == .review && !writing && !result.isEmpty
+            && (isStandaloneSession || action?.titleKey == "Translate" || action?.titleKey == "Polish")
     }
 
     func insertResult() {
@@ -1189,7 +1222,7 @@ final class SelectionAIPanel: NSObject, ObservableObject {
             window.orderFront(nil)
         }
         if phase == .menu {
-            if isStandaloneSession {
+            if isStandaloneSession || isComposingFollowUp {
                 if !window.focusInstruction() {
                     let session = sessionID
                     DispatchQueue.main.async { [weak self] in
@@ -1202,6 +1235,7 @@ final class SelectionAIPanel: NSObject, ObservableObject {
                 window.makeFirstResponder(nil)
             }
         }
+        window.cancelInstruction = phase == .menu && isComposingFollowUp ? { [weak self] in self?.cancelFollowUp() } : nil
     }
 
     private static func screenRect(for quartz: CGRect?) -> NSRect {
