@@ -191,11 +191,13 @@ extension LaunchTests {
             try postHostKey(46, "m", down: true, repeating: true)
             try await Task.sleep(nanoseconds: 65_000_000)
             try postHostKey(46, "m", down: true, repeating: true)
+            try await Task.sleep(nanoseconds: 65_000_000)
             try postHostKey(46, "m", down: false)
             try await Task.sleep(nanoseconds: 500_000_000)
             try await send("inspect-held-m")
-            check(!panel.panelIsKey && state()["shortcutKeys"] == "mmm",
-                  "holding M preserves the original key and the host's repeats")
+            let receivedKeys = state()["shortcutKeys"] ?? ""
+            check(!panel.panelIsKey && receivedKeys == "mmm",
+                  "holding M preserves the original key and the host's repeats (received \(receivedKeys.debugDescription))")
             try await prepareHost("shortcutDraft")
             for _ in 0..<2 {
                 try postHostKey(46, "M", down: true, flags: .maskShift)
