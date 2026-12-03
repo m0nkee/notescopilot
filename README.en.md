@@ -9,7 +9,7 @@
 
 A native writing tool for Apple Notes and other Mac apps. Connect your own cloud or local model.
 
-[Download v2.14.2 for Apple silicon](https://github.com/m0nkee/notescopilot/releases/download/v2.14.2/NotesCopilot-2.14.2-arm64.dmg) · [Release notes and SHA-256](https://github.com/m0nkee/notescopilot/releases/tag/v2.14.2) · [简体中文](README.md)
+[Download v2.15.0 for Apple silicon](https://github.com/m0nkee/notescopilot/releases/download/v2.15.0/NotesCopilot-2.15.0-arm64.dmg) · [Release notes and SHA-256](https://github.com/m0nkee/notescopilot/releases/tag/v2.15.0) · [简体中文](README.md)
 
 </div>
 
@@ -22,6 +22,8 @@ A native writing tool for Apple Notes and other Mac apps. Connect your own cloud
 | **Reading a web page or chat reply** | Select a passage, press `M` twice, and choose Summarize, Explain, or Translate. Press `O` to switch between the original and the answer, or `C` to copy the version you're viewing. |
 
 **Writing tools start in Apple Notes by default.** To use them in an Orca chat draft, a browser, or another app, go to **Settings → Commands & Expansion → Selection Writing Tools** and set **Scope** to **All Apps**. You can allow or exclude particular apps and pause the global tools.
+
+**Write back to the address bar in v2.15.0 (build 26).** In the Chrome or Safari address and search bar, select all or part of the text. From the result, press `R` to replace the selection or `A` to append after it. With just a cursor, press `M` twice to draft and `I` to insert at the original position. The browser keeps the address or search unsubmitted. Escape preserves the original input. Unselected address-bar text stays on your Mac. If the launcher is missing, leave the target window in front and choose **Check Current App** from the menu bar to see permissions, scope and available actions. [Local acceptance results](docs/validation/writing-tools-25.1.md)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/selection-launcher-dark.png">

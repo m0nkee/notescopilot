@@ -9,7 +9,7 @@
 
 Apple 备忘录与其他 Mac 应用里的原生写作工具，可连接自己的云端或本地模型。
 
-[下载 v2.14.2 · Apple Silicon](https://github.com/m0nkee/notescopilot/releases/download/v2.14.2/NotesCopilot-2.14.2-arm64.dmg) · [发布说明与 SHA-256](https://github.com/m0nkee/notescopilot/releases/tag/v2.14.2) · [English](README.en.md)
+[下载 v2.15.0 · Apple Silicon](https://github.com/m0nkee/notescopilot/releases/download/v2.15.0/NotesCopilot-2.15.0-arm64.dmg) · [发布说明与 SHA-256](https://github.com/m0nkee/notescopilot/releases/tag/v2.15.0) · [English](README.en.md)
 
 </div>
 
@@ -22,6 +22,8 @@ Apple 备忘录与其他 Mac 应用里的原生写作工具，可连接自己的
 | **读网页或聊天回复** | 选中一段只读正文，双按 `M`，选择总结、解释或翻译。按 `O` 对照原文，按 `C` 复制正在查看的版本。 |
 
 **默认在 Apple 备忘录中启用。** 要在 Orca 聊天输入框、浏览器或其他应用使用，打开「设置 → 斜杠与文本扩展 → 选区写作工具」，把「应用范围」改为「全局」。可设置允许或排除的应用，或临时暂停全局工具。
+
+**v2.15.0（build 26）支持在浏览器顶栏写回。** 在 Chrome 或 Safari 顶部的网址与搜索栏，选中整段或一部分后，结果页的 `R` 替换选区，`A` 在选区末尾追加。只有光标时，双按 `M` 起草，按 `I` 插回原位置。地址和搜索词保持待提交，按 `Esc` 可保留输入。未选中的地址栏文字留在本机。看不到浮钮时，保持目标窗口在前，打开菜单栏的「检查当前应用」，查看权限、应用范围和当前控件可用的操作。[本机验收记录](docs/validation/writing-tools-25.1.md)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/selection-launcher-dark.png">

@@ -1,0 +1,241 @@
+{
+  "endpoint": "127.0.0.1 /v1/chat/completions",
+  "application": "NotesCopilot 2.14.2 (25.1)",
+  "executableSHA256": "8e690c9dbbda40162bb5ac0fa73d1b7d6c7338b8aebc5ee6cdac2b6f3572916b",
+  "requests": {
+    "0d343b834f45d268ac7e8c34622d14617e498cd8ad60035673957ba394440058": {
+      "stream": false,
+      "model": "nc-host-fixture",
+      "max_tokens": 2048,
+      "messages": [
+        {
+          "role": "system",
+          "content": "Synthetic localhost test"
+        },
+        {
+          "content": "【选中文本】\namber\n\n【任务】\n请将原文翻译成简体中文。保留原意、语气和段落格式，只输出译文。",
+          "role": "user"
+        }
+      ],
+      "temperature": 0.7
+    },
+    "5d3b4a978322a54b593061ad52d5b97c8b124594d891390eba3f5e6a20ad9b97": {
+      "model": "nc-host-fixture",
+      "max_tokens": 2048,
+      "temperature": 0.7,
+      "stream": false,
+      "messages": [
+        {
+          "role": "system",
+          "content": "Synthetic localhost test"
+        },
+        {
+          "content": "【选中文本】\namber\n\n【任务】\n请将原文翻译成简体中文。保留原意、语气和段落格式，只输出译文。",
+          "role": "user"
+        },
+        {
+          "role": "assistant",
+          "content": "termBeta first draft"
+        },
+        {
+          "role": "user",
+          "content": "QA first Translate"
+        }
+      ]
+    },
+    "9877452845df7aeb0c78162e5efddf46a1fc97728b4fb89c8fdd0b5331d9df4d": {
+      "messages": [
+        {
+          "content": "Synthetic localhost test",
+          "role": "system"
+        },
+        {
+          "role": "user",
+          "content": "【选中文本】\namber\n\n【任务】\n请将原文翻译成简体中文。保留原意、语气和段落格式，只输出译文。"
+        },
+        {
+          "role": "assistant",
+          "content": "termBeta first draft"
+        },
+        {
+          "content": "QA first Translate",
+          "role": "user"
+        },
+        {
+          "content": "NC round one revision",
+          "role": "assistant"
+        },
+        {
+          "role": "user",
+          "content": "QA second Translate"
+        }
+      ],
+      "model": "nc-host-fixture",
+      "max_tokens": 2048,
+      "temperature": 0.7,
+      "stream": false
+    },
+    "ce11cc52ded746764cd0b81f86bf5640a220500fcc1581ba393d5b81e924c193": {
+      "max_tokens": 2048,
+      "temperature": 0.7,
+      "messages": [
+        {
+          "content": "Synthetic localhost test",
+          "role": "system"
+        },
+        {
+          "content": "【选中文本】\namber\n\n【任务】\n请润色以下文字，使其更通顺、专业，保持原意与格式。只输出润色后的文本，不要解释。",
+          "role": "user"
+        }
+      ],
+      "model": "nc-host-fixture",
+      "stream": false
+    },
+    "d4aaae369ffe2253345ce7b4e1b1f46160025f682fcb92a7df92343156c40f8b": {
+      "max_tokens": 2048,
+      "temperature": 0.7,
+      "messages": [
+        {
+          "content": "Synthetic localhost test",
+          "role": "system"
+        },
+        {
+          "role": "user",
+          "content": "【选中文本】\namber\n\n【任务】\n请润色以下文字，使其更通顺、专业，保持原意与格式。只输出润色后的文本，不要解释。"
+        },
+        {
+          "role": "assistant",
+          "content": "termBeta first draft"
+        },
+        {
+          "content": "QA first Polish",
+          "role": "user"
+        }
+      ],
+      "model": "nc-host-fixture",
+      "stream": false
+    },
+    "7f6c92bc6d319d558796712cca9be37eec7d5e0367503420b1199021980a0e54": {
+      "model": "nc-host-fixture",
+      "messages": [
+        {
+          "content": "Synthetic localhost test",
+          "role": "system"
+        },
+        {
+          "content": "【选中文本】\namber\n\n【任务】\n请润色以下文字，使其更通顺、专业，保持原意与格式。只输出润色后的文本，不要解释。",
+          "role": "user"
+        },
+        {
+          "role": "assistant",
+          "content": "termBeta first draft"
+        },
+        {
+          "content": "QA first Polish",
+          "role": "user"
+        },
+        {
+          "role": "assistant",
+          "content": "NC round one revision"
+        },
+        {
+          "content": "QA second Polish",
+          "role": "user"
+        }
+      ],
+      "max_tokens": 2048,
+      "stream": false,
+      "temperature": 0.7
+    }
+  },
+  "receipts": {
+    "chrome-Translate": [
+      {
+        "body": "0d343b834f45d268ac7e8c34622d14617e498cd8ad60035673957ba394440058",
+        "status": 200,
+        "answer": "termAlpha first draft"
+      },
+      {
+        "body": "5d3b4a978322a54b593061ad52d5b97c8b124594d891390eba3f5e6a20ad9b97",
+        "status": 200,
+        "answer": "NC round one revision"
+      },
+      {
+        "body": "9877452845df7aeb0c78162e5efddf46a1fc97728b4fb89c8fdd0b5331d9df4d",
+        "status": 503,
+        "answer": null
+      },
+      {
+        "body": "9877452845df7aeb0c78162e5efddf46a1fc97728b4fb89c8fdd0b5331d9df4d",
+        "status": 200,
+        "answer": "NC final Translate"
+      }
+    ],
+    "chrome-Polish": [
+      {
+        "body": "ce11cc52ded746764cd0b81f86bf5640a220500fcc1581ba393d5b81e924c193",
+        "status": 200,
+        "answer": "termAlpha first draft"
+      },
+      {
+        "body": "d4aaae369ffe2253345ce7b4e1b1f46160025f682fcb92a7df92343156c40f8b",
+        "status": 200,
+        "answer": "NC round one revision"
+      },
+      {
+        "body": "7f6c92bc6d319d558796712cca9be37eec7d5e0367503420b1199021980a0e54",
+        "status": 503,
+        "answer": null
+      },
+      {
+        "body": "7f6c92bc6d319d558796712cca9be37eec7d5e0367503420b1199021980a0e54",
+        "status": 200,
+        "answer": "NC final Polish"
+      }
+    ],
+    "safari-Translate": [
+      {
+        "body": "0d343b834f45d268ac7e8c34622d14617e498cd8ad60035673957ba394440058",
+        "status": 200,
+        "answer": "termAlpha first draft"
+      },
+      {
+        "body": "5d3b4a978322a54b593061ad52d5b97c8b124594d891390eba3f5e6a20ad9b97",
+        "status": 200,
+        "answer": "NC round one revision"
+      },
+      {
+        "body": "9877452845df7aeb0c78162e5efddf46a1fc97728b4fb89c8fdd0b5331d9df4d",
+        "status": 503,
+        "answer": null
+      },
+      {
+        "body": "9877452845df7aeb0c78162e5efddf46a1fc97728b4fb89c8fdd0b5331d9df4d",
+        "status": 200,
+        "answer": "NC final Translate"
+      }
+    ],
+    "safari-Polish": [
+      {
+        "body": "ce11cc52ded746764cd0b81f86bf5640a220500fcc1581ba393d5b81e924c193",
+        "status": 200,
+        "answer": "termAlpha first draft"
+      },
+      {
+        "body": "d4aaae369ffe2253345ce7b4e1b1f46160025f682fcb92a7df92343156c40f8b",
+        "status": 200,
+        "answer": "NC round one revision"
+      },
+      {
+        "body": "7f6c92bc6d319d558796712cca9be37eec7d5e0367503420b1199021980a0e54",
+        "status": 503,
+        "answer": null
+      },
+      {
+        "body": "7f6c92bc6d319d558796712cca9be37eec7d5e0367503420b1199021980a0e54",
+        "status": 200,
+        "answer": "NC final Polish"
+      }
+    ]
+  }
+}
