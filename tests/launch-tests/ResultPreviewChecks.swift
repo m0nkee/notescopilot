@@ -1,6 +1,22 @@
 import AppKit
 
 extension LaunchTests {
+    static func nativeViews(in root: NSView) -> [NSView] {
+        [root] + root.subviews.flatMap { nativeViews(in: $0) }
+    }
+
+    static func chooseReviewMode(_ label: String, in window: NSWindow) -> Bool {
+        settle()
+        guard let root = window.contentView,
+              let control = nativeViews(in: root).compactMap({ $0 as? NSSegmentedControl }).first,
+              let index = (0..<control.segmentCount).first(where: { control.label(forSegment: $0) == L10n.text(label) })
+        else { return false }
+        control.selectedSegment = index
+        let sent = control.sendAction(control.action, to: control.target)
+        settle()
+        return sent
+    }
+
     /// Exercise the real window content, controls and request history with a synthetic Notes target.
     static func checkResultPreview() async throws {
         let markdown = """
@@ -44,24 +60,16 @@ extension LaunchTests {
         defer { panel.hide(); board.releaseGlobally() }
 
         func key(_ letter: String) -> Bool { window.performToolKey?(letter) == true }
-        func nativeViews(_ root: NSView) -> [NSView] { [root] + root.subviews.flatMap(nativeViews) }
         func previewText() -> [String] {
             settle()
-            return nativeViews(window.contentView!).compactMap { ($0 as? NSTextField)?.stringValue }
+            return nativeViews(in: window.contentView!).compactMap { ($0 as? NSTextField)?.stringValue }
         }
         func choose(_ label: String) -> Bool {
-            settle()
-            guard let control = nativeViews(window.contentView!).compactMap({ $0 as? NSSegmentedControl }).first,
-                  let index = (0..<control.segmentCount).first(where: { control.label(forSegment: $0) == L10n.text(label) })
-            else { return false }
-            control.selectedSegment = index
-            let sent = control.sendAction(control.action, to: control.target)
-            settle()
-            return sent
+            chooseReviewMode(label, in: window)
         }
         func editDraft(capture: Bool = false) throws {
             guard choose("Edit"), panel.reviewMode == .edit,
-                  let editor = nativeViews(window.contentView!).compactMap({ $0 as? NSTextView }).first(where: \.isEditable)
+                  let editor = nativeViews(in: window.contentView!).compactMap({ $0 as? NSTextView }).first(where: \.isEditable)
             else { throw NSError(domain: "ResultPreview", code: 1, userInfo: [NSLocalizedDescriptionKey: "Could not enter the result editor"]) }
             check(editor.string == panel.result, "the native editor opens the complete Markdown source")
             if capture { try captureSelectionPreview("result-edit", view: window.contentView!) }
@@ -92,7 +100,7 @@ extension LaunchTests {
         check(["•", "定稿前请复核。", "let label = \"**保留标记** <b>中文</b>\"", "项目", "已校对"].allSatisfy(labels.contains),
               "the result view renders bullets, a quotation, literal code and table cells")
         try captureSelectionPreview("result-markdown", view: window.contentView!)
-        if let scroll = nativeViews(window.contentView!).compactMap({ $0 as? NSScrollView }).first(where: {
+        if let scroll = nativeViews(in: window.contentView!).compactMap({ $0 as? NSScrollView }).first(where: {
             ($0.documentView?.bounds.height ?? 0) > $0.contentSize.height + 1
         }) {
             let end = scroll.documentView!.bounds.height - scroll.contentSize.height
