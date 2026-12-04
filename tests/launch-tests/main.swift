@@ -514,8 +514,9 @@ struct LaunchTests {
     static func checkResultToolbar(_ keys: [String], unavailable: [String] = [], row: String = "results toolbar") async {
         settle()
         let title = SelectionLauncherButton.displayName
+        let requiredLabels = keys.map { L10n.text($0) }
         // Keep the main run loop responsive while macOS asks this app for its SwiftUI tree.
-        let (buttons, inspection) = await Task.detached { () -> ([String: CGRect], String) in
+        let (buttons, inspection) = await Task.detached { () async -> ([String: CGRect], String) in
             let app = AXUIElementCreateApplication(getpid())
             var value: CFTypeRef?
             let status = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value)
@@ -543,11 +544,19 @@ struct LaunchTests {
                     inspect(child)
                 }
             }
-            inspect(window)
+            // A new hosting view can publish its header before its buttons appear in AX.
+            let deadline = Date().addingTimeInterval(1.5)
+            repeat {
+                buttons.removeAll()
+                visited.removeAll()
+                inspect(window)
+                if requiredLabels.allSatisfy({ buttons[$0] != nil }) || Date() >= deadline { break }
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            } while true
             return (buttons, String(visited.count) + " AX elements")
         }.value
 
-        let frames = keys.compactMap { buttons[L10n.text($0)] }
+        let frames = requiredLabels.compactMap { buttons[$0] }
         let rowInOrder = zip(frames, frames.dropFirst()).allSatisfy { left, right in
             left.maxX <= right.minX + 1 && abs(left.midY - right.midY) <= 2
         }

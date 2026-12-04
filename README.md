@@ -9,7 +9,7 @@
 
 Apple 备忘录与其他 Mac 应用里的原生写作工具，可连接自己的云端或本地模型。
 
-[下载 v2.15.0 · Apple Silicon](https://github.com/m0nkee/notescopilot/releases/download/v2.15.0/NotesCopilot-2.15.0-arm64.dmg) · [发布说明与 SHA-256](https://github.com/m0nkee/notescopilot/releases/tag/v2.15.0) · [English](README.en.md)
+[下载 v2.16.0 · Apple Silicon](https://github.com/m0nkee/notescopilot/releases/download/v2.16.0/NotesCopilot-2.16.0-arm64.dmg) · [发布说明](https://github.com/m0nkee/notescopilot/releases/tag/v2.16.0) · [SHA-256](https://github.com/m0nkee/notescopilot/releases/download/v2.16.0/NotesCopilot-2.16.0-arm64.dmg.sha256) · [English](README.en.md)
 
 </div>
 
@@ -30,7 +30,7 @@ Apple 备忘录与其他 Mac 应用里的原生写作工具，可连接自己的
   <img src="docs/images/selection-launcher-light.png" width="198" height="32" alt="选区旁的 Copilot 写作阅读助手浮钮，标有 MM 快捷键">
 </picture>
 
-展开工具后，拖动面板边缘或角即可调整宽高。结果和追问沿用本次会话的尺寸，并为操作栏保留必要的高度。长结果可在按钮上方滚动阅读。
+**v2.16.0 支持预览 Markdown 和调整工具窗口大小。** 拖动面板边缘或角即可调整宽高。结果和追问沿用本次会话的尺寸，长结果可在按钮上方滚动阅读。[窄窗预览与写回实测](docs/validation/tool-results-2.16.0.md)
 
 ### 解释时带上上下文（2.14）
 

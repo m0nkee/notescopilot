@@ -9,7 +9,7 @@
 
 A native writing tool for Apple Notes and other Mac apps. Connect your own cloud or local model.
 
-[Download v2.15.0 for Apple silicon](https://github.com/m0nkee/notescopilot/releases/download/v2.15.0/NotesCopilot-2.15.0-arm64.dmg) · [Release notes and SHA-256](https://github.com/m0nkee/notescopilot/releases/tag/v2.15.0) · [简体中文](README.md)
+[Download v2.16.0 for Apple silicon](https://github.com/m0nkee/notescopilot/releases/download/v2.16.0/NotesCopilot-2.16.0-arm64.dmg) · [Release notes](https://github.com/m0nkee/notescopilot/releases/tag/v2.16.0) · [SHA-256](https://github.com/m0nkee/notescopilot/releases/download/v2.16.0/NotesCopilot-2.16.0-arm64.dmg.sha256) · [简体中文](README.md)
 
 </div>
 
@@ -30,7 +30,7 @@ A native writing tool for Apple Notes and other Mac apps. Connect your own cloud
   <img src="docs/images/selection-launcher-light.png" width="198" height="32" alt="The floating Copilot Writing Tools launcher showing the MM shortcut">
 </picture>
 
-Once the tools are open, drag an edge or corner to resize the panel. Results and follow-ups keep your chosen size, with enough height for the action buttons. Scroll above the buttons to read a long result.
+**v2.16.0 adds Markdown previews and a resizable tool window.** Drag an edge or corner to resize the panel. Results and follow-ups keep your chosen size. Scroll above the action buttons to read a long result. [Narrow-window and writeback checks (Chinese)](docs/validation/tool-results-2.16.0.md)
 
 ### Explain a selection in context (2.14)
 

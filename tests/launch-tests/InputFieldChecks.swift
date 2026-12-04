@@ -243,6 +243,15 @@ extension LaunchTests {
                   "active marked text receives both ordinary Ms without opening the tool")
 
             try await prepareHost("first")
+            // macOS may keep its candidate window open after the synthetic composition.
+            if !directKeyboard && !panel.canReceiveHostShortcut(in: host, requiresCompositionCheck: true) {
+                try postHostKey(53, nil, down: true)
+                try postHostKey(53, nil, down: false)
+                try await prepareHost("first")
+            }
+            try await waitFor("idle selected field before double M") {
+                panel.canReceiveHostShortcut(in: host, requiresCompositionCheck: !directKeyboard)
+            }
             try await typeHostKeys([m, m], useKeyboardLayout: true)
             try await waitFor("double-M selection menu") { panel.panelIsKey && panel.phase == .menu }
             try await send("inspect-double-m-selection")
