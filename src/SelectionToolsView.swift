@@ -176,12 +176,45 @@ final class SelectionLauncherButton: NSButton {
 struct SelectionToolsView: View {
     @ObservedObject private var localization = L10n.shared
     @ObservedObject var model: SelectionAIPanel
-    var pendingSize: CGSize?
-    var maxWidth: CGFloat = 600
+    var idealWidth: CGFloat
+    var measuring = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             header
+            if measuring {
+                contents
+            } else {
+                GeometryReader { viewport in
+                    let resultHeight = model.phase == .review ? viewport.size.height : nil
+                    ScrollView {
+                        contents.frame(minHeight: resultHeight, idealHeight: resultHeight,
+                                       alignment: .topLeading)
+                            .padding(4)
+                    }
+                    .padding(-4) // Leave room for native focus rings outside a control's bounds.
+                }
+            }
+            if model.phase == .review {
+                ViewThatFits(in: .horizontal) {
+                    reviewActions(compact: false)
+                    reviewActions(compact: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .disabled(model.writing)
+            }
+        }
+        .padding(12)
+        .frame(minWidth: 0, idealWidth: idealWidth, maxWidth: .infinity,
+               minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
+        .environment(\.locale, localization.locale)
+        .controlSize(.small)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.secondary.opacity(0.22)))
+    }
+
+    private var contents: some View {
+        VStack(alignment: .leading, spacing: 10) {
             switch model.phase {
             case .menu: menu
             case .working:
@@ -200,14 +233,7 @@ struct SelectionToolsView: View {
             case .launcher: EmptyView()
             }
         }
-        .padding(12)
-        .frame(width: pendingSize?.width ?? (model.phase == .review ? min(600, maxWidth) : min(340, maxWidth)))
-        .frame(minHeight: pendingSize?.height, alignment: .topLeading)
-        .environment(\.locale, localization.locale)
-        .controlSize(.small)
-        .fixedSize()
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.secondary.opacity(0.22)))
+        .frame(maxWidth: .infinity, alignment: .topLeading)
     }
 
     private var header: some View {
@@ -386,7 +412,7 @@ struct SelectionToolsView: View {
                         }
                         .padding(6)
                     }
-                    .frame(height: 124)
+                    .frame(minHeight: 44, idealHeight: 124, maxHeight: .infinity)
                     .background(.background.opacity(0.7), in: RoundedRectangle(cornerRadius: 5))
                 } else if model.showingOriginal {
                     ScrollView {
@@ -395,7 +421,7 @@ struct SelectionToolsView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(8)
                     }
-                    .frame(height: 124)
+                    .frame(minHeight: 44, idealHeight: 124, maxHeight: .infinity)
                     .background(.background.opacity(0.7), in: RoundedRectangle(cornerRadius: 5))
                 } else {
                     TextEditor(text: Binding(
@@ -403,7 +429,7 @@ struct SelectionToolsView: View {
                         set: { model.updateResult($0) }
                     ))
                     .font(.system(.callout, design: .default))
-                    .frame(height: 124)
+                    .frame(minHeight: 44, idealHeight: 124, maxHeight: .infinity)
                     .scrollContentBackground(.hidden)
                     .background(.background.opacity(0.5), in: RoundedRectangle(cornerRadius: 5))
                     .disabled(model.writing)
@@ -415,17 +441,11 @@ struct SelectionToolsView: View {
                 }
             }
             feedback
-            ViewThatFits(in: .horizontal) {
-                reviewActions(compact: false)
-                reviewActions(compact: true)
-            }
-            .frame(maxWidth: .infinity, alignment: .trailing)
-            .disabled(model.writing)
         }
     }
 
     private func reviewActions(compact: Bool) -> some View {
-        HStack(spacing: 6) {
+        HStack(spacing: compact ? 4 : 6) {
             if model.needsConfiguration && model.result.isEmpty {
                 Button(L10n.text("Model Settings…")) {
                     model.hide()

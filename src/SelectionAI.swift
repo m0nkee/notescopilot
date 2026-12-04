@@ -478,7 +478,7 @@ final class SelectionAIRequest {
 }
 
 @MainActor
-final class SelectionAIPanel: NSObject, ObservableObject {
+final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     enum Phase { case launcher, menu, working, review, unavailable }
 
     static let shared = SelectionAIPanel()
@@ -487,6 +487,8 @@ final class SelectionAIPanel: NSObject, ObservableObject {
     private let formatTitles: () -> [String]
     private let defaults: UserDefaults
     private var panel: SelectionKeyPanel?
+    private var userSize: NSSize?
+    private var userMoved = false
     private var anchor: TextSelectionAnchor?
     private(set) var launcherExcerpt: InputFieldSelection?
     private var hostInputMonitor: Any?
@@ -762,6 +764,8 @@ final class SelectionAIPanel: NSObject, ObservableObject {
     }
 
     private func resetSession() {
+        userSize = nil
+        userMoved = false
         if let hostInputMonitor { NSEvent.removeMonitor(hostInputMonitor) }
         hostInputMonitor = nil
         launcherExcerpt = nil
@@ -1035,8 +1039,6 @@ final class SelectionAIPanel: NSObject, ObservableObject {
         if !staleSelection {
             status = request.resultEdited ? L10n.text("Your edits will be used when writing the result.") : ""
         }
-        panel?.contentView?.layoutSubtreeIfNeeded()
-        if let size = panel?.contentView?.fittingSize { panel?.setContentSize(size) }
     }
 
     func showDiff() {
@@ -1181,7 +1183,6 @@ final class SelectionAIPanel: NSObject, ObservableObject {
     }
 
     private func present(_ phase: Phase, focus: Bool = false) {
-        let pendingSize = phase == .working && panel?.isVisible == true ? panel?.frame.size : nil
         if phase != .launcher { launcherExcerpt = nil }
         self.phase = phase
         let window: SelectionKeyPanel
@@ -1197,29 +1198,15 @@ final class SelectionAIPanel: NSObject, ObservableObject {
             window.hidesOnDeactivate = false
             window.isReleasedWhenClosed = false
             window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            window.delegate = self
             window.dismiss = { [weak self] in self?.dismiss() }
             window.performToolKey = { [weak self] key in self?.performToolKey(key) == true }
             panel = window
         }
 
+        layout(window)
         window.title = SelectionLauncherButton.displayName
         window.acceptsKeyboard = phase != .launcher
-        let screen = NSScreen.screens.first { $0.frame.contains(NSPoint(x: placement.midX, y: placement.midY)) } ?? NSScreen.main
-        let content: NSView
-        let size: NSSize
-        if phase == .launcher {
-            content = SelectionLauncherButton(target: self, action: #selector(openTools))
-            size = SelectionLauncherButton.size
-        } else {
-            let host = NSHostingView(rootView: SelectionToolsView(model: self, pendingSize: pendingSize, maxWidth: screen?.visibleFrame.width ?? 600))
-            content = host
-            size = host.fittingSize
-        }
-        window.setContentSize(size)
-        window.contentView = content
-        if let screen {
-            window.setFrameOrigin(Self.origin(for: size, near: placement, within: screen.visibleFrame))
-        }
         if focus {
             if let front = NSWorkspace.shared.frontmostApplication,
                front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
@@ -1248,6 +1235,100 @@ final class SelectionAIPanel: NSObject, ObservableObject {
         window.cancelInstruction = nil
         if phase == .menu && isComposingFollowUp { window.cancelInstruction = { [weak self] in self?.cancelFollowUp() } }
         else if phase == .menu && isStandaloneSession { window.cancelInstruction = { [weak self] in self?.dismiss() } }
+    }
+
+    private func layout(_ window: SelectionKeyPanel) {
+        let previous = window.frame
+        let anchorScreen = NSScreen.screens.first { $0.frame.contains(NSPoint(x: placement.midX, y: placement.midY)) }
+        let keepPosition = userMoved || userSize != nil
+        let screen = (keepPosition ? window.screen : anchorScreen) ?? NSScreen.main
+        let isTool = phase != .launcher
+        let style: NSWindow.StyleMask = isTool ? [.borderless, .nonactivatingPanel, .resizable] : [.borderless, .nonactivatingPanel]
+        if window.styleMask != style { window.styleMask = style }
+        window.isMovableByWindowBackground = isTool
+        updateSizeLimits(window, on: screen)
+
+        let content: NSView
+        if isTool {
+            let keepLiveFrame = window.inLiveResize || (phase == .working && window.isVisible)
+            let width = min(phase == .review ? 600 : 340, window.maxSize.width)
+            content = toolContent(idealWidth: width, preserving: keepLiveFrame ? previous.size : userSize)
+        } else {
+            content = SelectionLauncherButton(target: self, action: #selector(openTools))
+        }
+        let size = NSSize(width: max(content.frame.width, window.minSize.width),
+                          height: max(content.frame.height, window.minSize.height))
+        window.contentView = content
+        var origin = NSPoint(x: previous.minX, y: previous.maxY - size.height)
+        if !keepPosition, let bounds = screen?.visibleFrame {
+            origin = Self.origin(for: size, near: placement, within: bounds)
+        }
+        setFrame(NSRect(origin: origin, size: size), on: window, within: screen)
+    }
+
+    private func toolContent(idealWidth: CGFloat, preserving size: NSSize?) -> NSView {
+        var view = SelectionToolsView(model: self, idealWidth: idealWidth, measuring: size == nil)
+        let host = NSHostingView(rootView: view)
+        let container = NSView(frame: NSRect(origin: .zero, size: size ?? host.fittingSize))
+        host.sizingOptions = []
+        if view.measuring {
+            view.measuring = false
+            host.rootView = view
+        }
+        // A hosting view installed directly as window content rewrites AppKit's min/max sizes at layout.
+        host.frame = container.bounds
+        host.autoresizingMask = [.width, .height]
+        container.addSubview(host)
+        return container
+    }
+
+    private func updateSizeLimits(_ window: NSWindow, on screen: NSScreen?) {
+        let available = screen?.visibleFrame.size ?? NSSize(width: CGFloat.greatestFiniteMagnitude,
+                                                            height: CGFloat.greatestFiniteMagnitude)
+        let minHeight: CGFloat
+        switch phase {
+        case .menu where isStandaloneSession && isComposingFollowUp: minHeight = 124
+        case .menu, .working: minHeight = isStandaloneSession ? 64 : 180
+        case .review where !result.isEmpty || resultEdited: minHeight = isStandaloneSession ? 124 : 180
+        default: minHeight = 64
+        }
+        window.maxSize = available
+        window.minSize = phase == .launcher ? .zero : NSSize(width: min(320, available.width), height: min(minHeight, available.height))
+    }
+
+    private func setFrame(_ proposed: NSRect, on window: NSWindow, within screen: NSScreen?) {
+        var frame = proposed
+        if let bounds = screen?.visibleFrame {
+            frame.size.width = min(frame.width, bounds.width)
+            frame.size.height = min(frame.height, bounds.height)
+            frame.origin.x = min(max(frame.minX, bounds.minX), bounds.maxX - frame.width)
+            frame.origin.y = min(max(frame.minY, bounds.minY), bounds.maxY - frame.height)
+        }
+        if window.frame != frame { window.setFrame(frame, display: true) }
+    }
+
+    func windowWillStartLiveResize(_ notification: Notification) {
+        guard let panel else { return }
+        userSize = panel.frame.size
+        updateSizeLimits(panel, on: panel.screen)
+    }
+
+    func windowWillMove(_ notification: Notification) {
+        if phase != .launcher { userMoved = true }
+    }
+
+    func windowDidEndLiveResize(_ notification: Notification) {
+        guard let panel, userSize != nil else { return }
+        setFrame(panel.frame, on: panel, within: panel.screen)
+        userSize = panel.frame.size
+    }
+
+    func windowDidChangeScreen(_ notification: Notification) {
+        guard let panel, let screen = panel.screen else { return }
+        updateSizeLimits(panel, on: screen)
+        if panel.frame.width > panel.maxSize.width || panel.frame.height > panel.maxSize.height {
+            setFrame(panel.frame, on: panel, within: screen)
+        }
     }
 
     private static func screenRect(for quartz: CGRect?) -> NSRect {

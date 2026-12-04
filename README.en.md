@@ -30,6 +30,8 @@ A native writing tool for Apple Notes and other Mac apps. Connect your own cloud
   <img src="docs/images/selection-launcher-light.png" width="198" height="32" alt="The floating Copilot Writing Tools launcher showing the MM shortcut">
 </picture>
 
+Once the tools are open, drag an edge or corner to resize the panel. Results and follow-ups keep your chosen size, with enough height for the action buttons. Scroll above the buttons to read a long result.
+
 ### Explain a selection in context (2.14)
 
 Select “eviction” and press `M` twice. Expand **Context** below the excerpt to preview what Explain will send. Starting in v2.14.1, **Source** defaults to on if you have no saved options for this app. It includes the app name and title when they can be verified. **Nearby text** appears only when the selection has verified text before or after it in the same paragraph. It defaults to off. Turn off **Title** to keep just the app name, or turn off **Source** to omit both. A Redis note title can help identify key eviction. If the paragraph mentions kubelet and Pods, enable **Nearby text** to help identify Kubernetes eviction. Press `E` to send. **Remember Explain options for this app** saves your choices across selections and upgrades.

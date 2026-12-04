@@ -238,7 +238,7 @@ struct LaunchTests {
         tools.run(edit)
         await request.task?.value
         check(inputs == [selected] && tools.result == candidate && tools.canWrite && writes == 0, "generation previews a result without writing")
-        try checkToolWindow("selection-review")
+        try checkToolWindow("selection-review", width: 600)
         await checkResultToolbar(["Back to Tools", "Regenerate", "Append", "Replace", "Copy Result"])
         tools.showingOriginal = true
         tools.writeResult(append: false)
@@ -498,7 +498,7 @@ struct LaunchTests {
               "Escape cancels follow-up input and returns to the existing result")
     }
 
-    static func checkResultToolbar(_ keys: [String], unavailable: [String] = []) async {
+    static func checkResultToolbar(_ keys: [String], unavailable: [String] = [], row: String = "results toolbar") async {
         settle()
         let title = SelectionLauncherButton.displayName
         // Keep the main run loop responsive while macOS asks this app for its SwiftUI tree.
@@ -538,7 +538,10 @@ struct LaunchTests {
         let rowInOrder = zip(frames, frames.dropFirst()).allSatisfy { left, right in
             left.maxX <= right.minX + 1 && abs(left.midY - right.midY) <= 2
         }
-        let layoutMatches = frames.count == keys.count && frames.allSatisfy { !$0.isEmpty } && rowInOrder
+        let frame = NSApp.windows.first { $0.title == title && $0.isVisible }?.frame ?? .zero
+        let screenBounds = CGRect(x: frame.minX, y: (NSScreen.screens.first?.frame.maxY ?? 0) - frame.maxY,
+                                  width: frame.width, height: frame.height)
+        let layoutMatches = frames.count == keys.count && frames.allSatisfy { !$0.isEmpty && screenBounds.contains($0) } && rowInOrder
         let omissionsMatch = unavailable.allSatisfy { buttons[L10n.text($0)] == nil }
         if !layoutMatches || !omissionsMatch {
             let summary = buttons.keys.sorted().map { key in
@@ -547,7 +550,7 @@ struct LaunchTests {
             }
             print("NOTE  results panel " + inspection + ", buttons: " + summary.joined(separator: ", "))
         }
-        check(layoutMatches, "results toolbar displays one row with Copy last: " + keys.joined(separator: ", "))
+        check(layoutMatches, row + " displays a reachable row in order: " + keys.joined(separator: ", "))
         if !unavailable.isEmpty {
             check(omissionsMatch, "the toolbar omits unavailable actions: " + unavailable.joined(separator: ", "))
         }
@@ -559,8 +562,9 @@ struct LaunchTests {
             check(false, "missing native panel for \(name)")
             return
         }
-        check((width.map { view.bounds.width == $0 } ?? true) && view.bounds.height > 100 && view.bounds.size == view.fittingSize,
-              "\(name) fits its real native panel at \(Int(view.bounds.width)) × \(Int(view.bounds.height))")
+        check((width.map { view.bounds.width == $0 } ?? true) && view.bounds.height > 100 && view.subviews.first?.frame == view.bounds
+              && view.bounds.size == view.window?.frame.size && view.window?.styleMask.contains(.resizable) == true,
+              "\(name) fills its resizable native panel at \(Int(view.bounds.width)) × \(Int(view.bounds.height))")
         try captureSelectionPreview(name, view: view)
     }
 
@@ -749,6 +753,7 @@ struct LaunchTests {
             check(settingsOffscreen && reachable(settings), "unconfigured reopen restores offscreen settings")
             try await checkWritingTools()
             await checkStandaloneInstruction()
+            if ProcessInfo.processInfo.environment["NC_TEST_TOOL_RESIZE"] == "1" { try await checkToolResize() }
             try await checkGlobalInputFields()
         } catch {
             check(false, "launch harness error: \(error.localizedDescription)")
