@@ -78,6 +78,7 @@ Chrome 和 Electron 可能在启动时只公开窗口。全局模式会向前台
 
 ## 如何复核
 
+- **结果预览与编辑。** 在 macOS 图形会话运行 `NC_TEST_RESULT_PREVIEW_ONLY=1 NC_SELECTION_PREVIEWS="$PWD/build/result-previews" scripts/check-startup.sh`。夹具在屏幕外打开真实工具结果页，通过原生分段控件和文本编辑器修改合成稿，核对复制、追问、重新生成和 Notes 写回，并将预览、编辑、滚动至底部与纯文本截图保存到指定目录。测试使用模拟模型、模拟 Notes 目标和独立粘贴板。
 - **全局选区。** 在拥有辅助功能权限的 macOS 图形会话运行 `NC_TEST_INPUT_FIELDS=1 scripts/check-startup.sh`。它启动一个独立的合成输入应用，通过正常轮询和写回路径，验证仅 Notes 默认值、全局浮钮、选区替换、移动选区、切换字段、改动周边文字及切回仅 Notes。
 - **系统派发。** 在 macOS 图形会话运行 `NC_TEST_SYSTEM_SERVICE=1 scripts/check-startup.sh`。脚本临时注册独立名称的测试应用、刷新服务缓存，由另一进程的原生文本框调用 `NSPerformService`。本机收到的文字与选区逐字一致，前后两段没有进入面板。测试结束注销该测试应用。
 - **审阅与写回。** 同一组测试使用确定性的模型响应、模拟 Notes 快照和单独命名的粘贴板，验证查看原文、复制当前版本、拒绝过期写回及服务会话隔离。`scripts/run-tests.sh` 覆盖请求取消和 Notes 写回通道。已安装应用另外在 OpenMausBot、WorkBuddy 和 Chrome 中执行了真实翻译，结果见[发布验收记录](VALIDATION.md)。

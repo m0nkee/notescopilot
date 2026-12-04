@@ -480,6 +480,7 @@ final class SelectionAIRequest {
 @MainActor
 final class SelectionAIPanel: NSObject, ObservableObject {
     enum Phase { case launcher, menu, working, review, unavailable }
+    enum ReviewMode { case preview, edit, original, changes }
 
     static let shared = SelectionAIPanel()
     private let notes: NotesBridge
@@ -487,6 +488,10 @@ final class SelectionAIPanel: NSObject, ObservableObject {
     private let formatTitles: () -> [String]
     private let defaults: UserDefaults
     private var panel: SelectionKeyPanel?
+    #if NC_APP_TEST
+    /// Let the native fixture inspect the mounted panel without activating a host or taking the keyboard.
+    var presentOffscreen: ((SelectionKeyPanel) -> Void)?
+    #endif
     private var anchor: TextSelectionAnchor?
     private(set) var launcherExcerpt: InputFieldSelection?
     private var hostInputMonitor: Any?
@@ -503,8 +508,7 @@ final class SelectionAIPanel: NSObject, ObservableObject {
     @Published private(set) var status = ""
     @Published private(set) var writing = false
     @Published private(set) var staleSelection = false
-    @Published var showingOriginal = false
-    @Published var showingDiff = false
+    @Published var reviewMode: ReviewMode = .preview
     @Published private(set) var isComposingFollowUp = false
     private var explainCapture: ExplainCapture?
     @Published private(set) var explainAvailable = ExplainReference()
@@ -612,7 +616,7 @@ final class SelectionAIPanel: NSObject, ObservableObject {
     }
     var canWrite: Bool {
         phase == .review && hasReplacementTarget && !staleSelection
-            && !showingOriginal && !showingDiff && !writing && !result.isEmpty
+            && (reviewMode == .preview || reviewMode == .edit) && !writing && !result.isEmpty
     }
 
     func showLauncher(at anchor: TextSelectionAnchor, onNewDrag: @escaping () -> Void = {}) {
@@ -782,8 +786,7 @@ final class SelectionAIPanel: NSObject, ObservableObject {
         status = ""
         writing = false
         staleSelection = false
-        showingOriginal = false
-        showingDiff = false
+        reviewMode = .preview
         isComposingFollowUp = false
         customInstruction = ""
     }
@@ -925,8 +928,7 @@ final class SelectionAIPanel: NSObject, ObservableObject {
         guard isSourceAllowed else { hide(); return }
         self.action = action
         status = ""
-        showingOriginal = false
-        showingDiff = false
+        reviewMode = .preview
         explainExpanded = false
         present(.working)
         request.run(instruction: action.instruction.prompt(for: original), followUp: isComposingFollowUp,
@@ -949,8 +951,7 @@ final class SelectionAIPanel: NSObject, ObservableObject {
             guard action != nil, !writing else { return }
             guard isSourceAllowed else { hide(); return }
             status = ""
-            showingOriginal = false
-            showingDiff = false
+            reviewMode = .preview
             explainExpanded = false
             present(.working)
             request.run(instruction: instruction, followUp: true, reference: referenceForSubmission)
@@ -984,8 +985,7 @@ final class SelectionAIPanel: NSObject, ObservableObject {
                 guard !result.isEmpty else { return false }
                 if key == .original {
                     guard !isStandaloneSession else { return false }
-                    showingOriginal.toggle()
-                    if showingOriginal { showingDiff = false }
+                    reviewMode = reviewMode == .original ? .preview : .original
                 } else { copyPreview() }
             case .append, .replace:
                 guard canWrite else { return false }
@@ -1003,8 +1003,7 @@ final class SelectionAIPanel: NSObject, ObservableObject {
         refreshExplain()
         action = nil
         status = ""
-        showingOriginal = false
-        showingDiff = false
+        reviewMode = .preview
         isComposingFollowUp = false
         present(.menu)
     }
@@ -1039,12 +1038,6 @@ final class SelectionAIPanel: NSObject, ObservableObject {
         if let size = panel?.contentView?.fittingSize { panel?.setContentSize(size) }
     }
 
-    func showDiff() {
-        showingDiff = true
-        showingOriginal = false
-        present(.review)
-    }
-
     func beginFollowUp() {
         guard canFollowUp else { return }
         customInstruction = ""
@@ -1065,8 +1058,7 @@ final class SelectionAIPanel: NSObject, ObservableObject {
         guard phase == .review, !writing, action != nil else { return }
         guard isSourceAllowed else { hide(); return }
         status = ""
-        showingOriginal = false
-        showingDiff = false
+        reviewMode = .preview
         explainExpanded = false
         present(.working)
         request.regenerate(reference: referenceForSubmission)
@@ -1105,11 +1097,11 @@ final class SelectionAIPanel: NSObject, ObservableObject {
     }
 
     func copyPreview(to pb: NSPasteboard = .general) {
-        let text = showingOriginal ? original : result
+        let text = reviewMode == .original ? original : result
         guard phase == .review, !writing, !text.isEmpty else { return }
         pb.clearContents()
         if pb.setString(text, forType: .string) {
-            status = showingOriginal ? L10n.text("Original copied") : L10n.text("Result copied")
+            status = reviewMode == .original ? L10n.text("Original copied") : L10n.text("Result copied")
         } else {
             status = L10n.text("Couldn’t copy. Try again.")
         }
@@ -1220,6 +1212,9 @@ final class SelectionAIPanel: NSObject, ObservableObject {
         if let screen {
             window.setFrameOrigin(Self.origin(for: size, near: placement, within: screen.visibleFrame))
         }
+        #if NC_APP_TEST
+        if let presentOffscreen { presentOffscreen(window); return }
+        #endif
         if focus {
             if let front = NSWorkspace.shared.frontmostApplication,
                front.processIdentifier != ProcessInfo.processInfo.processIdentifier {

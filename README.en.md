@@ -39,11 +39,12 @@ Nearby text comes from the same editor and paragraph, at most one sentence on ea
 ### Working with a result
 
 - After selecting text, press `M` twice or click the floating launcher. Choose Proofread, Polish, Shorten, Summarize, Translate, or Explain, or press `I` and type your own instruction. Translate defaults to English for Chinese text and to Simplified Chinese for other languages. For a different target, try “Translate into Japanese.”
-- The actions at the bottom of the result panel share one row by default, with **Copy on the far right**. You can edit the answer before appending, replacing, or inserting it. Clicking a write action or pressing its shortcut applies it immediately. Press `G` to regenerate the current answer.
+- Results open in **Preview**, with Markdown headings, lists, quotes, code, and tables. Choose **Edit** to change the draft and **Preview** to read it again. **Copy Result** copies the current draft, including its Markdown.
+- The actions at the bottom of the result panel share one row by default, with **Copy on the far right**. Append, Replace, and Insert use the current draft. Clicking a write action or pressing its shortcut applies it immediately. Press `G` to regenerate the current answer.
 - Choose **Follow Up** to continue with the preceding questions and answers. A custom prompt started without a selection can first draft and then shorten, and a translation or polish result can keep refining terminology, tone, or length with `F`. If you edited the last answer, the follow-up uses your edited version. Press `B` to return to the instruction or tools.
 - In Apple Notes, **Notes Formatting** also offers native headings, lists, and other formatting. Apps that support macOS text services can open the tools from **Services → Process Selected Text with NotesCopilot**. [Selection behavior and host compatibility (Chinese)](docs/WRITING-TOOLS.md)
 
-![The result toolbar with Back to Tools, Regenerate, Append, Replace and Copy Result in one row](docs/images/selection-review.png)
+![A Polish result with Markdown headings and a list, view and edit controls above, and follow-up, write, and copy actions below](docs/images/selection-review.png)
 
 ## Install and try it
 

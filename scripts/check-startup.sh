@@ -30,7 +30,7 @@ done
 swiftc -O -parse-as-library -D NC_APP -D NC_APP_TEST -sdk "$SDK" \
   -target arm64-apple-macos13 -module-cache-path "$MODULE_CACHE" \
   -o "$APP/Contents/MacOS/NotesCopilotLaunchTests" \
-  "$OUT/AppDelegate.swift" "${SOURCES[@]}" tests/launch-tests/main.swift tests/launch-tests/InputFieldChecks.swift
+  "$OUT/AppDelegate.swift" "${SOURCES[@]}" tests/launch-tests/main.swift tests/launch-tests/InputFieldChecks.swift tests/launch-tests/ResultPreviewChecks.swift
 if [ "${NC_TEST_INPUT_FIELDS:-0}" = 1 ]; then
   HOST="$OUT/SelectionInputHost.app"
   mkdir -p "$HOST/Contents/MacOS"

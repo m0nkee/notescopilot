@@ -176,6 +176,7 @@ final class SelectionLauncherButton: NSButton {
 struct SelectionToolsView: View {
     @ObservedObject private var localization = L10n.shared
     @ObservedObject var model: SelectionAIPanel
+    @FocusState private var editingResult: Bool
     var pendingSize: CGSize?
     var maxWidth: CGFloat = 600
 
@@ -345,28 +346,27 @@ struct SelectionToolsView: View {
     private var review: some View {
         Group {
             if model.explaining { explainContext }
-            if !model.isStandaloneSession && !model.result.isEmpty {
-                HStack(spacing: 6) {
-                    Picker(L10n.text("View Text"), selection: $model.showingOriginal) {
-                        Text(L10n.text("Result")).tag(false)
-                        Text(L10n.text("Original")).tag(true)
-                    }
-                    .labelsHidden().pickerStyle(.segmented)
-                    .accessibilityLabel(L10n.text("View Text"))
-                    .accessibilityHint(L10n.text("Press O to switch between the original and the result"))
-                    keyHint(SelectionReviewKey.original.rawValue)
-                }
-                .help(L10n.text("Switch between original and result (O)"))
-                Button {
-                    model.showDiff()
-                } label: {
-                    Text(L10n.text("Show Changes"))
-                }
-                .buttonStyle(.borderless)
-                .disabled(model.writing || model.original.isEmpty || model.result.isEmpty)
-            }
             if !model.result.isEmpty || model.resultEdited {
-                if model.showingDiff {
+                Picker(L10n.text("View Text"), selection: $model.reviewMode) {
+                    Text(L10n.text("Preview")).tag(SelectionAIPanel.ReviewMode.preview)
+                    Text(L10n.text("Edit")).tag(SelectionAIPanel.ReviewMode.edit)
+                    if !model.isStandaloneSession && !model.result.isEmpty {
+                        Text(L10n.format("%@ (%@)", L10n.text("Original"), "O")).tag(SelectionAIPanel.ReviewMode.original)
+                        Text(L10n.text("Show Changes")).tag(SelectionAIPanel.ReviewMode.changes)
+                    }
+                }
+                .labelsHidden().pickerStyle(.segmented)
+                .accessibilityLabel(L10n.text("View Text"))
+                .disabled(model.writing)
+                .onChange(of: model.reviewMode) { editingResult = $0 == .edit }
+                switch model.reviewMode {
+                case .preview:
+                    ScrollView {
+                        MarkdownPreview(text: model.result).padding(8)
+                    }
+                    .frame(height: 124)
+                    .background(.background.opacity(0.7), in: RoundedRectangle(cornerRadius: 5))
+                case .changes:
                     ScrollView {
                         VStack(alignment: .leading, spacing: 2) {
                             ForEach(model.diffLines) { line in
@@ -388,7 +388,7 @@ struct SelectionToolsView: View {
                     }
                     .frame(height: 124)
                     .background(.background.opacity(0.7), in: RoundedRectangle(cornerRadius: 5))
-                } else if model.showingOriginal {
+                case .original:
                     ScrollView {
                         Text(verbatim: model.original)
                             .textSelection(.enabled)
@@ -397,7 +397,7 @@ struct SelectionToolsView: View {
                     }
                     .frame(height: 124)
                     .background(.background.opacity(0.7), in: RoundedRectangle(cornerRadius: 5))
-                } else {
+                case .edit:
                     TextEditor(text: Binding(
                         get: { model.result },
                         set: { model.updateResult($0) }
@@ -408,10 +408,7 @@ struct SelectionToolsView: View {
                     .background(.background.opacity(0.5), in: RoundedRectangle(cornerRadius: 5))
                     .disabled(model.writing)
                     .accessibilityLabel(L10n.text("Edit AI Result"))
-                    if model.resultEdited {
-                        Text(L10n.text("Your edits will be used when writing back."))
-                            .font(.caption2).foregroundStyle(.orange)
-                    }
+                    .focused($editingResult)
                 }
             }
             feedback
@@ -467,7 +464,7 @@ struct SelectionToolsView: View {
                             .disabled(!model.canWrite)
                     }
                 }
-                let copyTitle = model.showingOriginal ? "Copy Original" : "Copy Result"
+                let copyTitle = model.reviewMode == .original ? "Copy Original" : "Copy Result"
                 shortcutButton(L10n.text(copyTitle), key: SelectionReviewKey.copy.rawValue,
                                primary: !(model.canInsert || (model.canWrite && model.action?.group == .edit)),
                                symbol: compact ? "doc.on.doc" : nil) { model.copyPreview() }

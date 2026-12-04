@@ -16,7 +16,7 @@ struct LaunchTests {
         else { failed += 1; print("FAIL  \(name)") }
     }
 
-    private static func settle() {
+    static func settle() {
         let deadline = Date().addingTimeInterval(0.1)
         repeat {
             while let event = NSApp.nextEvent(matching: .any, until: Date(), inMode: .default, dequeue: true) {
@@ -97,6 +97,19 @@ struct LaunchTests {
             return
         }
         guard CommandLine.arguments.contains("--run-tests") else { exit(1) }
+        if ProcessInfo.processInfo.environment["NC_TEST_RESULT_PREVIEW_ONLY"] == "1" {
+            app.setActivationPolicy(.prohibited)
+            Task { @MainActor in
+                do {
+                    try configure(true)
+                    try await checkResultPreview()
+                } catch { check(false, error.localizedDescription) }
+                print("Result preview: \(passed) passed, \(failed) failed")
+                exit(failed == 0 ? 0 : 1)
+            }
+            app.run()
+            return
+        }
         Task { @MainActor in await runTests(app) }
         app.run()
     }
@@ -240,12 +253,12 @@ struct LaunchTests {
         check(inputs == [selected] && tools.result == candidate && tools.canWrite && writes == 0, "generation previews a result without writing")
         try checkToolWindow("selection-review")
         await checkResultToolbar(["Back to Tools", "Regenerate", "Append", "Replace", "Copy Result"])
-        tools.showingOriginal = true
+        tools.reviewMode = .original
         tools.writeResult(append: false)
         tools.copyPreview(to: board)
         check(!tools.canWrite && writes == 0 && board.string(forType: .string) == selected,
               "original preview copies the source and cannot commit the candidate")
-        tools.showingOriginal = false
+        tools.reviewMode = .preview
         tools.copyPreview(to: board)
         check(board.string(forType: .string) == candidate, "result preview copies the displayed candidate")
         current = nil
@@ -432,14 +445,14 @@ struct LaunchTests {
         await request.task?.value
         check(!draft.isEmpty && panel.phase == .review && instructions.last == draft, "Return submits the typed custom instruction")
         sendToolKey("o", code: 31)
-        check(panel.showingOriginal, "O switches the review to the source text")
+        check(panel.reviewMode == .original, "O switches the review to the source text")
         sendToolKey("r", code: 15)
         sendToolKey("a", code: 0)
         check(!panel.canWrite && panel.phase == .review && !panel.writing, "A and R respect a read-only review")
         let count = instructions.count
         sendToolKey("g", code: 5)
         await request.task?.value
-        check(instructions.count == count + 1 && instructions.last == draft && !panel.showingOriginal, "G regenerates the same instruction")
+        check(instructions.count == count + 1 && instructions.last == draft && panel.reviewMode == .preview, "G regenerates the same instruction")
         sendToolKey("\u{1b}", code: 53)
         check(!window.isVisible, "Escape outside the editor closes the review")
 
@@ -564,7 +577,7 @@ struct LaunchTests {
         try captureSelectionPreview(name, view: view)
     }
 
-    private static func captureSelectionPreview(_ name: String, view: NSView) throws {
+    static func captureSelectionPreview(_ name: String, view: NSView) throws {
         let directory = ProcessInfo.processInfo.environment["NC_SELECTION_PREVIEWS"].map { URL(fileURLWithPath: $0, isDirectory: true) }
         guard let window = view.window, directory != nil || view is SelectionLauncherButton else { return }
         let originalAppearance = window.appearance
@@ -748,6 +761,7 @@ struct LaunchTests {
             settle()
             check(settingsOffscreen && reachable(settings), "unconfigured reopen restores offscreen settings")
             try await checkWritingTools()
+            try await checkResultPreview()
             await checkStandaloneInstruction()
             try await checkGlobalInputFields()
         } catch {

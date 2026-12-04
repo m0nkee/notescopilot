@@ -292,11 +292,13 @@ extension LaunchTests {
                   "standalone double M captures the caret without typing trigger letters in " + inputMode)
             await checkResultToolbar(["Edit Instruction", "Regenerate", "Follow Up", "Insert", "Copy Result"],
                                unavailable: ["Append", "Replace"])
+            let insertionDraft = "**" + candidate + "**（手改）"
+            panel.updateResult(insertionDraft)
             sendToolKey("i", code: 34)
             try await waitFor("standalone insertion") { !panel.writing }
             try await send("inspect-standalone-insertion")
-            check(state()["first"] == "fix" + candidate + "ture ",
-                  "I inserts the result at the original caret and preserves both sides")
+            check(state()["first"] == "fix" + insertionDraft + "ture ",
+                  "I inserts the edited Markdown source at the original caret and preserves both sides")
 
             for movedTarget in ["shortcutDraft", "second"] {
                 try await openStandaloneReview(usingKeyboard: false)

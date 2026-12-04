@@ -14,7 +14,14 @@ private func renderingTests() {
     check(MarkdownDocument.blocks("#话题") == [.paragraph("#话题")], "普通话题不误当标题")
     check(MarkdownDocument.blocks("- a\n- b\n\n1. c\n2. d") == [.list(false, ["a", "b"]), .list(true, ["c", "d"])], "有序无序列表分块")
     check(MarkdownDocument.blocks("```swift\nlet a = 1") == [.code("swift", "let a = 1")], "流式未闭合代码块仍能预览")
+    let literalCode = "```swift\n  let value = \"**中文**\"\n```\n# literal heading"
+    check(MarkdownDocument.blocks("````markdown\n" + literalCode + "\n````") == [.code("markdown", literalCode)],
+          "较长围栏内的短围栏、缩进、强调与标题均按字面保留")
+    check(MarkdownDocument.blocks("~~~\n```\n~~~") == [.code("", "```")], "波浪线围栏保留反引号")
     check(MarkdownDocument.blocks("| 项目 | 状态 |\n| --- | :---: |\n| 写回 | 通过 |") == [.table(["项目", "状态"], [["写回", "通过"]])], "表格解析与对齐标记")
+    check(MarkdownDocument.blocks("字符 | 说明\n--- | ---\na\\|b | 两种选择") == [.table(["字符", "说明"], [["a|b", "两种选择"]])],
+          "转义竖线保留在原单元格内")
+    check(MarkdownDocument.blocks("A | B\n---") == [.paragraph("A | B"), .divider], "普通竖线和分隔线不组成表格")
     check(MarkdownDocument.blocks("> 引用\n> 第二行\n\n---") == [.quote("引用\n第二行"), .divider], "引用与分隔线")
     let html = MarkdownDocument.html("# 标题\n\n**粗体** 和 *斜体*\n\n```html\n<script>alert(1)</script>\n```")
     check(html.contains("<h1>标题</h1>") && html.contains("<strong>粗体</strong>") && html.contains("<em>斜体</em>"), "HTML 保留标题与行内样式")
@@ -25,6 +32,19 @@ private func renderingTests() {
     check(MarkdownDocument.html("| A | B |\n| --- | --- |\n| 1 | 2 |").contains("<td>2</td>"), "表格可写回为HTML")
     let tasks = MarkdownDocument.html("- [ ] 待办\n- [X] 完成")
     check(tasks.contains("☐ 待办") && tasks.contains("☑ 完成") && !tasks.contains("[X]"), "清单预览与HTML写回一致")
+
+    let plain = "  中文 #话题\n\n\n a_b × 2 * 3 和 \\[草稿] &amp; <示例>\n"
+    check(MarkdownPreview.inlineText(plain) == AttributedString(plain), "普通文字预览保留实体、反斜线、空行和标记状字符")
+    let styled = MarkdownPreview.inlineText("**重点**、*斜体*、`**字面**` 与[说明](https://example.invalid)")
+    func styledRun(_ text: String, _ intent: InlinePresentationIntent) -> Bool {
+        styled.runs.contains { $0.inlinePresentationIntent?.contains(intent) == true && String(styled[$0.range].characters) == text }
+    }
+    check(styledRun("重点", .stronglyEmphasized) && styledRun("斜体", .emphasized) && styledRun("**字面**", .code),
+          "原生预览使用强调与等宽代码属性")
+    check(styled.runs.contains { $0.link?.absoluteString == "https://example.invalid" }, "原生预览保留网页链接")
+    let inert = MarkdownPreview.inlineText("**图示** ![附件](https://example.invalid/image) <b>原文</b> [无效](javascript:run)")
+    check(String(inert.characters) == "图示 附件 <b>原文</b> 无效" && inert.runs.allSatisfy { $0.imageURL == nil && $0.link == nil },
+          "模型图片只显示替代文字，HTML 为文本，脚本链接不激活")
 }
 
 private func templateImportTests() {

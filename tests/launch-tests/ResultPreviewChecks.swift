@@ -1,0 +1,159 @@
+import AppKit
+
+extension LaunchTests {
+    /// Exercise the real window content, controls and request history with a synthetic Notes target.
+    static func checkResultPreview() async throws {
+        let markdown = """
+            # 会议速记
+            ## 本周安排
+            - **周三**发布 *初稿*，保留 `v1_0`。
+            - 查看[校对说明](https://example.invalid/notes)。
+
+            > 定稿前请复核。
+
+            ```swift
+            let label = "**保留标记** <b>中文</b>"
+            ```
+
+            | 项目 | 状态 |
+            | --- | :---: |
+            | 译文 | 已校对 |
+            """
+        let plain = "  中文 &amp; #标签 2 * 3 = 6\n\n\n  file_name \\[草稿] <示例>\n" + String(repeating: "这是需要换行的长段落。", count: 60)
+        let edited = "## 手改标题\n\n**周四**发布，保留 `v1_1`。\n"
+        let selection = "请整理本周安排。"
+        let snapshot = NotesBridge.SelectionSnapshot(element: AXUIElementCreateApplication(12345),
+            range: CFRange(location: 0, length: selection.utf16.count), text: selection,
+            bounds: .zero, noteID: "result-preview-fixture", documentText: selection)
+        var written = "", writtenHTML: String?
+        var writtenRange: CFRange?
+        let notes = NotesBridge(snapshotReader: { snapshot }, replacementWriter: { _, range, text, html in
+            writtenRange = range; written = text; writtenHTML = html
+            return nil
+        })
+        var response = markdown
+        var calls: [(prompt: String, context: String, history: [ChatMessageRecord])] = []
+        let request = SelectionAIRequest(conversationCompletion: { prompt, context, history in
+            calls.append((prompt, context, history))
+            return response
+        })
+        let panel = SelectionAIPanel(request: request, notes: notes, formatTitles: { [] })
+        var window: SelectionKeyPanel!
+        panel.presentOffscreen = { window = $0; window.contentView?.layoutSubtreeIfNeeded() }
+        let board = NSPasteboard.withUniqueName()
+        defer { panel.hide(); board.releaseGlobally() }
+
+        func key(_ letter: String) -> Bool { window.performToolKey?(letter) == true }
+        func nativeViews(_ root: NSView) -> [NSView] { [root] + root.subviews.flatMap(nativeViews) }
+        func previewText() -> [String] {
+            settle()
+            return nativeViews(window.contentView!).compactMap { ($0 as? NSTextField)?.stringValue }
+        }
+        func choose(_ label: String) -> Bool {
+            settle()
+            guard let control = nativeViews(window.contentView!).compactMap({ $0 as? NSSegmentedControl }).first,
+                  let index = (0..<control.segmentCount).first(where: { control.label(forSegment: $0) == L10n.text(label) })
+            else { return false }
+            control.selectedSegment = index
+            let sent = control.sendAction(control.action, to: control.target)
+            settle()
+            return sent
+        }
+        func editDraft(capture: Bool = false) throws {
+            guard choose("Edit"), panel.reviewMode == .edit,
+                  let editor = nativeViews(window.contentView!).compactMap({ $0 as? NSTextView }).first(where: \.isEditable)
+            else { throw NSError(domain: "ResultPreview", code: 1, userInfo: [NSLocalizedDescriptionKey: "Could not enter the result editor"]) }
+            check(editor.string == panel.result, "the native editor opens the complete Markdown source")
+            if capture { try captureSelectionPreview("result-edit", view: window.contentView!) }
+            window.makeFirstResponder(editor)
+            editor.insertText("", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+            settle()
+            check(panel.resultEdited && panel.result.isEmpty && !panel.canFollowUp, "clearing the editor keeps an editable draft")
+            editor.insertText(edited, replacementRange: NSRange(location: 0, length: 0))
+            settle()
+            check(panel.result == edited && panel.resultEdited, "typing in the native editor updates the canonical draft")
+            check(choose("Preview") && panel.reviewMode == .preview && previewText().contains("手改标题")
+                  && (window.firstResponder as? NSTextView)?.isEditable != true,
+                  "returning to preview renders the edit and releases the editor for command keys")
+        }
+        func startSelection() async {
+            panel.showLauncher(at: .init(element: snapshot.element, range: snapshot.range, bounds: nil))
+            panel.openTools()
+            check(key("r") && panel.phase == .working, "the selection Polish command enters the working state")
+            await request.task?.value
+        }
+
+        await startSelection()
+        let labels = previewText()
+        check(panel.phase == .review && panel.reviewMode == .preview && !window.isVisible && panel.result == markdown,
+              "a completed selection opens the real result panel in preview, preserving the source")
+        check(labels.contains("会议速记") && labels.contains("本周安排") && !labels.contains(markdown),
+              "the mounted preview exposes both heading levels without their markers")
+        check(["•", "定稿前请复核。", "let label = \"**保留标记** <b>中文</b>\"", "项目", "已校对"].allSatisfy(labels.contains),
+              "the result view renders bullets, a quotation, literal code and table cells")
+        try captureSelectionPreview("result-markdown", view: window.contentView!)
+        if let scroll = nativeViews(window.contentView!).compactMap({ $0 as? NSScrollView }).first(where: {
+            ($0.documentView?.bounds.height ?? 0) > $0.contentSize.height + 1
+        }) {
+            let end = scroll.documentView!.bounds.height - scroll.contentSize.height
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: end))
+            scroll.reflectScrolledClipView(scroll.contentView)
+            settle()
+            check(scroll.contentView.bounds.minY > 0, "long Markdown scrolls inside the result viewport")
+            try captureSelectionPreview("result-markdown-bottom", view: window.contentView!)
+        } else { check(false, "the Markdown answer has a vertical scroll viewport") }
+        try editDraft(capture: true)
+        panel.copyPreview(to: board)
+        check(board.string(forType: .string) == edited && calls.count == 1, "preview, edit and copy use only the current source locally")
+        check(choose("Show Changes") && !panel.canWrite, "changes are read-only")
+        check(key("o") && panel.reviewMode == .original && !panel.canWrite, "O shows the original from changes")
+        panel.copyPreview(to: board)
+        check(board.string(forType: .string) == selection && key("o") && panel.reviewMode == .preview && panel.result == edited,
+              "copying the original and switching back keeps the edited result")
+        check(key("f") && panel.isComposingFollowUp, "F opens a follow-up on the edited selection result")
+        panel.customInstruction = "扩写成中文段落"
+        response = plain
+        panel.runCustom()
+        await request.task?.value
+        check(calls.last?.history.last == ChatMessageRecord(role: "assistant", content: edited)
+              && panel.reviewMode == .preview && previewText().contains(plain),
+              "the follow-up receives the exact edit and renders multiline plain text verbatim")
+        try captureSelectionPreview("result-plain", view: window.contentView!)
+        let followUp = calls.last!
+        response = markdown
+        check(key("g"), "G accepts the last follow-up")
+        await request.task?.value
+        check(calls.last?.prompt == followUp.prompt && calls.last?.history == followUp.history && panel.result == markdown
+              && previewText().contains("会议速记"), "regeneration reuses the same prompt and renders the fresh answer")
+        for append in [false, true] {
+            if append { await startSelection() }
+            try editDraft()
+            check(key(append ? "a" : "r") && written == edited && writtenHTML == MarkdownDocument.selectionHTML(edited)
+                  && writtenRange?.location == (append ? selection.utf16.count : 0)
+                  && writtenRange?.length == (append ? 0 : selection.utf16.count),
+                  "the Notes bridge receives the edited source, rich text and bound range, append=\(append)")
+        }
+
+        panel.openStandaloneInstruction()
+        panel.customInstruction = "拟一份安排"
+        panel.runCustom()
+        await request.task?.value
+        check(calls.last?.context == "" && panel.isStandaloneSession && !panel.canWrite && !panel.canInsert
+              && panel.reviewMode == .preview && previewText().contains("本周安排"),
+              "standalone instructions share the formatted result and keep their available actions")
+        try editDraft()
+        check(key("f"), "F accepts an edited standalone answer")
+        panel.customInstruction = "继续"
+        panel.runCustom()
+        await request.task?.value
+        check(calls.last?.history.last == ChatMessageRecord(role: "assistant", content: edited)
+              && previewText().contains("会议速记"), "standalone follow-ups use the edited answer and open a fresh preview")
+
+        request.select(.service(selection))
+        panel.run(selectionQuickActions.first { $0.shortcut == "s" }!)
+        await request.task?.value
+        panel.copyPreview(to: board)
+        check(previewText().contains("会议速记") && board.string(forType: .string) == markdown
+              && !key("a") && !key("r") && !key("i"), "a read-only Services result renders and copies without a write target")
+    }
+}

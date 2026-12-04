@@ -22,19 +22,20 @@ enum MarkdownDocument {
             let line = lines[index]
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty { index += 1; continue }
-            if trimmed.hasPrefix("```") {
-                let language = String(trimmed.dropFirst(3))
+            if let fence = openingFence(trimmed) {
+                let language = trimmed.dropFirst(fence.count).trimmingCharacters(in: .whitespaces)
                 index += 1
                 var code: [String] = []
-                while index < lines.count, !lines[index].trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+                while index < lines.count {
+                    let candidate = lines[index].trimmingCharacters(in: .whitespaces)
+                    if candidate.hasPrefix(fence), candidate.allSatisfy({ $0 == fence.first }) { break }
                     code.append(lines[index]); index += 1
                 }
                 if index < lines.count { index += 1 }
                 result.append(.code(language, code.joined(separator: "\n")))
                 continue
             }
-            if index + 1 < lines.count, line.contains("|"), isTableSeparator(lines[index + 1]) {
-                let headers = cells(line)
+            if index + 1 < lines.count, let headers = tableHeaders(line, separator: lines[index + 1]) {
                 index += 2
                 var rows: [[String]] = []
                 while index < lines.count, lines[index].contains("|"), !lines[index].trimmingCharacters(in: .whitespaces).isEmpty {
@@ -65,14 +66,21 @@ enum MarkdownDocument {
             index += 1
             while index < lines.count {
                 let next = lines[index].trimmingCharacters(in: .whitespaces)
-                if next.isEmpty || next.hasPrefix("```") || next.hasPrefix(">") || heading(lines[index]) != nil
+                if next.isEmpty || openingFence(next) != nil || next.hasPrefix(">") || heading(lines[index]) != nil
                     || listItem(lines[index]) != nil || ["---", "***", "___"].contains(next)
-                    || (index + 1 < lines.count && next.contains("|") && isTableSeparator(lines[index + 1])) { break }
+                    || (index + 1 < lines.count && tableHeaders(next, separator: lines[index + 1]) != nil) { break }
                 paragraph.append(lines[index]); index += 1
             }
             result.append(.paragraph(paragraph.joined(separator: "\n")))
         }
         return result
+    }
+
+    private static func openingFence(_ line: String) -> Substring? {
+        guard let marker = line.first, marker == "`" || marker == "~" else { return nil }
+        let fence = line.prefix { $0 == marker }
+        guard fence.count >= 3, marker != "`" || !line[fence.endIndex...].contains("`") else { return nil }
+        return fence
     }
 
     private static func heading(_ line: String) -> (Int, String)? {
@@ -92,17 +100,33 @@ enum MarkdownDocument {
     }
 
     private static func cells(_ line: String) -> [String] {
-        var parts = line.components(separatedBy: "|")
+        var parts: [String] = []
+        var cell = ""
+        var escaped = false
+        for character in line {
+            if character == "|" && !escaped {
+                parts.append(cell)
+                cell = ""
+            } else {
+                if character == "|" { cell.removeLast() } // A literal \| belongs to this cell.
+                cell.append(character)
+            }
+            escaped = character == "\\" && !escaped
+        }
+        parts.append(cell)
         if parts.first?.trimmingCharacters(in: .whitespaces).isEmpty == true { parts.removeFirst() }
         if parts.last?.trimmingCharacters(in: .whitespaces).isEmpty == true { parts.removeLast() }
         return parts.map { $0.trimmingCharacters(in: .whitespaces) }
     }
 
-    private static func isTableSeparator(_ line: String) -> Bool {
-        let parts = cells(line)
-        return !parts.isEmpty && parts.allSatisfy {
+    private static func tableHeaders(_ line: String, separator: String) -> [String]? {
+        guard line.contains("|"), separator.contains("|") else { return nil }
+        let headers = cells(line)
+        let parts = cells(separator)
+        guard !headers.isEmpty, headers.count == parts.count, parts.allSatisfy({
             $0.range(of: #"^:?-{3,}:?$"#, options: .regularExpression) != nil
-        }
+        }) else { return nil }
+        return headers
     }
 
     static func escape(_ text: String) -> String {
@@ -184,18 +208,49 @@ enum MarkdownDocument {
 struct MarkdownPreview: View {
     let text: String
     var body: some View {
+        let blocks = MarkdownDocument.blocks(text)
         VStack(alignment: .leading, spacing: 12) {
-            ForEach(Array(MarkdownDocument.blocks(text).enumerated()), id: \.offset) { _, block in
-                blockView(block)
+            if blocks.allSatisfy({ block in
+                if case .paragraph = block { return true }
+                return false
+            }) {
+                // Keep blank lines, indentation and trailing whitespace in a plain-text answer.
+                blockView(.paragraph(text))
+            } else {
+                ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+                    blockView(block)
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .textSelection(.enabled)
     }
 
-    private func inline(_ text: String) -> Text {
-        Text((try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text))
+    static func inlineText(_ source: String) -> AttributedString {
+        guard var text = try? AttributedString(markdown: source, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
+        else { return AttributedString(source) }
+        let styles: InlinePresentationIntent = [.stronglyEmphasized, .emphasized, .strikethrough, .code]
+        var hasMarkup = false
+        for run in text.runs {
+            if run.imageURL != nil {
+                // Render only the model's alt text, even for a remotely hosted image.
+                text[run.range].imageURL = nil
+                hasMarkup = true
+            }
+            if let url = run.link {
+                if ["https", "http", "notes"].contains(url.scheme?.lowercased() ?? "") {
+                    hasMarkup = true
+                } else {
+                    text[run.range].link = nil
+                }
+            }
+            if let intent = run.inlinePresentationIntent, !intent.intersection(styles).isEmpty { hasMarkup = true }
+        }
+        // A plain path, HTML tag or entity can resemble Markdown. Keep its literal spelling.
+        return hasMarkup ? text : AttributedString(source)
     }
+
+    private func inline(_ text: String) -> Text { Text(Self.inlineText(text)) }
 
     @ViewBuilder private func blockView(_ block: MarkdownBlock) -> some View {
         switch block {
@@ -205,7 +260,7 @@ struct MarkdownPreview: View {
         case .code(let language, let text):
             VStack(alignment: .leading, spacing: 6) {
                 if !language.isEmpty { Text(language).font(.caption2).foregroundColor(.secondary) }
-                ScrollView(.horizontal) { Text(text).font(.system(size: 12, design: .monospaced)).fixedSize(horizontal: true, vertical: false) }
+                ScrollView(.horizontal) { Text(verbatim: text).font(.system(size: 12, design: .monospaced)).fixedSize(horizontal: true, vertical: false) }
             }.padding(10).background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7))
         case .list(let ordered, let items):
             VStack(alignment: .leading, spacing: 6) {
