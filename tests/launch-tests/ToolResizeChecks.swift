@@ -91,7 +91,7 @@ extension LaunchTests {
         try await dragMouse(in: window, from: CGPoint(x: narrow.midX, y: narrow.maxY - 20), dx: 40, dy: -20, resize: false)
         let moved = window.frame
         check(moved.size == narrow.size && moved.origin != narrow.origin, "dragging the header moves the window")
-        guard chooseReviewMode("Edit", in: window),
+        guard chooseReviewMode("Edit", key: "E", in: window),
               let editor = nativeViews(in: root).compactMap({ $0 as? NSTextView }).first(where: { !$0.isFieldEditor && $0.isEditable }) else {
             check(false, "the native editor opens in the resized window")
             return

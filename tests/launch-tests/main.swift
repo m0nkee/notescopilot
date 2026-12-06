@@ -253,12 +253,12 @@ struct LaunchTests {
         check(inputs == [selected] && tools.result == candidate && tools.canWrite && writes == 0, "generation previews a result without writing")
         try checkToolWindow("selection-review", width: 600)
         await checkResultToolbar(["Back to Tools", "Regenerate", "Append", "Replace", "Copy Result"])
-        tools.reviewMode = .original
+        tools.selectReviewMode(.original)
         tools.writeResult(append: false)
         tools.copyPreview(to: board)
         check(!tools.canWrite && writes == 0 && board.string(forType: .string) == selected,
               "original preview copies the source and cannot commit the candidate")
-        tools.reviewMode = .preview
+        tools.selectReviewMode(.preview)
         tools.copyPreview(to: board)
         check(board.string(forType: .string) == candidate, "result preview copies the displayed candidate")
         current = nil
@@ -444,8 +444,40 @@ struct LaunchTests {
         sendToolKey("\r", code: 36)
         await request.task?.value
         check(!draft.isEmpty && panel.phase == .review && instructions.last == draft, "Return submits the typed custom instruction")
+        sendToolKey("e", code: 14)
+        sendToolKey("d", code: 2)
+        settle()
+        guard let resultEditor = window.firstResponder as? NSTextView, resultEditor.isEditable,
+              panel.reviewMode == .edit else {
+            check(false, "E places the caret in the review editor")
+            return
+        }
+        check(panel.result.contains("d"), "a letter immediately after E reaches the draft")
+        resultEditor.setSelectedRange(NSRange(location: resultEditor.string.utf16.count, length: 0))
+        for (letter, code): (String, UInt16) in [("p", 35), ("e", 14), ("d", 2), ("o", 31)] {
+            sendToolKey(letter, code: code)
+        }
+        settle()
+        let edited = panel.result
+        check(edited.hasSuffix("pedo") && window.firstResponder === resultEditor, "view letters type into the active result editor")
+        resultEditor.setMarkedText("pin", selectedRange: NSRange(location: 3, length: 0), replacementRange: resultEditor.selectedRange())
+        sendToolKey("\u{1b}", code: 53)
+        check(panel.reviewMode == .edit && window.firstResponder === resultEditor, "Escape during marked result input stays with the editor")
+        if resultEditor.hasMarkedText() { resultEditor.unmarkText() }
+        let committed = panel.result
+        sendToolKey("\u{1b}", code: 53)
+        settle()
+        check(window.isVisible && panel.reviewMode == .preview && panel.result == committed,
+              "Escape after composition previews the committed edit")
+        sendToolKey("d", code: 2)
+        check(panel.reviewMode == .changes && !panel.canWrite, "D opens a read-only comparison")
+        sendToolKey("d", code: 2)
+        check(panel.reviewMode == .preview && panel.result == committed, "D returns to the edited preview")
         sendToolKey("o", code: 31)
         check(panel.reviewMode == .original, "O switches the review to the source text")
+        sendToolKey("p", code: 35)
+        check(panel.reviewMode == .preview && panel.original == excerpt && panel.result == committed,
+              "P previews the current draft and preserves the source")
         sendToolKey("r", code: 15)
         sendToolKey("a", code: 0)
         check(!panel.canWrite && panel.phase == .review && !panel.writing, "A and R respect a read-only review")

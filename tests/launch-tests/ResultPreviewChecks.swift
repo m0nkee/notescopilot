@@ -5,11 +5,12 @@ extension LaunchTests {
         [root] + root.subviews.flatMap { nativeViews(in: $0) }
     }
 
-    static func chooseReviewMode(_ label: String, in window: NSWindow) -> Bool {
+    static func chooseReviewMode(_ label: String, key: String, in window: NSWindow) -> Bool {
         settle()
+        let caption = L10n.format("%@ (%@)", L10n.text(label), key)
         guard let root = window.contentView,
               let control = nativeViews(in: root).compactMap({ $0 as? NSSegmentedControl }).first,
-              let index = (0..<control.segmentCount).first(where: { control.label(forSegment: $0) == L10n.text(label) })
+              let index = (0..<control.segmentCount).first(where: { control.label(forSegment: $0) == caption })
         else { return false }
         control.selectedSegment = index
         let sent = control.sendAction(control.action, to: control.target)
@@ -64,11 +65,8 @@ extension LaunchTests {
             settle()
             return nativeViews(in: window.contentView!).compactMap { ($0 as? NSTextField)?.stringValue }
         }
-        func choose(_ label: String) -> Bool {
-            chooseReviewMode(label, in: window)
-        }
         func editDraft(capture: Bool = false) throws {
-            guard choose("Edit"), panel.reviewMode == .edit,
+            guard chooseReviewMode("Edit", key: "E", in: window), panel.reviewMode == .edit,
                   let editor = nativeViews(in: window.contentView!).compactMap({ $0 as? NSTextView }).first(where: \.isEditable)
             else { throw NSError(domain: "ResultPreview", code: 1, userInfo: [NSLocalizedDescriptionKey: "Could not enter the result editor"]) }
             check(editor.string == panel.result, "the native editor opens the complete Markdown source")
@@ -77,10 +75,11 @@ extension LaunchTests {
             editor.insertText("", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
             settle()
             check(panel.resultEdited && panel.result.isEmpty && !panel.canFollowUp, "clearing the editor keeps an editable draft")
+            check(!key("o") && !key("d") && panel.reviewMode == .edit, "an empty draft has no comparison actions")
             editor.insertText(edited, replacementRange: NSRange(location: 0, length: 0))
             settle()
             check(panel.result == edited && panel.resultEdited, "typing in the native editor updates the canonical draft")
-            check(choose("Preview") && panel.reviewMode == .preview && previewText().contains("手改标题")
+            check(chooseReviewMode("Preview", key: "P", in: window) && panel.reviewMode == .preview && previewText().contains("手改标题")
                   && (window.firstResponder as? NSTextView)?.isEditable != true,
                   "returning to preview renders the edit and releases the editor for command keys")
         }
@@ -88,6 +87,8 @@ extension LaunchTests {
             panel.showLauncher(at: .init(element: snapshot.element, range: snapshot.range, bounds: nil))
             panel.openTools()
             check(key("r") && panel.phase == .working, "the selection Polish command enters the working state")
+            check(panel.reviewModes.isEmpty && ["p", "e", "o", "d"].allSatisfy { !key($0) },
+                  "hidden views cannot be activated during generation")
             await request.task?.value
         }
 
@@ -113,7 +114,12 @@ extension LaunchTests {
         try editDraft(capture: true)
         panel.copyPreview(to: board)
         check(board.string(forType: .string) == edited && calls.count == 1, "preview, edit and copy use only the current source locally")
-        check(choose("Show Changes") && !panel.canWrite, "changes are read-only")
+        check(chooseReviewMode("Show Changes", key: "D", in: window) && panel.reviewMode == .changes
+              && !panel.canWrite, "the labeled changes segment opens a read-only diff")
+        check(chooseReviewMode("Hide Changes", key: "D", in: window) && panel.reviewMode == .preview,
+              "activating the selected changes segment returns to preview")
+        check(key("d") && panel.reviewMode == .changes && panel.diffLines.contains(where: { $0.text == "## 手改标题" }),
+              "D compares the original with the current manual edit")
         check(key("o") && panel.reviewMode == .original && !panel.canWrite, "O shows the original from changes")
         panel.copyPreview(to: board)
         check(board.string(forType: .string) == selection && key("o") && panel.reviewMode == .preview && panel.result == edited,
@@ -149,6 +155,8 @@ extension LaunchTests {
         check(calls.last?.context == "" && panel.isStandaloneSession && !panel.canWrite && !panel.canInsert
               && panel.reviewMode == .preview && previewText().contains("本周安排"),
               "standalone instructions share the formatted result and keep their available actions")
+        check(panel.reviewModes == [.preview, .edit] && !key("o") && !key("d"),
+              "standalone results only offer preview and edit")
         try editDraft()
         check(key("f"), "F accepts an edited standalone answer")
         panel.customInstruction = "继续"
@@ -163,5 +171,12 @@ extension LaunchTests {
         panel.copyPreview(to: board)
         check(previewText().contains("会议速记") && board.string(forType: .string) == markdown
               && !key("a") && !key("r") && !key("i"), "a read-only Services result renders and copies without a write target")
+
+        response = ""
+        request.select(.service(selection))
+        panel.run(selectionQuickActions[0])
+        await request.task?.value
+        check(panel.phase == .review && panel.reviewModes.isEmpty && ["p", "e", "o", "d"].allSatisfy { !key($0) },
+              "a failed first answer has no view controls or view shortcuts")
     }
 }

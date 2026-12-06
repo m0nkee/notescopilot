@@ -489,7 +489,11 @@
 "Settings…" = "设置…";
 "Shortcut %@" = "快捷键 %@";
 "Shorten" = "精简";
-"Show Changes" = "差异";
+"Show Changes" = "显示更改";
+"Hide Changes" = "隐藏更改";
+"Diff" = "差异";
+"Hide Diff" = "收起差异";
+"Press Esc to preview your edits" = "按 Esc 预览手改稿";
 "Show the command menu when you type / in a note" = "在 Notes 正文键入 / 显示命令菜单";
 "Show DMG in Finder" = "在 Finder 中显示 DMG";
 "Show writing tools when text is selected" = "选中文字时显示写作工具";

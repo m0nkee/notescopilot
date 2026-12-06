@@ -37,7 +37,7 @@ let selectionQuickActions: [SelectionQuickAction] = [
 ]
 
 enum SelectionReviewKey: String {
-    case original = "o", copy = "c", back = "b", generate = "g", append = "a", replace = "r", insert = "i", followUp = "f"
+    case copy = "c", back = "b", generate = "g", append = "a", replace = "r", insert = "i", followUp = "f"
 }
 
 enum WritingSelection {
@@ -480,7 +480,9 @@ final class SelectionAIRequest {
 @MainActor
 final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     enum Phase { case launcher, menu, working, review, unavailable }
-    enum ReviewMode { case preview, edit, original, changes }
+    enum ReviewMode: String {
+        case preview = "p", edit = "e", original = "o", changes = "d"
+    }
 
     static let shared = SelectionAIPanel()
     private let notes: NotesBridge
@@ -510,7 +512,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     @Published private(set) var status = ""
     @Published private(set) var writing = false
     @Published private(set) var staleSelection = false
-    @Published var reviewMode: ReviewMode = .preview
+    @Published private(set) var reviewMode: ReviewMode = .preview
     @Published private(set) var isComposingFollowUp = false
     private var explainCapture: ExplainCapture?
     @Published private(set) var explainAvailable = ExplainReference()
@@ -609,6 +611,20 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     var original: String { request.selection?.text ?? "" }
     var result: String { request.resultText }
     var resultEdited: Bool { request.resultEdited }
+    var reviewModes: [ReviewMode] {
+        guard phase == .review, !result.isEmpty || resultEdited else { return [] }
+        return original.isEmpty || result.isEmpty ? [.preview, .edit] : [.preview, .edit, .original, .changes]
+    }
+
+    @discardableResult
+    func selectReviewMode(_ mode: ReviewMode) -> Bool {
+        guard !writing, reviewModes.contains(mode) else { return false }
+        // End editing before the next key event, even if SwiftUI hasn't removed the editor yet.
+        if reviewMode == .edit && mode != .edit { panel?.makeFirstResponder(nil) }
+        reviewMode = (mode == .changes || mode == .original) && reviewMode == mode ? .preview : mode
+        if mode == .edit { panel?.focusResultEditor() }
+        return true
+    }
     var diffLines: [SelectionDiffLine] { SelectionDiff.lines(original: original, result: result) }
     var needsConfiguration: Bool { request.needsConfiguration }
     var hasNotesTarget: Bool { request.snapshot != nil }
@@ -973,6 +989,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
                   let action = selectionQuickActions.first(where: { $0.shortcut == key }) else { return false }
             run(action)
         case .review:
+            if let mode = ReviewMode(rawValue: key) { return selectReviewMode(mode) }
             guard !writing, let key = SelectionReviewKey(rawValue: key) else { return false }
             switch key {
             case .back: chooseAnotherTool()
@@ -985,12 +1002,9 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
             case .insert:
                 guard canInsert else { return false }
                 insertResult()
-            case .original, .copy:
+            case .copy:
                 guard !result.isEmpty else { return false }
-                if key == .original {
-                    guard !isStandaloneSession else { return false }
-                    reviewMode = reviewMode == .original ? .preview : .original
-                } else { copyPreview() }
+                copyPreview()
             case .append, .replace:
                 guard canWrite else { return false }
                 writeResult(append: key == .append)
@@ -1226,10 +1240,13 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
                 // Start in command mode even if AppKit initially chose the text field.
                 window.makeFirstResponder(nil)
             }
+        } else if phase == .review && reviewMode == .edit {
+            window.focusResultEditor()
         }
-        window.cancelInstruction = nil
-        if phase == .menu && isComposingFollowUp { window.cancelInstruction = { [weak self] in self?.cancelFollowUp() } }
-        else if phase == .menu && isStandaloneSession { window.cancelInstruction = { [weak self] in self?.dismiss() } }
+        window.cancelEditing = nil
+        if phase == .review { window.cancelEditing = { [weak self] in self?.selectReviewMode(.preview) } }
+        else if phase == .menu && isComposingFollowUp { window.cancelEditing = { [weak self] in self?.cancelFollowUp() } }
+        else if phase == .menu && isStandaloneSession { window.cancelEditing = { [weak self] in self?.dismiss() } }
     }
 
     private func layout(_ window: SelectionKeyPanel) {

@@ -9,8 +9,8 @@ final class SelectionKeyPanel: NSPanel {
     weak var instructionField: NSTextField?
     var performToolKey: ((String) -> Bool)?
     var dismiss: (() -> Void)?
-    /// 追问输入时按 Esc 应回到结果，而不是像普通指令那样只取消第一响应者。
-    var cancelInstruction: (() -> Void)?
+    /// Escape leaves the active editor after the input method has finished composing.
+    var cancelEditing: (() -> Void)?
     private var consumedKey: UInt16?
 
     func focusInstruction() -> Bool {
@@ -21,6 +21,18 @@ final class SelectionKeyPanel: NSPanel {
               makeFirstResponder(field), let editor = field.currentEditor() else { return false }
         editor.selectedRange = NSRange(location: (editor.string as NSString).length, length: 0)
         return true
+    }
+
+    func focusResultEditor() {
+        // Process the mode change now. A second keyDown can arrive before the next SwiftUI layout.
+        guard let host = contentView?.subviews.first as? NSHostingView<SelectionToolsView> else { return }
+        host.needsLayout = true
+        host.layoutSubtreeIfNeeded()
+        func editor(in view: NSView) -> NSTextView? {
+            if let text = view as? NSTextView, text.isEditable, !text.isFieldEditor { return text }
+            return view.subviews.lazy.compactMap { editor(in: $0) }.first
+        }
+        if let text = editor(in: host) { makeFirstResponder(text) }
     }
 
     override func sendEvent(_ event: NSEvent) {
@@ -47,8 +59,8 @@ final class SelectionKeyPanel: NSPanel {
     override func cancelOperation(_ sender: Any?) {
         if let editor = firstResponder as? NSTextView, editor.isEditable {
             if !editor.hasMarkedText() {
-                if let cancelInstruction {
-                    cancelInstruction()
+                if let cancelEditing {
+                    cancelEditing()
                 } else {
                     makeFirstResponder(nil)
                 }
@@ -176,7 +188,6 @@ final class SelectionLauncherButton: NSButton {
 struct SelectionToolsView: View {
     @ObservedObject private var localization = L10n.shared
     @ObservedObject var model: SelectionAIPanel
-    @FocusState private var editingResult: Bool
     var idealWidth: CGFloat
     var measuring = false
 
@@ -184,12 +195,12 @@ struct SelectionToolsView: View {
         VStack(alignment: .leading, spacing: 10) {
             header
             if measuring {
-                contents
+                contents(width: idealWidth - 24)
             } else {
                 GeometryReader { viewport in
                     let resultHeight = model.phase == .review ? viewport.size.height : nil
                     ScrollView {
-                        contents.frame(minHeight: resultHeight, idealHeight: resultHeight,
+                        contents(width: viewport.size.width).frame(minHeight: resultHeight, idealHeight: resultHeight,
                                        alignment: .topLeading)
                             .padding(4)
                     }
@@ -214,7 +225,7 @@ struct SelectionToolsView: View {
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.secondary.opacity(0.22)))
     }
 
-    private var contents: some View {
+    private func contents(width: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             switch model.phase {
             case .menu: menu
@@ -227,7 +238,7 @@ struct SelectionToolsView: View {
                     Spacer()
                     Button(L10n.text("Cancel"), action: model.dismiss)
                 }
-            case .review: review
+            case .review: review(compact: width < 400)
             case .unavailable:
                 feedback
                 Button(L10n.text("Read Selection Again"), action: model.openTools)
@@ -369,22 +380,33 @@ struct SelectionToolsView: View {
         }
     }
 
-    private var review: some View {
+    private func modeLabel(_ mode: SelectionAIPanel.ReviewMode, compact: Bool) -> String {
+        let title: String
+        switch mode {
+        case .preview: title = "Preview"
+        case .edit: title = "Edit"
+        case .original: title = "Original"
+        case .changes:
+            if model.reviewMode == .changes { title = compact ? "Hide Diff" : "Hide Changes" }
+            else { title = compact ? "Diff" : "Show Changes" }
+        }
+        return L10n.format("%@ (%@)", L10n.text(title), mode.rawValue.uppercased())
+    }
+
+    private func review(compact: Bool) -> some View {
         Group {
             if model.explaining { explainContext }
-            if !model.result.isEmpty || model.resultEdited {
-                Picker(L10n.text("View Text"), selection: $model.reviewMode) {
-                    Text(L10n.text("Preview")).tag(SelectionAIPanel.ReviewMode.preview)
-                    Text(L10n.text("Edit")).tag(SelectionAIPanel.ReviewMode.edit)
-                    if !model.isStandaloneSession && !model.result.isEmpty {
-                        Text(L10n.format("%@ (%@)", L10n.text("Original"), "O")).tag(SelectionAIPanel.ReviewMode.original)
-                        Text(L10n.text("Show Changes")).tag(SelectionAIPanel.ReviewMode.changes)
+            if !model.reviewModes.isEmpty {
+                Picker(L10n.text("View Text"), selection: Binding(
+                    get: { model.reviewMode }, set: { model.selectReviewMode($0) }
+                )) {
+                    ForEach(model.reviewModes, id: \.self) { mode in
+                        Text(verbatim: modeLabel(mode, compact: compact)).tag(mode)
                     }
                 }
                 .labelsHidden().pickerStyle(.segmented)
-                .accessibilityLabel(L10n.text("View Text"))
+                .help(model.reviewModes.map { modeLabel($0, compact: false) }.joined(separator: " · "))
                 .disabled(model.writing)
-                .onChange(of: model.reviewMode) { editingResult = $0 == .edit }
                 switch model.reviewMode {
                 case .preview:
                     ScrollView {
@@ -424,6 +446,8 @@ struct SelectionToolsView: View {
                     .frame(minHeight: 44, idealHeight: 124, maxHeight: .infinity)
                     .background(.background.opacity(0.7), in: RoundedRectangle(cornerRadius: 5))
                 case .edit:
+                    Text(L10n.text("Press Esc to preview your edits"))
+                        .font(.caption).foregroundStyle(.secondary)
                     TextEditor(text: Binding(
                         get: { model.result },
                         set: { model.updateResult($0) }
@@ -434,7 +458,7 @@ struct SelectionToolsView: View {
                     .background(.background.opacity(0.5), in: RoundedRectangle(cornerRadius: 5))
                     .disabled(model.writing)
                     .accessibilityLabel(L10n.text("Edit AI Result"))
-                    .focused($editingResult)
+                    .accessibilityHint(L10n.text("Press Esc to preview your edits"))
                 }
             }
             feedback

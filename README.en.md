@@ -9,7 +9,7 @@
 
 A native writing tool for Apple Notes and other Mac apps. Connect your own cloud or local model.
 
-[Download v2.16.0 for Apple silicon](https://github.com/m0nkee/notescopilot/releases/download/v2.16.0/NotesCopilot-2.16.0-arm64.dmg) · [Release notes](https://github.com/m0nkee/notescopilot/releases/tag/v2.16.0) · [SHA-256](https://github.com/m0nkee/notescopilot/releases/download/v2.16.0/NotesCopilot-2.16.0-arm64.dmg.sha256) · [简体中文](README.md)
+[Download v2.16.1 for Apple silicon](https://github.com/m0nkee/notescopilot/releases/download/v2.16.1/NotesCopilot-2.16.1-arm64.dmg) · [Release notes](https://github.com/m0nkee/notescopilot/releases/tag/v2.16.1) · [SHA-256](https://github.com/m0nkee/notescopilot/releases/download/v2.16.1/NotesCopilot-2.16.1-arm64.dmg.sha256) · [简体中文](README.md)
 
 </div>
 
@@ -41,12 +41,12 @@ Nearby text comes from the same editor and paragraph, at most one sentence on ea
 ### Working with a result
 
 - After selecting text, press `M` twice or click the floating launcher. Choose Proofread, Polish, Shorten, Summarize, Translate, or Explain, or press `I` and type your own instruction. Translate defaults to English for Chinese text and to Simplified Chinese for other languages. For a different target, try “Translate into Japanese.”
-- Results open in **Preview**, with Markdown headings, lists, quotes, code, and tables. Choose **Edit** to change the draft and **Preview** to read it again. **Copy Result** copies the current draft, including its Markdown.
+- Results open in **Preview (P)**. Press **E** to edit the Markdown draft and **Esc** to preview your edits. With a source selection, **O** shows the original and **D** shows line-by-line changes. Press the same key again to return to the draft. While typing a draft or follow-up, letters and input-method keys go to the editor. **Copy Result** copies the current draft, including its Markdown.
 - The actions at the bottom of the result panel share one row by default, with **Copy on the far right**. Append, Replace, and Insert use the current draft. Clicking a write action or pressing its shortcut applies it immediately. Press `G` to regenerate the current answer.
 - Choose **Follow Up** to continue with the preceding questions and answers. A custom prompt started without a selection can first draft and then shorten, and a translation or polish result can keep refining terminology, tone, or length with `F`. If you edited the last answer, the follow-up uses your edited version. Press `B` to return to the instruction or tools.
 - In Apple Notes, **Notes Formatting** also offers native headings, lists, and other formatting. Apps that support macOS text services can open the tools from **Services → Process Selected Text with NotesCopilot**. [Selection behavior and host compatibility (Chinese)](docs/WRITING-TOOLS.md)
 
-![A Polish result with Markdown headings and a list, view and edit controls above, and follow-up, write, and copy actions below](docs/images/selection-review.png)
+![A Custom Prompt result with Preview (P), Edit (E), Original (O), and Show Changes (D) above the draft](docs/validation/result-shortcuts-2.16.1/custom-prompt-en.png)
 
 ## Install and try it
 

@@ -9,7 +9,7 @@
 
 Apple 备忘录与其他 Mac 应用里的原生写作工具，可连接自己的云端或本地模型。
 
-[下载 v2.16.0 · Apple Silicon](https://github.com/m0nkee/notescopilot/releases/download/v2.16.0/NotesCopilot-2.16.0-arm64.dmg) · [发布说明](https://github.com/m0nkee/notescopilot/releases/tag/v2.16.0) · [SHA-256](https://github.com/m0nkee/notescopilot/releases/download/v2.16.0/NotesCopilot-2.16.0-arm64.dmg.sha256) · [English](README.en.md)
+[下载 v2.16.1 · Apple Silicon](https://github.com/m0nkee/notescopilot/releases/download/v2.16.1/NotesCopilot-2.16.1-arm64.dmg) · [发布说明](https://github.com/m0nkee/notescopilot/releases/tag/v2.16.1) · [SHA-256](https://github.com/m0nkee/notescopilot/releases/download/v2.16.1/NotesCopilot-2.16.1-arm64.dmg.sha256) · [English](README.en.md)
 
 </div>
 
@@ -41,7 +41,7 @@ Apple 备忘录与其他 Mac 应用里的原生写作工具，可连接自己的
 ### 工具和结果面板
 
 - 选中文字后，可以双按 `M` 或点击浮钮打开菜单。校对、润色、精简、总结、翻译和解释各有快捷键，也可以按 `I` 输入自定义指令。默认翻译方向为中文译英文、其他语言译简体中文。要指定目标语言，可输入「翻译成日文」。
-- 结果页默认预览 Markdown，可以直接阅读标题、列表、引用、代码和表格。点**编辑**修改生成稿，点**预览**查看排版。**复制结果**会复制当前草稿，包括 Markdown 标记。
+- 结果页默认显示 **预览（P）**。按 **E** 可直接编辑 Markdown 草稿，按 **Esc** 查看手改后的排版。有选区时，按 **O** 看原文，按 **D** 逐行对照更改，再按同一个键回到预览。输入草稿或追问时，字母和输入法按键照常使用。**复制结果**会复制当前草稿，包括 Markdown 标记。
 - 底部操作默认排成一行，**复制位于最右侧**。点击追加、替换或插入，或按对应快捷键，会立即写入当前草稿。`G` 重新生成当前回答。
 - 结果页的「追问」会带上此前的问题和回答。通用指令可以先写邮件再要求缩短；翻译、润色等选区结果也能按 `F` 继续追问术语、语气或长度。若编辑过上一条回答，追问会使用编辑后的版本。按 `B` 可返回编辑指令或换个工具。
 - 在备忘录正文里，「Notes 格式」还可使用原生标题、列表等格式。支持 macOS 文本服务的应用也可从「服务 → 用 NotesCopilot 处理选中文本」打开工具。[选区交互与宿主兼容性](docs/WRITING-TOOLS.md)
