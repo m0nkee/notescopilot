@@ -664,3 +664,11 @@
 "After selection" = "选区之后";
 "Saved for this app" = "已为此应用记住";
 "Remember Explain options for this app" = "为此应用记住解释偏好";
+
+"Local Chinese Proofreading (Preview)" = "本地中文校对（预览）";
+"Proofread Selected Text Locally (Preview)" = "所选文字本地校对（预览）";
+"Enable Live Proofreading" = "启用本地实时校对";
+"Apps for Live Proofreading" = "自动校对应用";
+"Review Again Locally" = "本地再检查";
+"Review with a Verified Local Qwen3.5 9B Model" = "使用已核验的本机 Qwen3.5 9B 权重复核疑点";
+"Checks committed Chinese text on this Mac. Suggestions can be incorrect or missing. For a manual check, select text and choose Proofread Selected Text Locally (Preview) from the status menu." = "汉字上屏后在本机检查，建议可能误报或遗漏。手动校对时，选中文字后在菜单栏选择「所选文字本地校对（预览）」。";

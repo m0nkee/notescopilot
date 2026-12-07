@@ -109,7 +109,34 @@ final class NotesBridge {
     }
 
     /// 只保留身份及错误码用于诊断，不记录笔记、脚本或系统返回的原始错误描述。
+    // Notes returns a list of object specifiers. Recent macOS versions already
+    // put the persistent note ID in that specifier. Read a fresh selection on
+    // every check; reusing the compiled query does not retain a selected note.
+    private static let selectionScript = NSAppleScript(source: "tell application \"Notes\" to get selection")
+
+    static func noteID(inSelection reply: NSAppleEventDescriptor) -> String? {
+        let noteClass: DescType = 0x6e6f7465 // 'note' in the Notes scripting dictionary
+        guard reply.descriptorType == typeAEList, reply.numberOfItems == 1,
+              let item = reply.atIndex(1), item.descriptorType == typeObjectSpecifier,
+              let kind = item.forKeyword(AEKeyword(keyAEDesiredClass)), kind.descriptorType == typeType,
+              kind.typeCodeValue == noteClass,
+              let form = item.forKeyword(AEKeyword(keyAEKeyForm)), form.descriptorType == typeEnumerated,
+              form.enumCodeValue == formUniqueID,
+              let key = item.forKeyword(AEKeyword(keyAEKeyData)), key.descriptorType == typeUnicodeText,
+              let id = key.stringValue, id.hasPrefix("x-coredata://") else { return nil }
+        return id
+    }
+
     private static func readSelectedNoteIdentity() -> (id: String?, errorNumber: Int?) {
+        if Thread.isMainThread, let selectionScript {
+            var error: NSDictionary?
+            let reply = selectionScript.executeAndReturnError(&error)
+            if let error { return (nil, (error[NSAppleScript.errorNumber] as? NSNumber)?.intValue ?? 0) }
+            if reply.descriptorType == typeAEList, reply.numberOfItems != 1 { return (nil, nil) }
+            if let id = noteID(inSelection: reply) { return (id, nil) }
+        }
+        // Keep the property-based lookup for alternative specifier forms. The
+        // shared NSAppleScript is only accessed on the main thread.
         let script = """
         tell application "Notes"
             set selectedNotes to selection

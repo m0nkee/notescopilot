@@ -122,8 +122,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return false
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard startBackgroundServices, UserDefaults.standard.bool(forKey: ProofreadPreferences.review) else { return .terminateNow }
+        Task {
+            await ProofreadReview.shared.stop()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
-        if startBackgroundServices { SelectionWatcher.shared.stop() }
+        if startBackgroundServices { SelectionWatcher.shared.stop(); LiveProofreadController.shared.stop() }
     }
 
     private func showPrimaryWindow() {
@@ -137,6 +146,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         KeywordListener.shared.startIfNeeded()
         AXSlashWatcher.shared.startIfNeeded()
         SelectionWatcher.shared.startIfNeeded()
+        LiveProofreadController.shared.start()
         TemplateSeeder.ensureSeeded()
         retryNotesStore()
         Task { await AppUpdater.shared.checkIfNeeded() }
@@ -279,6 +289,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusLine.isEnabled = false
         menu.addItem(statusLine)
         add(L10n.text("Check Current App"), #selector(checkCurrentApp), target: self)
+        add(L10n.text("Proofread Selected Text Locally (Preview)"), #selector(checkLocalSelection), target: self)
         add(L10n.text("Check Permissions and Log"), #selector(selfCheck), target: self)
         menu.addItem(.separator())
         add(L10n.text("Open Panel (⇧⌘Space)"), #selector(showPanel), target: self)
@@ -301,10 +312,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if menu === statusItem.menu { menuTarget = FrontmostTracker.shared.menuTarget }
     }
 
+    @objc private func checkLocalSelection() {
+        if let app = menuTarget, let text = ProofreadManual.selection(in: app) {
+            SelectionAIPanel.shared.openLocalProofreading(text, scope: app.bundleIdentifier ?? "manual", deep: false)
+        } else {
+            let alert = NSAlert()
+            alert.messageText = "请在普通正文中选择 1 至 160 个字符"
+            alert.informativeText = "也可在系统「服务」菜单中打开选区写作工具，选择「本地中文校对（预览）」。"
+            alert.runModal()
+        }
+    }
+
     @objc private func checkCurrentApp() {
         let alert = NSAlert()
         alert.messageText = L10n.text("Check Current App")
-        alert.informativeText = WritingToolsInspection.report(for: menuTarget)
+        alert.informativeText = WritingToolsInspection.report(for: menuTarget) + "\n\n" + LiveProofreadController.shared.diagnostic(for: menuTarget)
         alert.addButton(withTitle: L10n.text("OK"))
         alert.runModal()
     }

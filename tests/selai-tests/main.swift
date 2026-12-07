@@ -343,6 +343,15 @@ do {
     check(reselected == .show, "取消后重新选择同一范围不残留失败节流")
 }
 
+do {
+    let s = UserDefaults(suiteName: "local.proofread.tests." + UUID().uuidString)!
+    check(!ProofreadPreferences.allows("com.apple.Notes", in: s), "Live proofreading starts disabled")
+    s.set(true, forKey: ProofreadPreferences.enabled)
+    check(ProofreadPreferences.allows("com.apple.TextEdit", in: s), "Native text editor is available when enabled")
+    s.set(true, forKey: SelectionScope.pausedKey)
+    check(!ProofreadPreferences.allows("com.apple.TextEdit", in: s), "Existing pause invalidates live proofreading permission")
+}
+
 print("")
 print(fail == 0 ? "全部通过：\(pass) 项" : "失败 \(fail) 项 / 共 \(pass + fail) 项")
 exit(fail == 0 ? 0 : 1)

@@ -1,0 +1,118 @@
+import Foundation
+
+func check(_ ok: Bool, _ label: String) {
+    guard ok else { print("FAIL", label); exit(1) }
+    print("PASS", label)
+}
+
+@MainActor
+func feedbackTests() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let text = "👩🏽‍💻审批留成请复核", scope = "com.apple.TextEdit"
+    let edit = ProofreadEdit.locate(old: "留成", new: "流程", sentence: text, confidence: 0.92, source: "MacBERT")!
+    var store: ProofreadFeedbackStore? = try ProofreadFeedbackStore(directory: root)
+    let id = UUID()
+    check(try store!.suggestions([edit], text: text, scope: scope).count == 1, "initial review candidate")
+    try store!.vote(.accepted, id: id, scope: scope, text: text, edit: edit)
+    try store!.vote(.accepted, id: id, scope: scope, text: text, edit: edit)
+    try store!.vote(.undone, id: id, scope: scope, text: text, edit: edit)
+    check(try store!.suggestions([edit], text: text, scope: scope).isEmpty, "verified undo reverses duplicate accept and suppresses this collocation")
+    check(try store!.suggestions([edit], text: text, scope: "elsewhere").count == 1, "feedback isolation by app")
+    let bytes = try Data(contentsOf: root.appendingPathComponent("feedback.sqlite"))
+    check(bytes.range(of: Data("审批留成".utf8)) == nil, "ordinary votes persist no source phrase")
+    try store!.saveTerm(scope: scope, phrase: "审批留成请", edit: edit)
+    let auto = try store!.suggestions([], text: text, scope: scope)
+    check(auto.count == 1 && auto[0].1, "explicit scoped rule creates a candidate without a repeated model suggestion")
+    check(try store!.suggestions([], text: text, scope: "elsewhere").isEmpty, "automatic rule is scoped")
+    try store!.saveTerm(scope: "*", phrase: "审批留成")
+    store = nil
+    let reopened = try ProofreadFeedbackStore(directory: root)
+    check(try reopened.terms().count == 2, "word list persists across close and reopen")
+    check(try reopened.suggestions([edit], text: text, scope: scope).isEmpty, "retained collocation overrides auto and model")
+    try reopened.removeTerm(reopened.terms().first { $0.kind == "protect" }!.id)
+    check(try reopened.suggestions([], text: text, scope: scope).first?.1 == true, "removing a protection is effective")
+    let freeze = [ProofreadReplayCase(wrong: false, choices: [.init(confidence: 0.905, correct: false)]),
+                  ProofreadReplayCase(wrong: true, choices: [.init(confidence: 0.98, correct: true)])]
+    check(try !reopened.updatePolicy(scope: scope, frozen: freeze), "policy waits for 30 distinct events")
+    for i in 0..<29 {
+        try reopened.vote(.falseAlarm, id: UUID(), scope: scope, text: "独立的明确反馈\(i)", edit: ProofreadEdit(old: "错", new: "措", range: NSRange(location: 0, length: 1), confidence: 0.90, source: "MacBERT"))
+    }
+    try reopened.saveExample(scope: scope, original: "今天新情好", target: "今天心情好", choices: [
+        ProofreadEdit.locate(old: "新", new: "心", sentence: "今天新情好", confidence: 0.92, source: "MacBERT")!])
+    check(try !reopened.updatePolicy(scope: scope, frozen: freeze), "independent personal example vetoes recall loss")
+    try reopened.removeExample(reopened.recordedExamples()[0].0)
+    try reopened.saveExample(scope: scope, original: "具体留成比例见附件。", target: "具体留成比例见附件。", choices: [])
+    for i in 0..<30 {
+        try reopened.vote(.falseAlarm, id: UUID(), scope: scope, text: "第二批意见\(i)", edit: edit)
+    }
+    check(try reopened.updatePolicy(scope: scope, frozen: freeze), "atomic threshold update after false alarms fall without recall loss")
+    check(try reopened.threshold(scope: scope) > 0.905, "new threshold used by runtime")
+    let differentModel = try ProofreadFeedbackStore(directory: root, model: LocalProofreader.baseRevision)
+    check(try differentModel.threshold(scope: scope) == ProofreadFeedbackStore.initialThreshold, "updated scorer isolates learned thresholds by bundled revision")
+    check(try differentModel.terms(scope: scope).count == 1, "explicit scoped rules persist when switching model revisions")
+    try reopened.rollback(scope: scope)
+    check(try reopened.threshold(scope: scope) == ProofreadFeedbackStore.initialThreshold, "restore preceding policy")
+    try reopened.clear()
+    check(try reopened.terms().isEmpty && reopened.recordedExamples().isEmpty, "clear learned material")
+}
+
+Task { @MainActor in
+    do {
+        if let path = ProcessInfo.processInfo.environment["NC_PROOFREAD_RESTART_STORE"] {
+            let store = try ProofreadFeedbackStore(directory: URL(fileURLWithPath: path))
+            if CommandLine.arguments.contains("--seed") { try store.saveTerm(scope: "*", phrase: "重启保护词") }
+            check(try store.terms().contains { $0.phrase == "重启保护词" }, "persistent term in process " + String(ProcessInfo.processInfo.processIdentifier))
+            exit(0)
+        }
+        try feedbackTests()
+        let repeated = "👩🏽‍💻先在这里等，之后在去。" as NSString
+        let second = repeated.range(of: "在", options: .backwards)
+        check(ProofreadContext.uniquelyAnchored(second, in: repeated), "positioned prediction has unique UTF-16 context after emoji")
+        let ambiguous = "甲乙在丙丁。甲乙在丙丁。" as NSString
+        check(!ProofreadContext.uniquelyAnchored(ambiguous.range(of: "在"), in: ambiguous), "indistinguishable repeated context is rejected")
+        check(ProofreadEdit.locate(old: "在", new: "再", sentence: repeated as String, confidence: 1, source: "Qwen") == nil,
+              "unpositioned review cannot use the neural token anchor")
+        let invalid = ProofreadRanker(schema: 1, masked: false, bias: 0, offset: 0,
+                                      trees: [[.init(feature: 90, threshold: 0, left: 0, right: 0, value: 0)]])
+        do { try invalid.validate(); check(false, "invalid ranker") } catch { check(true, "rejects malformed ranker") }
+        if let path = ProcessInfo.processInfo.environment["NC_PROOFREAD_PACK"] {
+            let pack = URL(fileURLWithPath: path)
+            if FileManager.default.fileExists(atPath: pack.appendingPathComponent("context.json").path) {
+                let tokens = try ProofreadTokenizer(String(contentsOf: pack.appendingPathComponent("vocab.txt"), encoding: .utf8))
+                let context = try JSONDecoder().decode(ProofreadContext.Confusions.self, from: Data(contentsOf: pack.appendingPathComponent("context.json")))
+                let old = tokens.ids["在"]!, new = tokens.ids["再"]!
+                check(tokens.vocabulary[343] == "\u{2028}" && tokens.vocabulary[13502] == "##\u{2028}" && old == 1762 && new == 1086,
+                      "literal Unicode line separators retain WordPiece IDs")
+                check(context.alternatives[old].contains { $0[0] == new } && context.pinyin[old] == context.pinyin[new],
+                      "phonetic lookup maps the deployed 在 token to 再")
+            }
+            let engine = try LocalProofreader(pack: pack, digest: ProofreadDigest.sha256(pack.appendingPathComponent("manifest.json")))
+            let edits = try await engine.candidates("👩🏽‍💻今天新情很好。")
+            check(edits.contains { $0.old == "新" && $0.new == "心" && $0.source == "MacBERT" }, "real local model corrects non-rule case after emoji")
+            let protected = "财务已确认留成比例。"
+            let corrected = "审批留成需要重新确认。"
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let store = try ProofreadFeedbackStore(directory: folder)
+            let good = try await engine.candidates(protected)
+            let bad = try await engine.candidates(corrected)
+            check(try store.suggestions(good, text: protected, scope: "com.apple.TextEdit").isEmpty, "default preserves the revenue share")
+            check(try store.suggestions(bad, text: corrected, scope: "com.apple.TextEdit").first?.0.new == "流程", "default first corrects the approval workflow")
+            if FileManager.default.fileExists(atPath: pack.appendingPathComponent("context.json").path) {
+                let request = "请核对审批留成。"
+                let ranked = try await engine.candidates(request)
+                check(try store.suggestions(ranked, text: request, scope: "com.apple.TextEdit").first?.0.new == "流程",
+                      "contextual scorer recognizes a short approval request")
+            }
+            let oldJob = Task { try await engine.candidates(String(repeating: "请确认留成比例。", count: 17)) }
+            oldJob.cancel()
+            do { _ = try await oldJob.value; check(false, "cancelled model work") }
+            catch is CancellationError { check(true, "obsolete inference exits through cancellation") }
+            let wrong = LocalProofreader(pack: pack, digest: "incorrect")
+            do { try await wrong.warm(); check(false, "digest mismatch") } catch { check(true, "refuses changed manifest") }
+        }
+        exit(0)
+    } catch { print("FAIL", error); exit(1) }
+}
+RunLoop.main.run()

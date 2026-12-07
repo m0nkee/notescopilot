@@ -36,6 +36,10 @@ ditto "$APP" "$STAGE/NotesCopilot.app"
 ln -s /Applications "$STAGE/Applications"
 hdiutil create -volname "NotesCopilot $VERSION" -srcfolder "$STAGE" \
   -fs HFS+ -format UDZO "$OUTPUT"
+if [ -n "${NC_DMG_SIGN_IDENTITY:-}" ]; then
+  codesign --force --sign "$NC_DMG_SIGN_IDENTITY" "$OUTPUT"
+  codesign --verify --strict "$OUTPUT"
+fi
 hdiutil verify "$OUTPUT"
 CHECKSUM="$OUTPUT.sha256"
 (

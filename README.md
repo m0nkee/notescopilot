@@ -9,9 +9,15 @@
 
 Apple 备忘录与其他 Mac 应用里的原生写作工具，可连接自己的云端或本地模型。
 
-[下载 v2.16.1 · Apple Silicon](https://github.com/m0nkee/notescopilot/releases/download/v2.16.1/NotesCopilot-2.16.1-arm64.dmg) · [发布说明](https://github.com/m0nkee/notescopilot/releases/tag/v2.16.1) · [SHA-256](https://github.com/m0nkee/notescopilot/releases/download/v2.16.1/NotesCopilot-2.16.1-arm64.dmg.sha256) · [English](README.en.md)
+[下载 v2.16.2 · Apple Silicon](https://github.com/m0nkee/notescopilot/releases/download/v2.16.2/NotesCopilot-2.16.2-arm64.dmg) · [发布说明](https://github.com/m0nkee/notescopilot/releases/tag/v2.16.2) · [SHA-256](https://github.com/m0nkee/notescopilot/releases/download/v2.16.2/NotesCopilot-2.16.2-arm64.dmg.sha256) · [English](README.en.md)
 
 </div>
+
+## 本地中文校对（预览）
+
+Refine 默认关闭。在「设置 → 斜杠与文本扩展 → 本地中文校对（预览）」中启用后，可按应用选择范围；初始范围为备忘录和文本编辑。拼音选字上屏后，气泡会显示建议，可逐处接受、忽略或撤销。手动使用时，先选中文字，再从菜单栏点「所选文字本地校对（预览）」。本地快检使用包内模型，断网也可使用。需要更深复核时，可另外启用已核验的本机 Ollama 和 Qwen3.5 9B 权重。
+
+固定评测中，错句首条命中 **194/300**，正确句误报 **7/300**。四应用的 **142/155** 次预热输入在 600 毫秒内出泡；Safari 普通文本框偶有上屏后不提示。建议可能遗漏或出错，请核对后再接受。[宿主、模型与离线重建](docs/LOCAL-PROOFREADING.md)
 
 ## 双按 M 能做什么？
 

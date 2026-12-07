@@ -317,6 +317,8 @@ final class SelectionAIRequest {
     typealias ConversationCompletion = (String, String, [ChatMessageRecord]) async throws -> String
 
     private struct Prompt {
+        var localScope: String? = nil
+        var localDeep = false
         let instruction: String
         let history: [ChatMessageRecord]
         /// 最终发给模型的用户消息；追问时用于把完整首轮任务放进历史。
@@ -371,7 +373,7 @@ final class SelectionAIRequest {
         busy = false
     }
 
-    func run(instruction: String, followUp: Bool = false, reference: @escaping () -> ExplainReference = { .init() }) {
+    func run(instruction: String, followUp: Bool = false, localScope: String? = nil, localDeep: Bool = false, reference: @escaping () -> ExplainReference = { .init() }) {
         var history: [ChatMessageRecord] = []
         let wrapsContext = !followUp
         if followUp, let answeredPrompt {
@@ -383,7 +385,7 @@ final class SelectionAIRequest {
         }
         let user = AIService.selectionUserMessage(instruction: instruction,
                                                   context: wrapsContext ? (selection?.text ?? "") : "")
-        submit(Prompt(instruction: instruction, history: history, user: user, wrapsContext: wrapsContext),
+        submit(Prompt(localScope: localScope, localDeep: localDeep, instruction: instruction, history: history, user: user, wrapsContext: wrapsContext),
                reference: reference)
     }
 
@@ -402,7 +404,9 @@ final class SelectionAIRequest {
         needsConfiguration = false
         let operation: ReferenceCompletion
         do {
-            if let complete {
+            if let scope = prompt.localScope {
+                operation = { _, text, _, _ in try await ProofreadManual.result(text, scope: scope, deep: prompt.localDeep) }
+            } else if let complete {
                 operation = complete
             } else {
                 let configuration = try AIRequestConfiguration.current()
@@ -562,6 +566,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         self.request.onChange = { [weak self] in self?.requestDidChange() }
     }
 
+    var isShowingWritingPanel: Bool { panel?.isVisible == true && phase != .launcher }
     var panelIsKey: Bool { panel?.isKeyWindow == true }
     var isServiceSession: Bool {
         if case .service = request.selection { return true }
@@ -781,6 +786,26 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         request.select(.service(text))
         placement = Self.screenRect(for: nil)
         present(.menu, focus: true)
+    }
+
+    func localFromSelection(deep: Bool = false) {
+        guard !writing, !isStandaloneSession, !original.isEmpty, isSourceAllowed else { return }
+        let scope: String
+        switch request.selection {
+        case .input(let field): scope = field.host.application.bundleIdentifier ?? "manual"
+        case .notes, .readOnlyNotes: scope = NotesBridge.notesBundleID
+        default: scope = "manual"
+        }
+        openLocalProofreading(original, scope: scope, deep: deep)
+    }
+
+    func openLocalProofreading(_ text: String, scope: String, deep: Bool) {
+        resetSession()
+        request.select(.service(text))
+        placement = Self.screenRect(for: nil)
+        action = SelectionQuickAction(name: "本地校对", titleKey: "Local Proofread", group: .edit, shortcut: nil, instruction: "本地校对")
+        present(.working, focus: true)
+        request.run(instruction: "", localScope: scope, localDeep: deep)
     }
 
     private func resetSession() {
@@ -1343,7 +1368,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         }
     }
 
-    private static func screenRect(for quartz: CGRect?) -> NSRect {
+    static func screenRect(for quartz: CGRect?) -> NSRect {
         if let quartz, !quartz.isEmpty, let primary = NSScreen.screens.first {
             return CGRect(x: quartz.minX, y: primary.frame.maxY - quartz.maxY, width: quartz.width, height: quartz.height)
         }

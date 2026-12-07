@@ -9,9 +9,15 @@
 
 A native writing tool for Apple Notes and other Mac apps. Connect your own cloud or local model.
 
-[Download v2.16.1 for Apple silicon](https://github.com/m0nkee/notescopilot/releases/download/v2.16.1/NotesCopilot-2.16.1-arm64.dmg) · [Release notes](https://github.com/m0nkee/notescopilot/releases/tag/v2.16.1) · [SHA-256](https://github.com/m0nkee/notescopilot/releases/download/v2.16.1/NotesCopilot-2.16.1-arm64.dmg.sha256) · [简体中文](README.md)
+[Download v2.16.2 for Apple silicon](https://github.com/m0nkee/notescopilot/releases/download/v2.16.2/NotesCopilot-2.16.2-arm64.dmg) · [Release notes](https://github.com/m0nkee/notescopilot/releases/tag/v2.16.2) · [SHA-256](https://github.com/m0nkee/notescopilot/releases/download/v2.16.2/NotesCopilot-2.16.2-arm64.dmg.sha256) · [简体中文](README.md)
 
 </div>
+
+## Local Chinese Proofreading (Preview)
+
+Refine is off by default. Open **Settings → Commands & Expansion → Local Chinese Proofreading (Preview)** to enable it and choose apps. Apple Notes and TextEdit are selected initially. After you commit Chinese text, you can accept, ignore or undo an individual suggestion. For a manual check, select text and choose **Proofread Selected Text Locally (Preview)** from the status menu. The bundled fast checker runs offline. Optional deeper review requires a separately installed, verified local Ollama and Qwen3.5 9B model.
+
+On the fixed evaluation, the first suggestion corrected **194/300** erroneous sentences and flagged **7/300** correct sentences. Across four apps, **142/155** warm inputs showed the bubble within 600 ms. Safari text fields sometimes showed no suggestion after a commit. Review each suggestion before applying it. [Host coverage, model requirements and offline builds](docs/LOCAL-PROOFREADING.md)
 
 ## What can you do with a double M?
 

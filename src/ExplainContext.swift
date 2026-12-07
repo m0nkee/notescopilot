@@ -179,7 +179,7 @@ struct ExplainCapture {
         return value
     }
 
-    private static func substring(_ element: AXUIElement, _ offset: Int, _ length: Int) -> String? {
+    static func substring(_ element: AXUIElement, _ offset: Int, _ length: Int) -> String? {
         if length == 0 { return "" }
         var range = CFRange(location: offset, length: length)
         guard let value = AXValueCreate(.cfRange, &range),
@@ -188,7 +188,7 @@ struct ExplainCapture {
         return text
     }
 
-    private static func webArea(of element: AXUIElement) -> AXUIElement? {
+    static func webArea(of element: AXUIElement) -> AXUIElement? {
         var current: AXUIElement? = element
         for _ in 0..<32 {
             guard let node = current, !AXText.isProtected(node) else { break }

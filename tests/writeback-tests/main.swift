@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import Accessibility
+import Carbon
 
 var pass = 0, fail = 0, skipped = 0
 func check(_ condition: Bool, _ name: String) {
@@ -319,6 +320,29 @@ Task { @MainActor in
         check(false, "cannot build the synthetic original RTF clipboard item: \(error)")
     }
     nativePasteboard.releaseGlobally()
+
+    let fixtureID = "x-coredata://local-test/ICNote/p1"
+    func descriptorList(classCode: DescType = 0x6e6f7465, keyForm: DescType = DescType(formUniqueID),
+                        keyValue: String? = nil, count: Int = 1) -> NSAppleEventDescriptor {
+        let record = NSAppleEventDescriptor.record()
+        record.setDescriptor(NSAppleEventDescriptor(typeCode: classCode), forKeyword: AEKeyword(keyAEDesiredClass))
+        record.setDescriptor(NSAppleEventDescriptor(enumCode: keyForm), forKeyword: AEKeyword(keyAEKeyForm))
+        record.setDescriptor(NSAppleEventDescriptor(string: keyValue ?? fixtureID), forKeyword: AEKeyword(keyAEKeyData))
+        record.setDescriptor(.null(), forKeyword: AEKeyword(keyAEContainer))
+        let specifier = record.coerce(toDescriptorType: DescType(typeObjectSpecifier))!
+        let list = NSAppleEventDescriptor.list()
+        for index in 0..<count { list.insert(specifier, at: index + 1) }
+        return list
+    }
+    check(NotesBridge.noteID(inSelection: descriptorList()) == fixtureID,
+          "the live Notes selection's unique-ID object specifier identifies its note")
+    check(NotesBridge.noteID(inSelection: descriptorList(count: 0)) == nil
+          && NotesBridge.noteID(inSelection: descriptorList(count: 2)) == nil,
+          "an empty or multiple Notes selection supplies no single note identity")
+    check(NotesBridge.noteID(inSelection: descriptorList(classCode: 0x63666f6c)) == nil
+          && NotesBridge.noteID(inSelection: descriptorList(keyForm: DescType(formName))) == nil
+          && NotesBridge.noteID(inSelection: descriptorList(keyValue: "Fixture title")) == nil,
+          "folder, name-based, and unrecognized Notes references require the property lookup")
 
     let original = snapshot()
     var trusted = false
@@ -1026,6 +1050,12 @@ Task { @MainActor in
     bridge.withNotesTargetActive(in: original) { error in
         check(error != nil, "generic format activation refuses stale Notes targets")
     }
+
+    let emojiText = "👩🏽‍💻审批留成。"
+    let fix = ProofreadEdit.locate(old: "留成", new: "流程", sentence: emojiText, confidence: 1, source: "搭配")
+    check(fix?.range == (emojiText as NSString).range(of: "留成"), "Proofread targets use UTF-16 after compound emoji")
+    check(ProofreadEdit.locate(old: "留成", new: "流程", sentence: "留成与留成", confidence: 1, source: "搭配") == nil,
+          "Duplicate proofread originals are never written")
 
     print(fail == 0 ? "全部通过：\(pass) 项" : "失败 \(fail) 项 / 共 \(pass + fail) 项")
     if skipped > 0 { print("环境限制跳过：\(skipped) 项（需要单独验收）") }

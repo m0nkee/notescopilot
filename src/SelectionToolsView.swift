@@ -305,6 +305,14 @@ struct SelectionToolsView: View {
                     }
                 }
             }
+            if !model.isStandaloneSession {
+                HStack {
+                    Button(L10n.text("Local Chinese Proofreading (Preview)")) { model.localFromSelection() }
+                    if UserDefaults.standard.bool(forKey: ProofreadPreferences.review) {
+                        Button(L10n.text("Review Again Locally")) { model.localFromSelection(deep: true) }
+                    }
+                }
+            }
             if !model.formats.isEmpty {
                 Divider()
                 Menu(L10n.text("Notes Formatting")) {

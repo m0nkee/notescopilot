@@ -1,0 +1,35 @@
+NotesCopilot v2.16.2 — local Chinese proofreading model resources
+
+MacBERT4CSC and WordPiece vocabulary
+Xu Ming (shibing624), pycorrector and the MacBERT4CSC contributors.
+shibing624/macbert4csc-base-chinese, revision 615e6e09ef9a69ec487bc7c641ec3a311e2c11b9.
+https://huggingface.co/shibing624/macbert4csc-base-chinese/tree/615e6e09ef9a69ec487bc7c641ec3a311e2c11b9
+NotesCopilot adapted the last four encoder layers and the masked-language-model
+transform on Chinese domain spelling pairs and converted the model to Core ML
+FP16. See Apache-2.0.txt.
+
+Chinese BERT context model
+Google and the BERT authors, google-bert/bert-base-chinese, revision
+8f23c25b06e129b6c986331a13d8d025a92cf0ea.
+https://huggingface.co/google-bert/bert-base-chinese/tree/8f23c25b06e129b6c986331a13d8d025a92cf0ea
+NotesCopilot converted the masked-language model to Core ML FP16 and exported
+the top eight token IDs and log probabilities for local context scoring.
+See Apache-2.0.txt.
+
+Chinese spelling and lexical statistics
+The CSC collection published by shibing624, including the SIGHAN and Wang271K
+sources credited by its publisher, contributed short character frequencies and
+observed confusion counts. The distribution uses derived features.
+https://huggingface.co/datasets/shibing624/CSC/tree/40f6a4b1a42c0bcb74aaf1ea3c8bba5ce140b021
+The pinned dataset card declares Apache-2.0. See Apache-2.0.txt.
+
+ECSpell, copyright (c) 2022 Aopolin-Lv.
+Domain training pairs contributed to model adaptation, candidate ranking and
+short character frequencies. The packaged feedback replay contains numerical
+scores and correctness flags. See ECSpell-MIT.txt.
+https://github.com/aopolin-lv/ECSpell/tree/1bc423c8eb93fc63efa4722d7b27830cdb8ef443
+
+Jieba, copyright (c) 2013 Sun Junyi.
+Short-word dictionary frequencies and proper-name tags were incorporated in
+the lexical statistics. See Jieba-MIT.txt.
+https://github.com/fxsjy/jieba/tree/1e20c89b66f56c9301b0feed211733ffaa1bd72a
