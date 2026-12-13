@@ -77,16 +77,11 @@ final class ProofreadContext {
     }
 
     static let featureCount = 30
-    let ranker: ProofreadRanker
-    let maskedModel: MLModel?
     private let confusions: Confusions
     private let grams: [UInt64: Counts]
 
-    init(pack: URL, ranker override: ProofreadRanker? = nil, maskedModel: MLModel? = nil) throws {
+    init(pack: URL) throws {
         let decoder = JSONDecoder()
-        self.maskedModel = maskedModel
-        ranker = try override ?? decoder.decode(ProofreadRanker.self, from: Data(contentsOf: pack.appendingPathComponent("ranker.json")))
-        try ranker.validate()
         confusions = try decoder.decode(Confusions.self, from: Data(contentsOf: pack.appendingPathComponent("context.json")))
         guard confusions.vocabularySHA256 == "45bbac6b341c319adc98a532532882e91a9cefc0329aa57bac9ae761c27b291c",
               confusions.pinyin.count == 21128, confusions.alternatives.count == 21128,
@@ -223,7 +218,7 @@ final class ProofreadContext {
                 let groups = sparse ? sparseGroups(direct, tokens: tokens, start: start, lo: lo, tokenizer: tokenizer, chars: chars)
                     : (0..<4).map { phase in Set((1..<(ids.count-1)).filter { $0%4 == phase }) }.filter { !$0.isEmpty }
                 for group in groups {
-                    let slice = try predict(maskedModel ?? self.maskedModel ?? model, ids: ids, hiding: group)
+                    let slice = try predict(maskedModel ?? model, ids: ids, hiding: group)
                     for i in group { masks[i] = slice[i] }
                 }
             }
@@ -262,7 +257,7 @@ final class ProofreadContext {
         return result
     }
 
-    func edits(from evidence: [ProofreadHypothesis], in sentence: String) -> [ProofreadEdit] {
+    func edits(from evidence: [ProofreadHypothesis], ranker: ProofreadRanker) -> [ProofreadEdit] {
         var best = [Int: ProofreadEdit]()
         for h in evidence where h.anchored {
             let confidence = ranker.probability(h.features)

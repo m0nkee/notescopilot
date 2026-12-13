@@ -58,6 +58,8 @@ struct ProofreadSettingsView: View {
             Text(L10n.text("Checks committed Chinese text on this Mac. Suggestions can be incorrect or missing. For a manual check, select text and choose Proofread Selected Text Locally (Preview) from the status menu."))
                 .font(.caption).foregroundStyle(.secondary)
             if enabled {
+                Text(L10n.text("Hover over an underline to review the suggestion. In TextEdit, press Tab to apply it only if the card shows Tab. In Chrome and Safari, click Apply (接受) when offered. Tab still moves focus as usual in those browsers. Use the proofreading button beside the editor to see all suggestions."))
+                    .font(.caption).foregroundStyle(.secondary)
                 Text(L10n.text("Apps for Live Proofreading")).font(.headline)
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), alignment: .leading)], alignment: .leading) {
                     ForEach(ProofreadHost.knownApps.keys.sorted(), id: \.self) { id in

@@ -647,7 +647,12 @@ final class KeywordListener {
 
     func startIfNeeded() {
         guard tap == nil else { return }
-        guard enabled || slashGlobal || SelectionScope.isEnabled() else {
+        #if NC_APP
+        let liveProofreading = UserDefaults.standard.bool(forKey: ProofreadPreferences.enabled)
+        #else
+        let liveProofreading = false
+        #endif
+        guard enabled || slashGlobal || SelectionScope.isEnabled() || liveProofreading else {
             cancelPermissionRetry()
             NCLog.log("startIfNeeded 跳过：选区快捷键、关键词与斜杠均关闭")
             NotificationCenter.default.post(
@@ -712,6 +717,7 @@ final class KeywordListener {
     /// 撤销辅助功能后不能反复启用旧 tap；保留重试等待用户重新授权。
     func handleTapDisabled() {
         #if NC_APP
+        MainActor.assumeIsolated { LiveProofreadController.shared.noteHostInteraction() }
         replayHostShortcut()
         #endif
         guard accessibilityTrusted() else {
@@ -926,6 +932,11 @@ final class KeywordListener {
     /// 正文命令统一交给 AX，键盘 tap 处理显式快捷键、菜单和关键词。
     fileprivate func handle(_ event: CGEvent, proxy: CGEventTapProxy? = nil) -> Unmanaged<CGEvent>? {
         #if NC_APP
+        switch event.type {
+        case .keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            MainActor.assumeIsolated { LiveProofreadController.shared.noteHostInteraction() }
+        default: break
+        }
         if event.type == .null {
             guard event.getIntegerValueField(.eventSourceUserData) == Self.timeoutTag else {
                 return Unmanaged.passUnretained(event)
@@ -941,6 +952,13 @@ final class KeywordListener {
         if routeHostShortcut(event, proxy: proxy) { return nil }
         #endif
         guard event.type == .keyDown else { return Unmanaged.passUnretained(event) }
+        #if NC_APP
+        if MainActor.assumeIsolated({ !hostShortcutPanel.panelIsKey && LiveProofreadController.shared.routeKey(event) }) {
+            buffer = ""
+            slashBuf = ""
+            return nil
+        }
+        #endif
         let flags = event.flags
         if !flags.intersection([.maskCommand, .maskAlternate, .maskControl]).isEmpty {
             buffer = ""

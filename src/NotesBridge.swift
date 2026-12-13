@@ -581,6 +581,7 @@ final class NotesBridge {
 
     @discardableResult
     func replaceText(in snap: SelectionSnapshot, range: CFRange, with text: String, html: String? = nil,
+                     retryWithPaste: Bool = true, didSelect: () -> Void = {}, willWrite: () -> Void = {},
                      isOperationValid: () -> Bool = { true }) -> String? {
         guard isOperationValid() else { return L10n.text("Operation canceled.") }
         guard isCurrent(snap) else { return L10n.text("Writing was canceled because the original note, cursor, or text changed.") }
@@ -588,18 +589,22 @@ final class NotesBridge {
         guard range.location >= 0, range.length >= 0, range.location <= size,
               range.length <= size - range.location else { return L10n.text("Writing was canceled because the target range is invalid.") }
         guard isOperationValid() else { return L10n.text("Operation canceled.") }
-        if let replacementWriter { return replacementWriter(snap, range, text, html) }
+        if let replacementWriter { willWrite(); return replacementWriter(snap, range, text, html) }
         guard setSelectionRange(snap.element, range) else { return L10n.text("Writing was canceled because the original selection couldn't be found.") }
+        didSelect()
         let selected = (snap.documentText as NSString).substring(with: NSRange(location: range.location, length: range.length))
         let target = SelectionSnapshot(element: snap.element, range: range, text: selected, bounds: snap.bounds,
                                        noteID: snap.noteID, documentText: snap.documentText)
         guard isCurrent(target) else { return L10n.text("Writing was canceled because the original note changed.") }
         guard isOperationValid() else { return L10n.text("Operation canceled.") }
-        if html == nil,
-           AXUIElementSetAttributeValue(snap.element, kAXSelectedTextAttribute as CFString, text as CFTypeRef) == .success {
-            return nil
+        if html == nil {
+            willWrite()
+            if AXUIElementSetAttributeValue(snap.element, kAXSelectedTextAttribute as CFString, text as CFTypeRef) == .success {
+                return nil
+            }
         }
 
+        guard retryWithPaste else { return L10n.text("Couldn’t verify the final text. Check the original field.") }
         return validatedPaste(in: target, prepareClipboard: {
             self.preparePasteboard(text: text, html: html)
         }, postPaste: {

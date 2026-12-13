@@ -523,7 +523,7 @@ enum InputFieldBridge {
     }
 
     static func focusedElement(in app: NSRunningApplication, application: AXUIElement,
-                               appFocus: (AXError, CFTypeRef?)? = nil) -> AXUIElement? {
+                               appFocus: (AXError, CFTypeRef?)? = nil, fallbackTimeout: Float? = 0.2) -> AXUIElement? {
         var value: CFTypeRef?
         let status: AXError
         if let appFocus { (status, value) = appFocus }
@@ -538,7 +538,8 @@ enum InputFieldBridge {
         // accessibility object. Accept that element only when it still belongs
         // to the same frontmost application, then verify its window below.
         let system = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(system, 0.2)
+        if let fallbackTimeout { AXUIElementSetMessagingTimeout(system, fallbackTimeout) }
+        defer { if fallbackTimeout != nil { AXUIElementSetMessagingTimeout(system, 0) } }
         guard let candidate = AXText.element(system, kAXFocusedUIElementAttribute) else { return nil }
         var pid: pid_t = 0
         guard AXUIElementGetPid(candidate, &pid) == .success, pid == app.processIdentifier,
@@ -729,6 +730,10 @@ enum InputFieldBridge {
 
     private static var pasteInProgress = false
 
+    static func canPaste(in app: NSRunningApplication) -> Bool {
+        !pasteInProgress && pasteItem(in: app) != nil
+    }
+
     static func pasteText(_ text: String, into app: NSRunningApplication,
                           isReady: () -> Bool, verify: () async -> String?) async -> String? {
         guard !pasteInProgress, let item = pasteItem(in: app) else {
@@ -816,7 +821,8 @@ enum InputFieldBridge {
         }
     }
 
-    static func write(_ original: InputFieldSelection, text: String, append: Bool, isValid: () -> Bool) async -> String? {
+    static func write(_ original: InputFieldSelection, text: String, append: Bool,
+                      willDispatch: () -> Void = {}, isValid: () -> Bool) async -> String? {
         let stale = L10n.text("The original app, text field, or selection changed.")
         let app = original.host.application
         guard isValid(), let value = original.fieldValue, case .characters(let selected) = original.anchor.extent else { return stale }
@@ -883,12 +889,17 @@ enum InputFieldBridge {
             let board = NSPasteboard.general
             restore = NotesBridge.shared.preparePasteboard(text: text, html: nil, pasteboard: board)
             let version = board.changeCount
-            guard await prepareInsertion(), board.changeCount == version, board.string(forType: .string) == text else { return stale }
+            guard AXText.attribute(item, kAXEnabledAttribute) as? Bool != false,
+                  await prepareInsertion(), isValid(), board.changeCount == version,
+                  board.string(forType: .string)?.utf16.elementsEqual(text.utf16) == true,
+                  board.changeCount == version else { return stale }
+            willDispatch()
             guard AXUIElementPerformAction(item, kAXPressAction as CFString) == .success else {
                 return L10n.text("The original app didn’t accept the paste.")
             }
         } else {
-            guard await prepareInsertion() else { return stale }
+            guard await prepareInsertion(), isValid() else { return stale }
+            willDispatch()
             guard AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString, text as CFString) == .success else {
                 return L10n.text("The text field didn’t accept the replacement.")
             }

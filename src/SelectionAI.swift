@@ -871,7 +871,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         }
     }
 
-    static func chineseCandidateWindowIsAbsent(in application: AXUIElement) -> Bool? {
+    static func chineseCandidateWindowIsAbsent(in application: AXUIElement, canRead: () -> Bool = { true }) -> Bool? {
         guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]] else { return nil }
         let inputPIDs = Set(NSWorkspace.shared.runningApplications.compactMap { app -> pid_t? in
@@ -880,11 +880,14 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
             return app.processIdentifier
         })
         if windows.contains(where: { ($0[kCGWindowOwnerPID as String] as? pid_t).map(inputPIDs.contains) == true }) { return false }
-        guard let hostWindows = AXText.attribute(application, kAXWindowsAttribute) as? [AXUIElement] else { return nil }
-        for window in hostWindows where AXText.attribute(window, kAXSubroleAttribute) as? String == kAXDialogSubrole {
+        guard canRead(), let hostWindows = AXText.attribute(application, kAXWindowsAttribute) as? [AXUIElement] else { return nil }
+        for window in hostWindows {
+            guard canRead() else { return nil }
+            guard AXText.attribute(window, kAXSubroleAttribute) as? String == kAXDialogSubrole else { continue }
             guard let children = AXText.attribute(window, kAXChildrenAttribute) as? [AXUIElement] else { return nil }
-            if children.contains(where: { AXText.attribute($0, kAXIdentifierAttribute) as? String == "InputMethodCandidateList" }) {
-                return false
+            for child in children {
+                guard canRead() else { return nil }
+                if AXText.attribute(child, kAXIdentifierAttribute) as? String == "InputMethodCandidateList" { return false }
             }
         }
         return true

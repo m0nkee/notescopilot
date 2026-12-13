@@ -141,14 +141,25 @@ final class ProofreadFeedbackStore {
         let eligible = candidates.filter { $0.confidence >= limit }
         let safe = ProofreadProtection.filter(autos + eligible, text: text, words: entries.filter { $0.kind == "protect" }.map(\.phrase))
         var ranked: [(ProofreadEdit, Bool, Double)] = []
+        var feedbackBlocked = 0, undoDecisive = 0
         for e in safe {
             let automatic = autos.contains(e)
             let feature = hash(e.phrase(in: text), e.old, e.new)
-            let sum = try rows("SELECT SUM(CASE WHEN vote='accepted' THEN 1 ELSE -1 END) FROM votes WHERE scope=? AND model=? AND feature=?",
-                               [scope, model, feature]).first?.first.flatMap(Int.init) ?? 0
-            if !automatic && sum < 0 { continue }
+            let votes = try rows("""
+                SELECT COALESCE(SUM(CASE WHEN vote='accepted' THEN 1 ELSE -1 END),0),
+                       COALESCE(SUM(CASE WHEN vote='undone' THEN 1 ELSE 0 END),0)
+                FROM votes WHERE scope=? AND model=? AND feature=?
+                """, [scope, model, feature]).first ?? []
+            let sum = votes.first.flatMap(Int.init) ?? 0
+            if !automatic && sum < 0 {
+                feedbackBlocked += 1
+                if votes.count == 2, let undone = Int(votes[1]), sum + undone >= 0 { undoDecisive += 1 }
+                continue
+            }
             ranked.append((e, automatic, e.confidence + min(Double(sum) * 0.01, 0.09)))
         }
+        ProofreadTrace.record("ranking", "\(scope) raw=\(candidates.count) threshold-passed=\(eligible.count) " +
+            "after-protection=\(safe.count) feedback-blocked=\(feedbackBlocked) undo-decisive=\(undoDecisive) shown=\(ranked.count)")
         return ranked.sorted { a, b in a.1 != b.1 ? a.1 : a.2 > b.2 }.map { ($0.0, $0.1) }
     }
 

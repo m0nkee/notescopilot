@@ -2,6 +2,52 @@ import Foundation
 import CoreML
 import CryptoKit
 import NaturalLanguage
+import OSLog
+
+enum ProofreadTrace {
+    private static let environment = ProcessInfo.processInfo.environment
+    private static let enabled = environment["NC_INLINE_PROOFREAD_TRACE"] == "1"
+    private static let logger = Logger(subsystem: "com.notescopilot.inline-proofread", category: "pipeline")
+    private static let file = environment["NC_INLINE_PROOFREAD_TRACE_FILE"].flatMap(TraceFile.init)
+
+    // The optional exclusive local file is immediately readable by the test observer.
+    // Trace details contain only states, counts and timings.
+    static func record(_ stage: String, _ detail: @autoclosure () -> String = "") {
+        guard enabled else { return }
+        let message = detail()
+        if let file { file.append(stage, message) }
+        else { logger.notice("\(ProcessInfo.processInfo.systemUptime, privacy: .public) \(stage, privacy: .public) \(message, privacy: .public)") }
+    }
+
+    private final class TraceFile: @unchecked Sendable {
+        private let handle: FileHandle
+        private let heartbeat: DispatchSourceTimer
+        private let lock = NSLock()
+        private var sequence = 0
+        private let pid = ProcessInfo.processInfo.processIdentifier
+
+        init?(_ path: String) {
+            guard path.hasPrefix("/") else { return nil }
+            let descriptor = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard descriptor >= 0 else { return nil }
+            handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+            heartbeat = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+            append("trace", "file-open")
+            heartbeat.schedule(deadline: .now(), repeating: .milliseconds(250), leeway: .milliseconds(25))
+            heartbeat.setEventHandler { [weak self] in self?.append("heartbeat", "") }
+            heartbeat.activate()
+        }
+
+        func append(_ stage: String, _ detail: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            sequence += 1
+            let uptime = ProcessInfo.processInfo.systemUptime * 1000
+            let row = "\(sequence)\t\(pid)\t\(uptime)\t\(stage)\t\(detail)\n"
+            try? handle.write(contentsOf: Data(row.utf8))
+        }
+    }
+}
 
 struct ProofreadEdit: Equatable {
     let old: String
@@ -28,13 +74,14 @@ struct ProofreadEdit: Equatable {
 }
 
 enum ProofreadFailure: LocalizedError {
-    case unavailable, mismatch, tooLong, reviewUnavailable
+    case unavailable, mismatch, tooLong, reviewUnavailable, memoryPressure
     var errorDescription: String? {
         switch self {
         case .unavailable: return "未安装本地快检模型。请使用已校验的校对模型构建。"
         case .mismatch: return "模型或词表的版本、摘要或输出不匹配。"
         case .tooLong: return "每次本地校对支持 1 至 160 个字符，请缩短选区。"
         case .reviewUnavailable: return "本机离线复核未就绪或超时。"
+        case .memoryPressure: return "内存不足，已暂停快检"
         }
     }
 }
@@ -166,8 +213,22 @@ actor LocalProofreader {
     static let baseRevision = "615e6e09ef9a69ec487bc7c641ec3a311e2c11b9"
     static let revision = "macbert-csc-domain-context-v3"
     struct Manifest: Codable { let revision: String; let files: [String: String] }
-    private var loaded: (MLModel, ProofreadTokenizer, ProofreadContext?)?
-    private var memoryLimited = false
+    enum Pressure: String { case normal, warning, critical }
+    private struct Context {
+        let data: ProofreadContext
+        let ranker: ProofreadRanker
+        let directRanker: ProofreadRanker?
+        let maskedFiles: [String: String]
+    }
+    private struct Pack {
+        let model: MLModel
+        let tokenizer: ProofreadTokenizer
+        let context: Context?
+    }
+    private var loaded: Pack?
+    private var maskedModel: MLModel?
+    private var pressure = Pressure.normal
+    private var pressureSequence = 0
     private let pack: URL?
     private let digest: String?
     init(pack: URL? = Bundle.main.resourceURL?.appendingPathComponent("ProofreadModel"),
@@ -176,58 +237,123 @@ actor LocalProofreader {
         self.digest = digest
     }
 
-    private func load() throws -> (MLModel, ProofreadTokenizer, ProofreadContext?) {
+    private func loadModel(_ url: URL) throws -> MLModel {
+        let configuration = MLModelConfiguration()
+        configuration.computeUnits = .cpuAndGPU
+        return try MLModel(contentsOf: url, configuration: configuration)
+    }
+
+    private func verify(_ files: [String: String], in pack: URL) throws {
+        for (path, hash) in files {
+            try Task.checkCancellation()
+            guard !path.contains(".."), !path.hasPrefix("/"), try ProofreadDigest.sha256(pack.appendingPathComponent(path)) == hash else {
+                throw ProofreadFailure.mismatch
+            }
+        }
+    }
+
+    // Actor-isolated and synchronous: a request queued during warm-up shares its
+    // verified pack as soon as the load returns, before any pressure transition.
+    private func load() throws -> Pack {
         if let loaded { return loaded }
         guard let pack, let digest else { throw ProofreadFailure.unavailable }
+        ProofreadTrace.record("model-load", "verification-started")
         let url = pack.appendingPathComponent("manifest.json")
         guard try ProofreadDigest.sha256(url) == digest else { throw ProofreadFailure.mismatch }
         let manifest = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: url))
         let contextual = manifest.revision == Self.revision
         guard contextual || manifest.revision == Self.baseRevision,
               manifest.files["vocab.txt"] == "45bbac6b341c319adc98a532532882e91a9cefc0329aa57bac9ae761c27b291c" else { throw ProofreadFailure.mismatch }
-        for (path, hash) in manifest.files {
-            try Task.checkCancellation()
-            guard !path.contains(".."), !path.hasPrefix("/"), try ProofreadDigest.sha256(pack.appendingPathComponent(path)) == hash else {
-                throw ProofreadFailure.mismatch
-            }
-        }
-        let configuration = MLModelConfiguration()
-        configuration.computeUnits = .cpuAndGPU
+        try verify(manifest.files, in: pack)
+        ProofreadTrace.record("model-load", "verification-finished files=\(manifest.files.count)")
         let tokenizer = try ProofreadTokenizer(String(contentsOf: pack.appendingPathComponent("vocab.txt"), encoding: .utf8))
-        let model = try MLModel(contentsOf: pack.appendingPathComponent("MacBERT.mlmodelc"), configuration: configuration)
-        let context: ProofreadContext?
+        ProofreadTrace.record("model-load", "direct-started")
+        let model = try loadModel(pack.appendingPathComponent("MacBERT.mlmodelc"))
+        ProofreadTrace.record("model-load", "direct-finished")
+        let context: Context?
         if contextual {
             guard ["context.json","ngrams.bin","ranker.json"].allSatisfy({ manifest.files[$0] != nil }) else { throw ProofreadFailure.mismatch }
-            let hasSecond = manifest.files.keys.contains { $0.hasPrefix("ContextMLM.mlmodelc/") }
-            let fallback = memoryLimited && manifest.files["direct-ranker.json"] != nil
-            let masked = try hasSecond && !fallback ? MLModel(contentsOf: pack.appendingPathComponent("ContextMLM.mlmodelc"),
-                                                               configuration: configuration) : nil
-            let ranker = try fallback ? JSONDecoder().decode(ProofreadRanker.self,
-                from: Data(contentsOf: pack.appendingPathComponent("direct-ranker.json"))) : nil
-            context = try ProofreadContext(pack: pack, ranker: ranker, maskedModel: masked)
+            ProofreadTrace.record("model-load", "context-started")
+            func ranker(_ name: String) throws -> ProofreadRanker {
+                let ranker = try JSONDecoder().decode(ProofreadRanker.self, from: Data(contentsOf: pack.appendingPathComponent(name)))
+                try ranker.validate()
+                return ranker
+            }
+            context = try Context(data: ProofreadContext(pack: pack), ranker: ranker("ranker.json"),
+                                  directRanker: manifest.files["direct-ranker.json"] != nil ? ranker("direct-ranker.json") : nil,
+                                  maskedFiles: manifest.files.filter { $0.key.hasPrefix("ContextMLM.mlmodelc/") })
+            ProofreadTrace.record("model-load", "context-finished")
         } else { context = nil }
-        loaded = (model, tokenizer, context)
-        return (model, tokenizer, context)
+        let verified = Pack(model: model, tokenizer: tokenizer, context: context)
+        loaded = verified
+        ProofreadTrace.record("model-cache", "pack-ready mode=\(pressure)")
+        return verified
     }
+
+    private func masked(for context: Context, reverify: Bool) throws -> MLModel? {
+        guard !context.maskedFiles.isEmpty, let pack else { return nil }
+        if let maskedModel { return maskedModel }
+        // A previously released model reopens files. Reuse only the in-memory
+        // data and verify the reopened files against the retained manifest hashes.
+        if reverify {
+            ProofreadTrace.record("model-load", "masked-verification-started")
+            try verify(context.maskedFiles, in: pack)
+            ProofreadTrace.record("model-load", "masked-verification-finished files=\(context.maskedFiles.count)")
+        }
+        ProofreadTrace.record("model-load", "masked-started")
+        let model = try loadModel(pack.appendingPathComponent("ContextMLM.mlmodelc"))
+        maskedModel = model
+        ProofreadTrace.record("model-load", "masked-finished")
+        return model
+    }
+
     func warm() throws { _ = try candidates("预热。") }
-    func unload() { loaded = nil }
-    func setMemoryLimited(_ limited: Bool) {
-        guard limited != memoryLimited else { return }
-        memoryLimited = limited
-        loaded = nil
+
+    func unload(reason: String) {
+        ProofreadTrace.record("model-cache", "unload reason=\(reason) pack=\(loaded != nil) masked=\(maskedModel != nil)")
+        loaded = nil; maskedModel = nil
+    }
+
+    func setPressure(_ next: Pressure, sequence: Int) {
+        guard sequence > pressureSequence else {
+            ProofreadTrace.record("model-pressure", "stale sequence=\(sequence)")
+            return
+        }
+        pressureSequence = sequence
+        ProofreadTrace.record("model-pressure", "applied sequence=\(sequence) from=\(pressure) to=\(next) pack=\(loaded != nil) masked=\(maskedModel != nil)")
+        guard next != pressure else { return }
+        pressure = next
+        if next == .critical { unload(reason: "critical-pressure") }
+        else if next == .warning, loaded?.context?.directRanker != nil, maskedModel != nil {
+            maskedModel = nil
+            ProofreadTrace.record("model-cache", "masked-evicted reason=warning-pressure pack-retained=true")
+        }
     }
 
     func candidates(_ sentence: String) throws -> [ProofreadEdit] {
+        guard pressure != .critical else { throw ProofreadFailure.memoryPressure }
         guard (1...160).contains(sentence.count), sentence.utf16.count <= 640 else { throw ProofreadFailure.tooLong }
-        let (model, tokenizer, context) = try load()
+        try Task.checkCancellation()
+        let previouslyLoaded = loaded != nil
+        ProofreadTrace.record("model-request", "started cached=\(previouslyLoaded) mode=\(pressure) length=\(sentence.utf16.count)")
+        let pack = try load()
+        try Task.checkCancellation()
         let preliminary: [ProofreadEdit]
-        if let context {
-            preliminary = try context.edits(from: context.evidence(model: model, tokenizer: tokenizer, sentence: sentence,
-                                                                    masked: context.ranker.masked, sparse: context.ranker.sparse == true), in: sentence)
+        if let context = pack.context {
+            let direct = pressure == .warning ? context.directRanker : nil
+            let ranker = direct ?? context.ranker
+            let model = try direct == nil ? masked(for: context, reverify: previouslyLoaded) : nil
+            ProofreadTrace.record("model-predict", "started ranker=\(direct != nil ? "direct" : "context") masked=\(model != nil)")
+            let evidence = try context.data.evidence(model: pack.model, maskedModel: model, tokenizer: pack.tokenizer,
+                                                     sentence: sentence, masked: ranker.masked, sparse: ranker.sparse == true)
+            preliminary = context.data.edits(from: evidence, ranker: ranker)
         } else {
-            preliminary = try legacyCandidates(sentence, model: model, tokenizer: tokenizer)
+            ProofreadTrace.record("model-predict", "started ranker=legacy")
+            preliminary = try legacyCandidates(sentence, model: pack.model, tokenizer: pack.tokenizer)
         }
-        return try collocations(sentence, edits: preliminary)
+        let result = try collocations(sentence, edits: preliminary)
+        ProofreadTrace.record("model-predict", "finished count=\(result.count)")
+        return result
     }
 
     private func legacyCandidates(_ sentence: String, model: MLModel, tokenizer: ProofreadTokenizer) throws -> [ProofreadEdit] {

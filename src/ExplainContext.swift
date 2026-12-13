@@ -188,10 +188,10 @@ struct ExplainCapture {
         return text
     }
 
-    static func webArea(of element: AXUIElement) -> AXUIElement? {
+    static func webArea(of element: AXUIElement, canRead: () -> Bool = { true }) -> AXUIElement? {
         var current: AXUIElement? = element
         for _ in 0..<32 {
-            guard let node = current, !AXText.isProtected(node) else { break }
+            guard let node = current, canRead(), !AXText.isProtected(node), canRead() else { break }
             let role = AXText.attribute(node, kAXRoleAttribute) as? String
             if role == "AXWebArea" { return node }
             if role == kAXWindowRole { break }
