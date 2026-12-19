@@ -24,7 +24,7 @@ previous = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(previous)
 
 
-def stage(sources, overlay):
+def stage(sources, overlay, draft=False):
     changes = previous.stage(sources, overlay, PREVIOUS)
 
     def adapt(name, swaps, optional=()):
@@ -96,6 +96,27 @@ def stage(sources, overlay):
     func oracleKey(_ key: String) -> Bool { performToolKey(key) }
 }
 """)
+    if draft:
+        selection.write_text(selection.read_text() + """
+@MainActor extension SelectionAIPanel {
+    func openDraftOracle(_ text: String) {
+        request.select(.instruction)
+        request.editResult(text)
+        present(.review)
+        _ = selectReviewMode(.edit)
+    }
+}
+""")
+        adapt("ResultDraftProofreading.swift", {
+            "window.isKeyWindow": "DraftFixture.keyWindow === window",
+            "ProcessInfo.processInfo.systemUptime": "DraftFixture.now",
+            'ProofreadManual.edits(sentence.text, scope: Bundle.main.bundleIdentifier ?? "local.notescopilot.app")':
+                "DraftFixture.edits(sentence.text)",
+        })
+        adapt("SelectionToolsView.swift", {
+            "event.type == .keyDown, isKeyWindow, acceptsKeyboard": "event.type == .keyDown, DraftFixture.keyWindow === self, acceptsKeyboard",
+            "super.sendEvent(event)": "DraftFixture.deliverNative(event, to: self)",
+        })
     fixture = (PREVIOUS / "Oracle.swift").read_text().partition("@main @MainActor")[0]
     old = '''requests.append("\\(key) \\(String(describing: range(value)))")
                 return .cannotComplete'''
@@ -111,7 +132,7 @@ def stage(sources, overlay):
     return changes
 
 
-def run(output, commit):
+def run(output, commit, draft):
     output.mkdir(parents=True, exist_ok=False)
     runtime = output / "runtime"
     home = runtime / "home"
@@ -149,13 +170,14 @@ def run(output, commit):
         shutil.copytree(resources / "zh-Hans.lproj", bundle / "Resources" / "zh-Hans.lproj")
         overlay = staging / "overlay"
         overlay.mkdir()
-        changes = stage(sources, overlay)
+        changes = stage(sources, overlay, draft)
         hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(sources.glob("*.swift"))}
         (output / "source-adapter.json").write_text(json.dumps({"source": commit, "hashes": hashes, "adapter": changes}, indent=2))
         with (output / "compile.log").open("w") as log:
             subprocess.run(["xcrun", "swiftc", "-parse-as-library", "-D", "NC_APP", "-D", "NC_APP_TEST", "-target",
                             "arm64-apple-macos13", "-module-cache-path", staging / "cache", "-o", executable,
-                            *sorted(overlay.glob("*.swift")), HERE / "Oracle.swift"], check=True, timeout=240,
+                            *sorted(overlay.glob("*.swift")), HERE / "Oracle.swift",
+                            *([HERE / "DraftOracle.swift", "-D", "DRAFT_ORACLE"] if draft else [])], check=True, timeout=240,
                            stdout=log, stderr=subprocess.STDOUT)
     env = {"HOME": str(home), "CFFIXED_USER_HOME": str(home), "TMPDIR": str(runtime),
            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "en_US.UTF-8"}
@@ -174,5 +196,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--source", help="Read src from this Git object")
+    parser.add_argument("--draft", action="store_true", help="Exercise the mounted draft editor")
     args = parser.parse_args()
-    raise SystemExit(run(args.output.resolve(), args.source))
+    raise SystemExit(run(args.output.resolve(), args.source, args.draft))

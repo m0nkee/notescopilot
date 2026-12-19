@@ -494,6 +494,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     private let formatTitles: () -> [String]
     private let defaults: UserDefaults
     private var panel: SelectionKeyPanel?
+    let draftProofreading = ResultDraftProofreading()
     #if NC_APP_TEST
     /// Let the native fixture inspect the mounted panel without activating a host or taking the keyboard.
     var presentOffscreen: ((SelectionKeyPanel) -> Void)?
@@ -631,6 +632,12 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         reviewMode = (mode == .changes || mode == .original) && reviewMode == mode ? .preview : mode
         if mode == .edit { panel?.focusResultEditor() }
         return true
+    }
+    func checkResultDraft() {
+        guard phase == .review, reviewMode == .edit, !writing,
+              let panel, let editor = panel.resultEditor,
+              editor.string.utf16.elementsEqual(result.utf16) else { return }
+        draftProofreading.check(in: editor, window: panel)
     }
     var diffLines: [SelectionDiffLine] { SelectionDiff.lines(original: original, result: result) }
     var needsConfiguration: Bool { request.needsConfiguration }
@@ -841,6 +848,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     private func resetSession() {
+        draftProofreading.invalidate()
         userSize = nil
         userMoved = false
         if let hostInputMonitor { NSEvent.removeMonitor(hostInputMonitor) }
@@ -1267,6 +1275,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     private func present(_ phase: Phase, focus: Bool = false) {
+        draftProofreading.invalidate()
         if phase != .launcher { launcherExcerpt = nil }
         self.phase = phase
         let window: SelectionKeyPanel
@@ -1283,6 +1292,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
             window.isReleasedWhenClosed = false
             window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
             window.delegate = self
+            window.draftProofreading = draftProofreading
             window.dismiss = { [weak self] in self?.dismiss() }
             window.performToolKey = { [weak self] key in self?.performToolKey(key) == true }
             window.performResultKey = { [weak self] intent in self?.performResultKey(intent) == true }

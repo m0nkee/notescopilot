@@ -131,6 +131,7 @@ private final class CommandTrial {
     }
 }
 
+#if !DRAFT_ORACLE
 @main @MainActor
 private struct Oracle {
     static func main() async {
@@ -272,3 +273,4 @@ private struct Oracle {
         exit(passed ? 0 : 1)
     }
 }
+#endif

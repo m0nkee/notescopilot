@@ -868,3 +868,10 @@
 "The automatic button requires Accessibility access. You can open the tools manually from the macOS Services menu." = "自动显示按钮需要辅助功能权限。也可以从 macOS「服务」菜单手动打开工具。";
 "Type / to choose a command, or type an alias such as /polish, /summarize, or /translate followed by a space. AI results open for review. Notes slash commands require Accessibility and Notes Automation access." = "输入 / 选择命令，或输入 /polish、/summarize、/translate 等别名后按空格。AI 结果会打开供预览。备忘录中的斜杠命令需要辅助功能和备忘录自动化权限。";
 "Filter by command name or alias. With Accessibility access, use ↑↓ to select, Return to run an available command, and Esc to close." = "可按命令名称或别名筛选。授予辅助功能权限后，按 ↑↓ 选择、回车运行可用命令、Esc 关闭。";
+"Proofread Draft Text" = "校对草稿文字";
+"Checking the draft…" = "正在校对草稿…";
+"Place the caret in a Chinese sentence in the draft." = "请将光标放在草稿的中文句子中。";
+"No proofreading suggestions for this draft text." = "这段草稿文字没有校对建议。";
+"Insert at Draft Caret" = "插入到草稿光标处";
+"Append after Draft Selection" = "追加到草稿选区末尾";
+"Replace in Draft" = "替换草稿文字";

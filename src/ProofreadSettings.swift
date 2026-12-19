@@ -34,7 +34,7 @@ enum ProofreadManual {
         return text
     }
 
-    static func result(_ text: String, scope: String, deep: Bool) async throws -> String {
+    static func edits(_ text: String, scope: String, deep: Bool = false) async throws -> [ProofreadEdit] {
         let raw = try await LocalProofreader.shared.candidates(text)
         guard let store = ProofreadFeedbackStore.standard else { throw ProofreadFeedbackStore.StoreError.sqlite }
         var edits = try store.suggestions(raw, text: text, scope: scope).map(\.0)
@@ -48,7 +48,11 @@ enum ProofreadManual {
             }
         }
         try Task.checkCancellation()
-        edits.sort { $0.range.location > $1.range.location }
+        return edits
+    }
+
+    static func result(_ text: String, scope: String, deep: Bool) async throws -> String {
+        let edits = try await edits(text, scope: scope, deep: deep).sorted { $0.range.location > $1.range.location }
         let result = NSMutableString(string: text)
         for e in edits { result.replaceCharacters(in: e.range, with: e.new) }
         return result as String
