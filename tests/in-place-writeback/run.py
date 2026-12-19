@@ -30,7 +30,7 @@ PLATFORM = {
 }
 
 
-def stage(sources, dest):
+def stage(sources, dest, harness):
     adapter = {}
     for path in sorted(sources.glob("*.swift")):
         source = path.read_text()
@@ -77,7 +77,7 @@ def stage(sources, dest):
                 adapter[path.name][old] = count
                 source = source.replace(old, new)
         if path.name == "LiveProofread.swift":
-            source += "\n" + (HERE / "Seed.swift").read_text()
+            source += "\n" + (harness / "Seed.swift").read_text()
         (dest / path.name).write_text(source)
     return adapter
 
@@ -102,20 +102,23 @@ def run(output, commit):
     with tempfile.TemporaryDirectory(dir=output) as temporary:
         staging = Path(temporary)
         sources = ROOT / "src"
+        harness = HERE
         if commit:
-            archived = subprocess.check_output(["/usr/bin/git", "archive", commit, "src"], cwd=ROOT)
+            archived = subprocess.check_output(["/usr/bin/git", "archive", commit, "src", "tests/in-place-writeback"], cwd=ROOT)
             with tarfile.open(fileobj=io.BytesIO(archived)) as tar:
                 tar.extractall(staging, filter="data")
             sources = staging / "src"
+            harness = staging / "tests/in-place-writeback"
         overlay = staging / "overlay"
         overlay.mkdir()
-        adapter = stage(sources, overlay)
+        adapter = stage(sources, overlay, harness)
+        expected = (harness / "cases.txt").read_text().splitlines()
         version = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(sources.glob("*.swift"))}
         (output / "source-adapter.json").write_text(json.dumps({"source": commit, "hashes": version, "adapter": adapter}, indent=2))
         with (output / "compile.log").open("w") as log:
             subprocess.run(["/usr/bin/xcrun", "swiftc", "-parse-as-library", "-D", "NC_APP", "-D", "NC_APP_TEST",
                             "-target", "arm64-apple-macos13", "-module-cache-path", staging / "module-cache",
-                            "-o", out, *sorted(overlay.glob("*.swift")), HERE / "Oracle.swift"],
+                            "-o", out, *sorted(overlay.glob("*.swift")), harness / "Oracle.swift"],
                            stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, check=True, timeout=240)
     env = {"HOME": str(home), "CFFIXED_USER_HOME": str(home), "TMPDIR": str(isolated),
            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "en_US.UTF-8",
@@ -125,12 +128,16 @@ def run(output, commit):
                                 env=env, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=50)
     cases = [json.loads(line.removeprefix("RESULT ")) for line in (output / "oracle.log").read_text().splitlines()
              if line.startswith("RESULT ")]
-    expected = (HERE / "cases.txt").read_text().splitlines()
     actual = [case["case"] for case in cases]
     correct = actual == expected and all(case["passed"] for case in cases) and result.returncode == 0
     (output / "verdict.json").write_text(json.dumps({"cases": cases, "expected": expected, "raw_exit": result.returncode,
                                                      "passed": correct, "desktop_samples": 0}, ensure_ascii=False, indent=2) + "\n")
-    print(f"{sum(case['passed'] for case in cases)}/{len(expected)} passed. Results in {output}")
+    behavior = [case for case in cases if not case.get("risk_control")]
+    risk_controls = [case for case in cases if case.get("risk_control")]
+    expected_behavior = sum(not name.startswith("negative-control-") for name in expected)
+    print(f"{sum(case['passed'] for case in behavior)}/{expected_behavior} behavior checks passed. "
+          f"{sum(case['passed'] for case in risk_controls)}/{len(expected) - expected_behavior} negative controls reproduced. "
+          f"Results in {output}")
     return 0 if correct else 1
 
 

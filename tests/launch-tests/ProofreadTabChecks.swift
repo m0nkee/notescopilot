@@ -21,5 +21,9 @@ extension LaunchTests {
               "Replace uses the already selected target")
         check(ResultWriteAction.replace.inPlaceRange(at: caret, explicitAnchor: target, in: source) == nil,
               "An anchor cannot authorize moving the host selection")
+        check(ResultWriteAction.insert.writeRange(at: target, anchor: nil, in: source)?.location == target.location + target.length,
+              "A selected result has a single manual caret destination at the saved selection end")
+        check(ResultWriteAction.insert.writeRange(at: CFRange(location: 0, length: 1), anchor: nil, in: "e\u{301}原") == nil,
+              "The selected-result caret fallback refuses a split grapheme")
     }
 }

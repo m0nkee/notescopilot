@@ -5,6 +5,7 @@
   <input id="address" type="text">
   <textarea id="multiline"></textarea>
   <div id="rich" contenteditable="true"></div>
+  <div id="editor" class="ProseMirror" role="textbox" aria-multiline="true" contenteditable="true"></div>
   <button>Submit</button>
 </form>
 <pre id="report"></pre>
@@ -20,7 +21,7 @@ document.querySelector('form').addEventListener('submit', event => {
 document.addEventListener('input', () => edits++)
 function resetFixture(id, start, end) {
   const field = query(id)
-  if (field.isContentEditable) field.innerHTML = '<i>左</i><b>😀原</b><em>右</em>'
+  if (field.isContentEditable) field.innerHTML = id === 'editor' ? '<p><i>左</i><b>😀原</b><em>右</em></p>' : '<i>左</i><b>😀原</b><em>右</em>'
   else field.value = before
   field.focus()
   if (!field.isContentEditable) field.setSelectionRange(start, end)
@@ -42,27 +43,47 @@ function fixtureState(id) {
     focused: document.activeElement === field,
     edits, submits,
     stylePreserved: !rich || field.querySelector('i')?.textContent === '左' && field.querySelector('em')?.textContent === '右',
-    originalStyle: !rich || field.innerHTML === '<i>左</i><b>😀原</b><em>右</em>'
+    originalStyle: !rich || field.innerHTML === (id === 'editor' ? '<p><i>左</i><b>😀原</b><em>右</em></p>' : '<i>左</i><b>😀原</b><em>右</em>'),
+    selectedStyle: !rich || field.querySelector('b')?.textContent.startsWith('😀原') === true
   }
+}
+function moveToSelectionEnd(id) {
+  const field = query(id)
+  if (field.isContentEditable) getSelection().collapseToEnd()
+  else field.setSelectionRange(field.selectionEnd, field.selectionEnd)
+  return fixtureState(id)
+}
+function plainSelectionReplayControl() {
+  const field = query('address')
+  resetFixture('address', 1, 4)
+  const text = field.value.slice(field.selectionStart, field.selectionEnd) + '新'
+  field.maxLength = 2 // Scripted text can exceed a field's current constraint.
+  const accepted = document.execCommand('insertText', false, text)
+  const first = fixtureState('address')
+  field.removeAttribute('maxlength')
+  return { accepted, text: first.text, edits: first.edits, exact: first.text === '左😀原新右' }
 }
 if (location.hash !== '#native') {
   const checks = []
   for (const field of document.querySelectorAll('input, textarea, [contenteditable]')) {
     for (const [action, start, end, expected] of [
       ['insert', 4, 4, '左😀原新右'],
+      ['user-end', 1, 4, '左😀原新右'],
       ['replace', 1, 4, '左新右']
     ]) {
       resetFixture(field.id, start, end)
+      if (action === 'user-end') moveToSelectionEnd(field.id)
       const wrote = document.execCommand('insertText', false, '新')
-      const { text, stylePreserved, edits } = fixtureState(field.id)
+      const { text, stylePreserved, selectedStyle, edits } = fixtureState(field.id)
       const undo = document.execCommand('undo')
       const restored = fixtureState(field.id)
       checks.push({ field: field.id, action, wrote, edits, text, stylePreserved, undoCommand: undo,
-        writeOK: wrote && edits === 1 && text === expected && stylePreserved,
+        writeOK: wrote && edits === 1 && text === expected && stylePreserved && (action === 'replace' || selectedStyle),
         undoOK: undo && restored.text === before && restored.originalStyle })
     }
   }
-  window.writebackReport = { checks, submits, writesOK: submits === 0 && checks.every(check => check.writeOK),
+  const plainReplay = plainSelectionReplayControl()
+  window.writebackReport = { checks, submits, plainReplay, writesOK: submits === 0 && checks.every(check => check.writeOK),
     undoOK: checks.every(check => check.undoOK) }
   const report = query('report')
   report.dataset.passed = String(window.writebackReport.writesOK && window.writebackReport.undoOK)

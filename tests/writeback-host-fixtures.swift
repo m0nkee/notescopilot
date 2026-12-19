@@ -27,6 +27,7 @@ final class WritebackHostFixtures: NSObject, WKNavigationDelegate {
         let source = NSMutableAttributedString(string: "左😀原右")
         source.addAttribute(.foregroundColor, value: NSColor.systemRed, range: NSRange(location: 0, length: 1))
         source.addAttribute(.foregroundColor, value: NSColor.systemBlue, range: NSRange(location: 4, length: 1))
+        source.addAttribute(.link, value: URL(string: "https://fixture.invalid/source")!, range: NSRange(location: 1, length: 3))
         for (action, range, expected, suffix) in [
             ("insert", NSRange(location: 4, length: 0), "左😀原新右", 5),
             ("replace", NSRange(location: 1, length: 3), "左新右", 2)
@@ -50,6 +51,26 @@ final class WritebackHostFixtures: NSObject, WKNavigationDelegate {
             print("AppKit \(action) accepted=\(accepted) text=\(stringOK) styles=\(stylesOK) restored=\(restored) passed=\(passed)")
             if !passed { exit(1) }
         }
+        let selection = NSRange(location: 1, length: 3)
+        editor.textStorage?.setAttributedString(source)
+        editor.setSelectedRange(selection)
+        manager.removeAllActions()
+        manager.beginUndoGrouping()
+        // Host-local API control. The external AX client does not hold this NSTextView.
+        let inserted = editor.performValidatedReplacement(in: NSRange(location: NSMaxRange(selection), length: 0),
+                                                         with: NSAttributedString(string: "新"))
+        manager.endUndoGrouping()
+        let after = NSAttributedString(attributedString: editor.attributedString())
+        let originalRuns = after.length == 6 && after.attributedSubstring(from: NSRange(location: 0, length: 4)) ==
+            source.attributedSubstring(from: NSRange(location: 0, length: 4)) &&
+            after.attributedSubstring(from: NSRange(location: 5, length: 1)) ==
+            source.attributedSubstring(from: NSRange(location: 4, length: 1))
+        let undoes = manager.canUndo
+        if undoes { manager.undo() }
+        let originalRestored = editor.attributedString() == source
+        let rangePassed = inserted && after.string == "左😀原新右" && originalRuns && undoes && originalRestored
+        print("AppKit host-local zero-length selected insert writes=\(inserted) styles=\(originalRuns) undo=\(originalRestored) passed=\(rangePassed)")
+        if !rangePassed { exit(1) }
         board.releaseGlobally()
         webView.navigationDelegate = self
         webView.loadFileURL(html, allowingReadAccessTo: html.deletingLastPathComponent())
@@ -61,7 +82,8 @@ final class WritebackHostFixtures: NSObject, WKNavigationDelegate {
                 let script = try await state("window.writebackReport")
                 let bytes = try JSONSerialization.data(withJSONObject: script, options: [.sortedKeys])
                 print("WebKit DOM \(String(decoding: bytes, as: UTF8.self))")
-                guard script["writesOK"] as? Bool == true else { exit(1) }
+                guard script["writesOK"] as? Bool == true, let plainReplay = script["plainReplay"] as? [String: Any],
+                      plainReplay["exact"] as? Bool == false else { exit(1) }
                 let detached = try await compare(mounted: false)
                 let mounted = try await compare(mounted: true)
                 exit(detached && mounted ? 0 : 1)
@@ -97,16 +119,21 @@ final class WritebackHostFixtures: NSObject, WKNavigationDelegate {
         typealias PasteSelection = @convention(c) (AnyObject, Selector, NSPasteboard) -> ObjCBool
         let pasteSelection = unsafeBitCast(implementation, to: PasteSelection.self)
         var allPassed = true
-        for field in ["address", "multiline", "rich"] {
-            for action in [ResultWriteAction.insert, .replace] {
-                let original = CFRange(location: action == .insert ? 4 : 1, length: action == .insert ? 0 : 3)
+        for field in ["address", "multiline", "rich", "editor"] {
+            for action in ["insert", "replace", "user-end"] {
+                let original = CFRange(location: action == "replace" ? 1 : 4, length: action == "replace" ? 3 : 0)
                 let before = "左😀原右"
                 let snapshot = InputFieldBridge.InstructionFieldSnapshot(value: before, range: original, editorIsEmpty: nil)
                 let expected = snapshot.expectedValue(inserting: "新")
                 var nativeUndo = false
                 for applicationPath in [false, true] {
                     manager?.removeAllActions()
-                    let start = try await state("resetFixture('\(field)', \(original.location), \(original.location + original.length))")
+                    let start: [String: Any]
+                    if action == "user-end" {
+                        start = try await state("resetFixture('\(field)', 1, 4); moveToSelectionEnd('\(field)')")
+                    } else {
+                        start = try await state("resetFixture('\(field)', \(original.location), \(original.location + original.length))")
+                    }
                     let bound = start["focused"] as? Bool == true && start["text"] as? String == before
                     board.clearContents()
                     board.setString(applicationPath ? "fixture clipboard" : "新", forType: .string)
@@ -117,7 +144,7 @@ final class WritebackHostFixtures: NSObject, WKNavigationDelegate {
                     }
                     if applicationPath {
                         let error = await InputFieldBridge.pasteText("新", on: board, isReady: { bound },
-                            willDispatch: {}, canDispatch: { true }, dispatch: paste) {
+                            willDispatch: {}, canDispatch: { true }, dispatch: { paste() ? .accepted : .rejected }) {
                             guard let observed = try? await self.state("fixtureState('\(field)')"),
                                   let value = observed["text"] as? String,
                                   snapshot.verifiesInsertion(value, expected: expected, pasted: true, editorIsEmpty: nil) else {
@@ -133,7 +160,8 @@ final class WritebackHostFixtures: NSObject, WKNavigationDelegate {
                     }
                     let written = try await state("fixtureState('\(field)')")
                     let writeOK = bound && written["text"] as? String == expected && written["edits"] as? Int == 1 &&
-                        written["stylePreserved"] as? Bool == true && written["submits"] as? Int == 0 && dispatches == 1
+                        written["stylePreserved"] as? Bool == true && (action == "replace" || written["selectedStyle"] as? Bool == true) &&
+                        written["submits"] as? Int == 0 && dispatches == 1
                     let undo = manager?.canUndo == true
                     if undo { manager?.undo() }
                     let restored = try await state("fixtureState('\(field)')")

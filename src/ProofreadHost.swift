@@ -285,40 +285,6 @@ struct ProofreadHost {
 
     var selectedText: String? { AXText.attribute(field, kAXSelectedTextAttribute) as? String }
 
-    private static let replaceRangeAttribute = "AXReplaceRangeWithText"
-
-    func supportsRangeReplacement(canRead: () -> Bool = { true }) -> Bool {
-        // The AX transport is public. This mutation attribute and payload are
-        // not a documented cross-host contract. Only enable the verified host
-        // and macOS version, and verify its advertisement on the current field.
-        guard page == nil, InputFieldBridge.hasVerifiedTextEditBridge(in: app),
-              canRead(), AXText.attribute(field, kAXRoleAttribute) as? String == kAXTextAreaRole, canRead() else { return false }
-        var names: CFArray?
-        return AXUIElementCopyParameterizedAttributeNames(field, &names) == .success && canRead() &&
-            (names as? [String])?.contains(Self.replaceRangeAttribute) == true
-    }
-
-    func dispatchRangeReplacement(in range: CFRange, source: String, text: String, caret: Int,
-                                  canWrite: () -> Bool) -> Bool {
-        var span = range
-        let application = AXUIElementCreateApplication(app.processIdentifier)
-        guard let value = AXValueCreate(.cfRange, &span), canWrite(), app.isActive,
-              AXText.attribute(application, kAXFrontmostAttribute) as? Bool == true, canWrite(),
-              let keyWindow = AXText.element(application, kAXFocusedWindowAttribute), CFEqual(keyWindow, window),
-              AXText.attribute(window, kAXMainAttribute) as? Bool == true,
-              AXText.attribute(window, kAXMinimizedAttribute) as? Bool == false, canWrite(),
-              AXText.attribute(field, kAXFocusedAttribute) as? Bool == true, canWrite(),
-              (AXText.parameter(field, kAXStringForRangeParameterizedAttribute, value) as? String)?
-                .utf16.elementsEqual(source.utf16) == true, canWrite(),
-              selectedRange == NSRange(location: caret, length: 0), selectedText == "", canWrite() else { return false }
-        let arguments = ["AXReplacementRange": value, "AXReplacementText": text as CFString] as CFDictionary
-        var result: CFTypeRef?
-        let status = AXUIElementCopyParameterizedAttributeValue(field, Self.replaceRangeAttribute as CFString, arguments, &result)
-        let acknowledged = status == .success && result.map { CFGetTypeID($0) == CFBooleanGetTypeID() && CFEqual($0, kCFBooleanTrue) } == true
-        ProofreadTrace.record("write-dispatch", "\(scope) range-replacement status=\(status.rawValue) acknowledged=\(acknowledged)")
-        return true
-    }
-
     func text(in span: NSRange, fieldLength: Int, canRead: () -> Bool = { true }) -> String? {
         guard canRead(), !IsSecureEventInputEnabled(), span.location >= 0, span.location <= fieldLength,
               span.length >= 0, span.length <= fieldLength - span.location,
@@ -406,18 +372,7 @@ struct ProofreadSnapshot {
         let target: CFRange
         let sampleRange: NSRange
         let formatting: NSDictionary
-        let caretForRangeWrite: Int?
         let usesPaste: Bool
-        let expectedStyles: NSAttributedString?
-
-        var existingSelection: NSRange {
-            caretForRangeWrite.map { NSRange(location: $0, length: 0) } ?? sampleRange
-        }
-
-        func caretAfterWrite(_ replacementLength: Int) -> Int {
-            guard let caretForRangeWrite else { return target.location + replacementLength }
-            return caretForRangeWrite >= NSMaxRange(sampleRange) ? caretForRangeWrite + replacementLength - target.length : caretForRangeWrite
-        }
     }
 
     func replacement(_ edit: ProofreadEdit, forPresentation: Bool = false, timeout: Float? = nil,
@@ -432,27 +387,12 @@ struct ProofreadSnapshot {
         guard let source = Range(span, in: sample.text), sample.text[source].utf16.elementsEqual(edit.old.utf16),
               canRead(), let live = verifiedSample(requireSameSelection: false, timeout: timeout, canRead: canRead) else { return nil }
         let userSelectedTarget = live.cursor == span.location && live.selectionLength == span.length
-        var rangeCaret = !userSelectedTarget && live.hasCaret &&
-            (live.cursor < span.location || live.cursor >= NSMaxRange(span)) && host.supportsRangeReplacement(canRead: canRead)
-            ? live.cursor : nil
-        guard forPresentation || userSelectedTarget || rangeCaret != nil, canRead(),
+        // Cross-process AX range commands carry neither the expected text nor a document revision.
+        // The editor can execute a queued command after that absolute range has moved.
+        guard forPresentation || userSelectedTarget, canRead(),
               let formatting = host.formatting(in: target, matching: edit.old), canRead() else { return nil }
-        var expectedStyles: NSAttributedString?
-        if rangeCaret != nil {
-            if let complete = host.attributedText(in: CFRange(location: 0, length: sample.length)), canRead(),
-               complete.string.utf16.elementsEqual(sample.text.utf16),
-               let attributes = formatting as? [NSAttributedString.Key: Any] {
-                let styled = NSMutableAttributedString(attributedString: ProofreadEditFormatting.visibleRuns(complete))
-                styled.replaceCharacters(in: span, with: NSAttributedString(string: edit.new, attributes: attributes))
-                expectedStyles = styled
-            } else {
-                rangeCaret = nil
-            }
-        }
-        guard canRead(), forPresentation || userSelectedTarget || rangeCaret != nil else { return nil }
-        let usesPaste = rangeCaret == nil && (host.page != nil || !AXText.isSettable(host.field, kAXSelectedTextAttribute))
-        return Replacement(target: target, sampleRange: span, formatting: formatting, caretForRangeWrite: rangeCaret,
-                           usesPaste: usesPaste, expectedStyles: expectedStyles)
+        let usesPaste = host.page != nil || !AXText.isSettable(host.field, kAXSelectedTextAttribute)
+        return Replacement(target: target, sampleRange: span, formatting: formatting, usesPaste: usesPaste)
     }
 
     enum Outcome { case verified(ProofreadSnapshot), notWritten, uncertain }
@@ -460,11 +400,11 @@ struct ProofreadSnapshot {
     private func readyToWrite(_ edit: ProofreadEdit, prepared: Replacement?, timeout: Float? = nil,
                               permitted: () -> Bool) -> Replacement? {
         guard permitted(), let current = replacement(edit, timeout: timeout, canRead: permitted),
-              prepared.map({ $0.existingSelection == current.existingSelection && $0.formatting == current.formatting &&
-                  $0.usesPaste == current.usesPaste && $0.expectedStyles == current.expectedStyles }) ?? true,
+              prepared.map({ $0.sampleRange == current.sampleRange && $0.formatting == current.formatting &&
+                  $0.usesPaste == current.usesPaste }) ?? true,
               permitted(), host.same(as: ProofreadHost.focused(host.app, applicationTimeout: timeout, canRead: permitted)), permitted(),
-              host.selectedText?.utf16.elementsEqual((current.caretForRangeWrite == nil ? edit.old : "").utf16) == true,
-              permitted(), host.selectedRange == current.existingSelection, permitted() else { return nil }
+              host.selectedText?.utf16.elementsEqual(edit.old.utf16) == true,
+              permitted(), host.selectedRange == current.sampleRange, permitted() else { return nil }
         return current
     }
 
@@ -473,28 +413,22 @@ struct ProofreadSnapshot {
         guard host.page == nil, let ready = readyToWrite(edit, prepared: prepared, timeout: timeout, permitted: permitted),
               !ready.usesPaste else { return nil }
         if timeout != nil {
-            let app = AXUIElementCreateApplication(host.app.processIdentifier)
-            guard AXUIElementSetMessagingTimeout(app, 0.050) == .success, permitted() else { return nil }
+            guard AXUIElementSetMessagingTimeout(host.field, 0.050) == .success, permitted() else { return nil }
         }
-        if let caret = ready.caretForRangeWrite {
-            guard host.dispatchRangeReplacement(in: ready.target, source: edit.old, text: edit.new, caret: caret,
-                                                canWrite: permitted) else { return nil }
-        } else {
-            let result = AXUIElementSetAttributeValue(host.field, kAXSelectedTextAttribute as CFString, edit.new as CFString)
-            ProofreadTrace.record("write-dispatch", "\(host.scope) selected-text status=\(result.rawValue)")
-        }
+        defer { if timeout != nil { AXUIElementSetMessagingTimeout(host.field, 0) } }
+        let result = AXUIElementSetAttributeValue(host.field, kAXSelectedTextAttribute as CFString, edit.new as CFString)
+        ProofreadTrace.record("write-dispatch", "\(host.scope) selected-text status=\(result.rawValue)")
         // Verification uses the resulting document. Neither a false receipt nor
         // a transport timeout permits a second write or delivery of the same Tab.
         return ready
     }
 
-    func apply(_ edit: ProofreadEdit, prepared: Replacement, valid: () -> Bool,
-               verifyNative: (Replacement) async -> Outcome) async -> Outcome {
+    func apply(_ edit: ProofreadEdit, prepared: Replacement, valid: () -> Bool) async -> Outcome {
         guard valid(), ResultWriteClaim.begin() else { return .notWritten }
         defer { ResultWriteClaim.end() }
         if !prepared.usesPaste {
             guard let written = dispatchNative(edit, prepared: prepared, permitted: valid) else { return .notWritten }
-            return await verifyNative(written)
+            return verifyWrite(edit, prepared: written, valid: valid)
         }
         var dispatched = false
         var outcome = Outcome.uncertain
@@ -521,17 +455,10 @@ struct ProofreadSnapshot {
               host.compositionState(canRead: valid) == .committed,
               let next = host.textSample(canRead: valid), next.isComplete,
               next.text.utf16.elementsEqual(expected.utf16), next.hasCaret,
-              next.cursor == prepared.caretAfterWrite(writtenRange.length),
+              next.cursor == writtenRange.location + writtenRange.length,
               host.formatting(in: writtenRange, matching: edit.new) == prepared.formatting, valid() else {
             ProofreadTrace.record("write-readback", "\(host.scope) unverified")
             return .uncertain
-        }
-        if let expectedStyles = prepared.expectedStyles {
-            guard let rich = host.attributedText(in: CFRange(location: 0, length: next.length)),
-                  ProofreadEditFormatting.visibleRuns(rich) == expectedStyles, valid() else {
-                ProofreadTrace.record("write-readback", "\(host.scope) range-replacement formatting-mismatch")
-                return .uncertain
-            }
         }
         let sentenceText = (sentence.text as NSString).replacingCharacters(in: edit.range, with: edit.new)
         let updated = ProofreadSentence(text: sentenceText, offset: sentence.offset, context: sentence.context)

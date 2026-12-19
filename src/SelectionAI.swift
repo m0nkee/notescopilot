@@ -1039,15 +1039,12 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
             case .followUp:
                 guard canFollowUp else { return false }
                 beginFollowUp()
-            case .insert:
+            case .insert, .append:
                 return performResultKey(.insert)
             case .copy:
                 guard !result.isEmpty else { return false }
                 copyPreview()
             case .replace: return performResultKey(.replace)
-            case .append:
-                guard hasReplacementTarget else { return false }
-                return performResultKey(.insert)
             }
         default: return false
         }
@@ -1124,6 +1121,11 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     var hasInsertionTarget: Bool { insertionTarget != nil || (notes.hasInjectedWriteback && hasNotesTarget) }
+    var insertHint: String {
+        insertionTarget?.originallySelected == true
+            ? L10n.format(ResultWriteAction.selectionEndHelp, ResultWriteAction.insert.hint)
+            : ResultWriteAction.insert.labeledHint
+    }
     var canInsert: Bool {
         hasWritableResult && hasInsertionTarget && permitsWriteTarget && !staleSelection
     }
@@ -1175,17 +1177,21 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         status = ""
         panel?.orderOut(nil)
         Task { @MainActor in
-            let error = await target.write(intent, text: text, html: html) {
+            let outcome = await target.write(intent, text: text, html: html) {
                 self.sessionID == session && self.resultVersion == version && self.writing &&
                     self.permitsWriteTarget && isEventValid()
             }
             guard self.sessionID == session else { return }
             self.writing = false
-            if let error {
+            switch outcome {
+            case .needsSelectionEnd:
+                self.status = outcome.message ?? ""
+                self.present(before)
+            case .failed(let error):
                 self.staleSelection = true
                 self.status = L10n.format("%@ You can still copy the result.", error)
                 self.present(before)
-            } else {
+            case .written:
                 self.hide()
             }
         }

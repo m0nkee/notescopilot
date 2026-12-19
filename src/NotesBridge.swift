@@ -362,46 +362,51 @@ final class NotesBridge {
 
     @MainActor
     func writeInstruction(_ text: String, action: ResultWriteAction, anchor: CFRange?, html: String?,
-                          into target: InstructionCaret, isValid: () -> Bool) async -> String? {
+                          into target: InstructionCaret, isValid: () -> Bool) async -> InstructionWriteResult {
         let stale = L10n.text("Writing was canceled because the original note, cursor, or text changed.")
         let original = target.snapshot
         let editor = original.element
         let app = target.application
-        guard let span = action.inPlaceRange(at: original.range, explicitAnchor: anchor, in: original.documentText),
+        guard let span = action.writeRange(at: original.range, anchor: anchor, in: original.documentText),
               let pasted = Self.expectedPastedText(text, html: html),
-              await InstructionInsertionTarget.restoreHost(app, isValid: isValid) else { return stale }
+              await InstructionInsertionTarget.restoreHost(app, isValid: isValid) else { return .failed(stale) }
+        let selectedInsert = action == .insert && original.range.length > 0
         let application = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(application, 0.2)
         for _ in 0..<12 {
             guard isValid(), !Task.isCancelled, !IsSecureEventInputEnabled(),
                   NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier,
                   let window = AXText.element(application, kAXFocusedWindowAttribute), CFEqual(window, target.window)
-            else { return stale }
+            else { return .failed(stale) }
             var value: CFTypeRef?
             let focus = AXUIElementCopyAttributeValue(application, kAXFocusedUIElementAttribute as CFString, &value)
             if focus == .success, let value {
-                guard CFGetTypeID(value) == AXUIElementGetTypeID(), CFEqual(value, editor) else { return stale }
+                guard CFGetTypeID(value) == AXUIElementGetTypeID(), CFEqual(value, editor) else { return .failed(stale) }
                 break
             }
-            guard focus == .noValue || (focus == .success && value == nil) else { return stale }
+            guard focus == .noValue || (focus == .success && value == nil) else { return .failed(stale) }
             try? await Task.sleep(nanoseconds: 25_000_000)
         }
         func editorIsCurrent() -> Bool {
             isValid() && instructionEditorIsCurrent(editor, in: target.window, application: application, app: app)
         }
+        if selectedInsert, editorIsCurrent(), isCurrent(original), editorIsCurrent() { return .needsSelectionEnd }
         let range = NSRange(location: span.location, length: span.length)
         let expected = (original.documentText as NSString).replacingCharacters(in: range, with: pasted)
         if expected.utf16.elementsEqual(original.documentText.utf16) {
-            if html != nil { return L10n.text("The text is unchanged. Copy the result to apply formatting separately.") }
-            return isCurrent(original) && editorIsCurrent() ? nil : stale
+            if html != nil { return .failed(L10n.text("The text is unchanged. Copy the result to apply formatting separately.")) }
+            return InstructionWriteResult(isCurrent(original) && editorIsCurrent() ? nil : stale)
         }
-        return await InputFieldBridge.writeVerified(text, html: html, into: app, at: span, isReady: { targetRange in
+        return InstructionWriteResult(await InputFieldBridge.writeVerified(text, html: html, into: app, at: span, isReady: { targetRange in
                 guard editorIsCurrent(), let current = readTextSnapshot(), original.noteID == current.noteID,
                       CFEqual(current.element, editor), current.range.location == targetRange.location,
                       current.range.length == targetRange.length,
                       current.documentText.utf16.elementsEqual(original.documentText.utf16),
                       editorIsCurrent(), let range = AXText.range(of: editor),
                       range.location == targetRange.location, range.length == targetRange.length else { return false }
+                if selectedInsert {
+                    guard AXText.attribute(editor, kAXSelectedTextAttribute) as? String == "" else { return false }
+                }
                 return AXText.attribute(editor, kAXValueAttribute).flatMap { $0 as? String }?
                     .utf16.elementsEqual(original.documentText.utf16) == true && isValid()
             }, readBack: {
@@ -409,10 +414,11 @@ final class NotesBridge {
                       CFEqual(current.element, editor), editorIsCurrent() else { return .changed }
                 let inserted = NSRange(location: span.location, length: pasted.utf16.count)
                 if InputFieldBridge.matchesWrite(current.documentText, expected: expected, inserted: inserted, pasted: true) {
+                    if selectedInsert, current.range.length != 0 || current.range.location != NSMaxRange(inserted) { return .changed }
                     return .verified
                 }
                 return current.documentText.utf16.elementsEqual(original.documentText.utf16) ? .pending : .changed
-            })
+            }))
     }
 
     private static func expectedPastedText(_ text: String, html: String?) -> String? {

@@ -84,10 +84,8 @@ final class LiveProofreadController: ObservableObject {
     private var keepInlineForSelection = false
     private var confirmation = ProofreadConfirmation()
     private var hostInteraction = 0
-    private var rangeReadback: CheckedContinuation<Void, Never>?
-    private var rangeReadbackDeadline: Task<Void, Never>?
-    private var undoHistory: [(item: Suggestion, after: ProofreadSnapshot, formatting: NSDictionary, automatic: Bool)] = []
-    private var undo: (item: Suggestion, after: ProofreadSnapshot, formatting: NSDictionary, automatic: Bool)? { undoHistory.last }
+    private var undoHistory: [(item: Suggestion, after: ProofreadSnapshot, formatting: NSDictionary)] = []
+    private var undo: (item: Suggestion, after: ProofreadSnapshot, formatting: NSDictionary)? { undoHistory.last }
     private let overlay = ProofreadPanel.make()
     private let summaryButton = ProofreadPanel.make()
     private let undoPanel = ProofreadPanel.make()
@@ -458,7 +456,6 @@ final class LiveProofreadController: ObservableObject {
     }
     private func invalidate(reason: ProofreadCheckPhase? = .unverified) {
         revision &+= 1
-        wakeRangeReadback()
         job?.cancel(); job = nil
         checkDeadline?.cancel(); checkDeadline = nil
         if let reason { checkStatus.interrupt(reason) }
@@ -620,36 +617,7 @@ final class LiveProofreadController: ObservableObject {
     func noteHostInteraction() {
         if confirmation.applying != nil {
             hostInteraction &+= 1
-            wakeRangeReadback()
         }
-    }
-
-    private func wakeRangeReadback() {
-        rangeReadbackDeadline?.cancel(); rangeReadbackDeadline = nil
-        let pending = rangeReadback
-        rangeReadback = nil
-        pending?.resume()
-    }
-
-    private func verifyCorrection(_ snapshot: ProofreadSnapshot, _ edit: ProofreadEdit,
-                                  _ prepared: ProofreadSnapshot.Replacement, valid: () -> Bool) async -> ProofreadSnapshot.Outcome {
-        let immediate = snapshot.verifyWrite(edit, prepared: prepared, valid: valid)
-        guard case .uncertain = immediate, prepared.caretForRangeWrite != nil, valid() else {
-            return immediate
-        }
-        guard snapshot.verifiedSample(requireSameSelection: false, selected: prepared.existingSelection, canRead: valid) != nil else {
-            return snapshot.verifyWrite(edit, prepared: prepared, valid: valid)
-        }
-        // AppKit can acknowledge the range command before reporting its change.
-        // Wait for the existing AX observer, bounded by a reporting deadline.
-        await withCheckedContinuation { continuation in
-            rangeReadback = continuation
-            rangeReadbackDeadline = Task { [weak self] in
-                do { try await Task.sleep(nanoseconds: 180_000_000) } catch { return }
-                self?.wakeRangeReadback()
-            }
-        }
-        return snapshot.verifyWrite(edit, prepared: prepared, valid: valid)
     }
 
     func noteNativeKey(_ event: CGEvent) {
@@ -777,9 +745,7 @@ final class LiveProofreadController: ObservableObject {
         if action == .replace {
             let host = item.snapshot.host
             let target = item.snapshot.range(item.edit)
-            let selected = host.selectedRange
-            let canReplaceAtCaret = selected?.length == 0 && host.supportsRangeReplacement(canRead: isEventValid)
-            guard selected == NSRange(location: target.location, length: target.length) || canReplaceAtCaret else {
+            guard host.selectedRange == NSRange(location: target.location, length: target.length) else {
                 status = L10n.text("Select the marked original text to replace it, or copy the suggestion.")
                 return true
             }
@@ -815,10 +781,7 @@ final class LiveProofreadController: ObservableObject {
             return
         }
         guard let host, CFEqual(host.field, element) else { return }
-        if confirmation.applying != nil {
-            if name == kAXValueChangedNotification { wakeRangeReadback() }
-            return
-        }
+        guard confirmation.applying == nil else { return }
         if name == kAXValueChangedNotification {
             changes.reportValueChange()
             if let lastSample, !suggestions.isEmpty || undo != nil {
@@ -1082,8 +1045,7 @@ final class LiveProofreadController: ObservableObject {
                         }
                     }
                     let previousCount = suggestions.count
-                    var automaticItem: Suggestion?
-                    for (edit, automatic) in options where suggestions.count < ProofreadKeyboardSelection.rowKeys.count {
+                    for (edit, _) in options where suggestions.count < ProofreadKeyboardSelection.rowKeys.count {
                         let range = snap.range(edit)
                         guard !suggestions.contains(where: {
                             let other = $0.snapshot.range($0.edit)
@@ -1092,11 +1054,9 @@ final class LiveProofreadController: ObservableObject {
                         let item = Suggestion(edit: edit,
                             snapshot: ProofreadSnapshot(host: host, sentence: sentence, sample: observed))
                         suggestions.append(item)
-                        if automatic, suggestions.count == 1 { automaticItem = item }
                     }
                     let checkedRange = NSRange(location: sentence.offset, length: sentence.text.utf16.count)
                     checkStatus.record(checkedRange, suggestions: suggestions.count - previousCount, for: receipt)
-                    if let automaticItem, confirm(automaticItem, automatic: true) { return }
                     if suggestions.count > previousCount { refreshLayout() }
                     if suggestions.count == ProofreadKeyboardSelection.rowKeys.count { break }
                 }
@@ -1189,11 +1149,7 @@ final class LiveProofreadController: ObservableObject {
         }
         view.addArrangedSubview(row(labels, buttons: actions(item, replaceable: replacement != nil, insertable: insertable, keyboard: keyboard)))
         let help: String?
-        if replacement?.caretForRangeWrite != nil {
-            if tab { help = L10n.format("Replace in place with Tab or %@.", ResultWriteAction.replace.hint) }
-            else if keyboard { help = L10n.format("Replace in place with %@.", ResultWriteAction.replace.hint) }
-            else { help = nil }
-        } else if tab {
+        if tab {
             help = L10n.format("Select the marked original, then press Tab or %@.", ResultWriteAction.replace.hint)
         } else if replacement != nil && keyboard {
             help = L10n.format("Select the marked original, then press %@.", ResultWriteAction.replace.hint)
@@ -1203,6 +1159,10 @@ final class LiveProofreadController: ObservableObject {
             help = L10n.text("Replacement is unavailable for this field or formatting. You can copy the suggestion.")
         }
         if let help { view.addArrangedSubview(row([NSTextField(wrappingLabelWithString: help)], buttons: [])) }
+        if insertable, (item.snapshot.host.selectedRange?.length ?? 0) > 0 {
+            let hint = L10n.format(ResultWriteAction.selectionEndHelp, ResultWriteAction.insert.hint)
+            view.addArrangedSubview(row([NSTextField(wrappingLabelWithString: hint)], buttons: []))
+        }
         let reason: String
         switch item.edit.source {
         case "搭配": reason = "A more common word combination in this context."
@@ -1422,7 +1382,7 @@ final class LiveProofreadController: ObservableObject {
         let host = item.snapshot.host
         guard isEventValid(), valid(item) else { return }
         guard host.selectedRange?.length == 0 else {
-            status = L10n.text("Place the caret where you want to insert, then try again.")
+            status = L10n.format(ResultWriteAction.selectionEndHelp, ResultWriteAction.insert.hint)
             return
         }
         guard let target = InstructionInsertionTarget.capture(in: host.app), CFEqual(target.fieldElement, host.field),
@@ -1440,11 +1400,11 @@ final class LiveProofreadController: ObservableObject {
                 confirmation.finish()
                 deferReconciliation(by: 0)
             }
-            let error = await target.write(.insert, text: item.edit.new, isValid: ownsWrite)
+            let outcome = await target.write(.insert, text: item.edit.new, isValid: ownsWrite)
             guard revision == token else { return }
             invalidate()
             if host.same(as: ProofreadHost.focused(host.app)) { seedObservation(in: host) }
-            status = error ?? L10n.text("Insertion verified. Use Undo in the original app.")
+            status = outcome.message ?? L10n.text("Insertion verified. Use Undo in the original app.")
         }
     }
 
@@ -1561,16 +1521,15 @@ final class LiveProofreadController: ObservableObject {
         }
     }
     @discardableResult
-    private func confirm(_ item: Suggestion, automatic: Bool = false, isEventValid: @escaping () -> Bool = { true }) -> Bool {
+    private func confirm(_ item: Suggestion, isEventValid: @escaping () -> Bool = { true }) -> Bool {
         guard isEventValid(), confirmation.applying == nil, let replacement = writableReplacement(item),
-              !automatic || replacement.caretForRangeWrite != nil,
               isEventValid(), confirmation.claim(item.id) else { return false }
-        finishConfirmation(item, replacement: replacement, automatic: automatic, isEventValid: isEventValid)
+        finishConfirmation(item, replacement: replacement, isEventValid: isEventValid)
         return true
     }
 
     private func finishConfirmation(_ item: Suggestion, replacement: ProofreadSnapshot.Replacement,
-                                    alreadyDispatched: Bool = false, automatic: Bool = false, isEventValid: @escaping () -> Bool) {
+                                    alreadyDispatched: Bool = false, isEventValid: @escaping () -> Bool) {
         pendingAnalysis.clear()
         job?.cancel(); job = nil
         checkDeadline?.cancel(); checkDeadline = nil
@@ -1588,10 +1547,8 @@ final class LiveProofreadController: ObservableObject {
             }
             let snapshot = item.snapshot
             let valid = { self.hostInteraction == interaction && isEventValid() && self.current(token, snapshot.host) }
-            let outcome = alreadyDispatched ? await verifyCorrection(snapshot, item.edit, replacement, valid: valid)
-                : await snapshot.apply(item.edit, prepared: replacement, valid: valid) { written in
-                    await self.verifyCorrection(snapshot, item.edit, written, valid: valid)
-                }
+            let outcome = alreadyDispatched ? snapshot.verifyWrite(item.edit, prepared: replacement, valid: valid)
+                : await snapshot.apply(item.edit, prepared: replacement, valid: valid)
             let sameRevision = revision == token
             switch outcome {
             case .notWritten:
@@ -1609,11 +1566,11 @@ final class LiveProofreadController: ObservableObject {
             case .verified(let after):
                 if sameRevision { invalidate() }
                 status = L10n.text("Correction verified.")
-                if !automatic { feedback(.accepted, item.id, item.edit, item.snapshot) }
+                feedback(.accepted, item.id, item.edit, item.snapshot)
                 guard sameRevision else { return }
                 lastSample = after.sample; changes.adoptVerifiedWrite(after.sample)
                 if previousUndo.last?.after.sample.sameText(as: snapshot.sample) == true { undoHistory = Array(previousUndo.suffix(4)) }
-                undoHistory.append((item, after, replacement.formatting, automatic))
+                undoHistory.append((item, after, replacement.formatting))
                 checkStatus.recordVerifiedWrite(NSRange(location: replacement.target.location, length: item.edit.new.utf16.count))
                 suggestions = previous.compactMap { option in
                     guard option.id != item.id,
@@ -1644,9 +1601,7 @@ final class LiveProofreadController: ObservableObject {
             return
         }
         let view = undoPanel.isVisible ? undoPanel.contentView : nil
-        let canUndoAtCaret = after.replacement(edit, forPresentation: true)?.caretForRangeWrite != nil
-        let title = canUndoAtCaret ? L10n.format("Changed to “%@”", item.edit.new)
-            : L10n.format("Select “%@”, then click Undo correction.", item.edit.new)
+        let title = L10n.format("Select “%@”, then click Undo correction.", item.edit.new)
         panel(view ?? row([NSTextField(labelWithString: title)], buttons: [
             (L10n.text("Undo correction"), { [weak self] in self?.reverse(edit) })
         ]), at: anchor, in: undoPanel)
@@ -1670,15 +1625,13 @@ final class LiveProofreadController: ObservableObject {
             let valid = {
                 self.hostInteraction == interaction && self.current(token, undo.after.host)
             }
-            switch await undo.after.apply(edit, prepared: replacement, valid: valid, verifyNative: { written in
-                await self.verifyCorrection(undo.after, edit, written, valid: valid)
-            }) {
+            switch await undo.after.apply(edit, prepared: replacement, valid: valid) {
             case .verified(let restored):
                 guard revision == token else { return }
                 invalidate()
                 lastSample = restored.sample; changes.adoptVerifiedWrite(restored.sample)
                 checkStatus.recordVerifiedWrite(NSRange(location: replacement.target.location, length: edit.new.utf16.count))
-                if !undo.automatic { feedback(.undone, undo.item.id, undo.item.edit, undo.item.snapshot) }
+                feedback(.undone, undo.item.id, undo.item.edit, undo.item.snapshot)
                 status = L10n.text("Undo verified.")
                 if previousUndo.last?.after.sample.sameText(as: restored.sample) == true { undoHistory = Array(previousUndo); refreshLayout() }
             case .notWritten:

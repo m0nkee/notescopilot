@@ -528,6 +528,7 @@ struct SelectionToolsView: View {
                     shortcutButton(L10n.text("Insert"), key: SelectionReviewKey.insert.rawValue, primary: model.canInsert && !model.canWrite,
                                    symbol: compact ? "arrow.down.to.line" : nil, action: model.insertResult)
                         .disabled(!model.canInsert)
+                        .help(model.insertHint)
                     shortcutButton(L10n.text("Replace"), key: SelectionReviewKey.replace.rawValue,
                                    primary: model.canWrite && model.action?.group == .edit,
                                    symbol: compact ? "arrow.left.arrow.right" : nil) { model.writeResult(append: false) }

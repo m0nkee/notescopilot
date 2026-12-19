@@ -128,10 +128,23 @@ Task { @MainActor in
         return true
     }, dispatch: {
         imeDispatches += 1
-        return true
+        return .accepted
     }, verify: { nil })
     check(interruptedPaste != nil && imeDispatches == 0 && localBoard.string(forType: .string) == "existing clipboard",
           "a Chinese candidate window appearing during paste preparation prevents dispatch and restores the clipboard")
+    var uncertainDispatches = 0
+    var uncertainReadbacks = 0
+    let uncertain = await InputFieldBridge.pasteText("draft", on: localBoard, isReady: { true }, willDispatch: {},
+        canDispatch: { true }, dispatch: {
+            uncertainDispatches += 1
+            return .uncertain
+        }, verify: {
+            uncertainReadbacks += 1
+            return nil
+        })
+    check(uncertain == L10n.text("Couldn’t verify the final text. Check the original field.") &&
+          uncertainDispatches == 1 && uncertainReadbacks == 0 && localBoard.string(forType: .string) == "existing clipboard",
+          "a timed-out Paste returns uncertainty, restores its clipboard, and does not dispatch again")
     localBoard.clearContents()
     let savedItem = NSPasteboardItem()
     savedItem.setString("old", forType: .string)

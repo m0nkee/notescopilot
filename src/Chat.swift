@@ -643,15 +643,16 @@ final class ChatEngine: ObservableObject {
         writingOutput = true
         Task { @MainActor in
             defer { writingOutput = false }
-            let error = await target.write(action, text: text, html: html) {
+            let outcome = await target.write(action, text: text, html: html) {
                 self.operationGeneration == generation && self.pendingReviewID == reviewID &&
                     self.resultToWrite.utf16.elementsEqual(text.utf16) &&
                     SelectionScope.allowsResultWrite(in: target.application) && isEventValid()
             }
             guard operationGeneration == generation, pendingReviewID == reviewID else { return }
-            lastError = error
+            lastError = outcome.message
+            if case .needsSelectionEnd = outcome { return }
             outputWriteTarget = nil
-            if error == nil {
+            if case .written = outcome {
                 nextWriteTarget = nil
                 dismissReview()
             }

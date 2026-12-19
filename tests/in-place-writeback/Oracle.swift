@@ -98,6 +98,9 @@ enum Fixture {
     @MainActor static var rangeRejection = false
     @MainActor static var exposesWholeFieldStyle = true
     @MainActor static var deferRangeBody: ((Editor, NSRange, String) -> Void)?
+    @MainActor static var deferSelectedText: ((Editor, String) -> Void)?
+    @MainActor static var deferPaste: (() -> Void)?
+    @MainActor static var selectedTextDoesNotWrite = false
     @MainActor static var secure = false
     private static let menuBar = AXUIElementCreateApplication(43001)
     private static let heading = AXUIElementCreateApplication(43002)
@@ -209,7 +212,8 @@ enum Fixture {
         MainActor.assumeIsolated {
             var error = AXError.noValue
             let noValue = AXValueCreate(.axError, &error)!
-            value?.pointee = (keys as! [String]).map { attribute(object, $0) ?? noValue } as CFArray
+            let attributes = keys as! [String]
+            value?.pointee = attributes.map { attribute(object, $0) ?? noValue } as CFArray
             return .success
         }
     }
@@ -273,6 +277,11 @@ enum Fixture {
             guard let editor = editors.first(where: { CFEqual($0.field, object) }), let replacement = value as? String,
                   key as String == kAXSelectedTextAttribute else { return .invalidUIElement }
             writes.append("AXSelectedText \(editor.label) \(editor.selection) \(replacement)")
+            if let deferSelectedText {
+                deferSelectedText(editor, replacement)
+                return .cannotComplete
+            }
+            if selectedTextDoesNotWrite { return .success }
             editor.selectedTextWrite(replacement)
             return loseWriteAcknowledgment ? .cannotComplete : .success
         }
@@ -283,6 +292,10 @@ enum Fixture {
             guard CFEqual(object, paste), action as String == kAXPressAction,
                   let replacement = board.string(forType: .string), let current else { return .illegalArgument }
             writes.append("paste \(current.label) \(current.selection) \(replacement)")
+            if let deferPaste {
+                deferPaste()
+                return .cannotComplete
+            }
             current.selectedTextWrite(replacement)
             return .success
         }
@@ -334,6 +347,9 @@ final class Trial {
         Fixture.rangeRejection = false
         Fixture.exposesWholeFieldStyle = true
         Fixture.deferRangeBody = nil
+        Fixture.deferSelectedText = nil
+        Fixture.deferPaste = nil
+        Fixture.selectedTextDoesNotWrite = false
         Fixture.secure = false
         Fixture.board.clearContents()
         Fixture.board.setString("fixture clipboard", forType: .string)
@@ -345,7 +361,8 @@ final class Trial {
     }
 
     func seed() {
-        Fixture.pointer = CGPoint(x: 12 + a.correctionRange.location * 12, y: 22)
+        let liveCorrection = (a.view.string as NSString).range(of: "留成")
+        Fixture.pointer = CGPoint(x: 12 + (liveCorrection.location == NSNotFound ? a.correctionRange.location : liveCorrection.location) * 12, y: 22)
         let host = ProofreadHost(app: .current, field: a.field, window: a.window, page: a.page,
                                  document: a.document, scope: Fixture.scope)
         controller.seedInPlaceOracle(host, text: a.view.string, caret: a.selection)
@@ -427,6 +444,7 @@ final class Trial {
         check(Fixture.requests.isEmpty, "submitted a host selection request or overwrote the field")
         check(Fixture.writes.count == writes, "expected \(writes) dispatched writes, got \(Fixture.writes.count)")
         let result: [String: Any] = ["case": label, "passed": errors.isEmpty, "errors": errors, "requests": Fixture.requests,
+                                     "risk_control": label.hasPrefix("negative-control-"),
                                      "writes": Fixture.writes, "gestures": gestures, "mark_orders": Fixture.markOrders,
                                      "labels": Fixture.labels, "text": a.body.string, "cursor": [a.selection.location, a.selection.length],
                                      "status": controller.status, "browser_navigation": Fixture.navigationCount]
@@ -616,15 +634,15 @@ struct Oracle {
             let offSelection = InstructionInsertionTarget.capture(in: .current, anchor: Editor.target, matching: "留成")
             t.check(offSelection != nil && offSelection?.canReplace == false, "off-selection anchor armed ordinary R")
             let denied = await offSelection?.write(.replace, text: "办理流程", isValid: { true })
-            t.check(denied == L10n.text(ResultWriteAction.selectFirst) && t.a.selection == t.a.end && t.a.body == t.a.original,
+            t.check(denied?.message == L10n.text(ResultWriteAction.selectFirst) && t.a.selection == t.a.end && t.a.body == t.a.original,
                     "ordinary R had no explicit selection or moved the cursor")
             t.select(Editor.target)
             let expected = t.a.expected(Editor.target, "办理流程")
             guard let inPlace = InstructionInsertionTarget.capture(in: .current, anchor: Editor.target, matching: "留成") else {
                 t.check(false, "ordinary R could not capture explicit user selection"); return
             }
-            let error = await inPlace.write(.replace, text: "办理流程", isValid: { true })
-            t.check(error == nil && t.a.body == expected && t.a.selection == NSRange(location: 6, length: 0), "ordinary R did not paste into the saved selection")
+            let outcome = await inPlace.write(.replace, text: "办理流程", isValid: { true })
+            t.check(outcome.message == nil && t.a.body == expected && t.a.selection == NSRange(location: 6, length: 0), "ordinary R did not paste into the saved selection")
         }
         await run("document-identity-changed") { t in
             t.seed()
@@ -689,102 +707,40 @@ struct Oracle {
             await t.settle()
             t.check(t.a.body == expected && t.a.selection == NSRange(location: 6, length: 0), "acknowledgment loss caused duplicate edit")
         }
-        await run("native-range-tab-preserves-caret-and-exact-product-undo", text: "😀" + Editor.text, writes: 2) { t in
+        await run("advertised-range-never-arms-tab-replace-or-card") { t in
             Fixture.advertisesRange = true
             t.seed()
-            let expected = t.a.expected(t.a.correctionRange, "办理流程")
-            t.check(Fixture.labels.contains(where: { $0.contains("Replace in place with Tab") }), "native range card did not advertise Tab")
-            t.check(t.press(48, repeatKey: true) == [true, true, true], "available native range Tab did not consume a single gesture")
+            t.check(Fixture.labels.contains(where: { $0.contains("Select the marked original") }), "card omitted the explicit-selection instruction")
+            _ = t.press(15, flags: command, deliverNative: false)
             await t.settle()
-            t.check(t.a.body == expected && t.a.selection == t.a.end, "UTF-16 range, styles or shifted caret differs")
-            t.check(t.controller.status == "Correction verified.", "range correction not verified")
-            t.button("Undo correction")
+            t.button("Replace marked text")
             await t.settle()
-            t.check(t.a.body == t.a.original && t.a.selection == t.a.end && t.controller.status == "Undo verified.",
-                    "exact inverse range failed to preserve the original caret or attributed text")
+            t.check(Fixture.writes.isEmpty && t.a.body == t.a.original, "caret R or card dispatched an absolute range")
+            t.check(t.press(48, repeatKey: true, deliverNative: false) == [false, false, false], "advertisement armed native Tab at the caret")
         }
-        await run("native-range-delayed-value-notification", writes: 1) { t in
+        await run("advertised-range-retains-explicit-selection-and-card-undo", writes: 2) { t in
             Fixture.advertisesRange = true
-            Fixture.loseWriteAcknowledgment = true
-            Fixture.deferRangeBody = { [weak controller = t.controller] editor, span, text in
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 12_000_000)
-                    editor.replaceInPlace(span, with: text)
-                    controller?.handleOracleAX(editor.field, kAXValueChangedNotification)
-                }
-            }
-            t.seed()
-            let expected = t.a.expected(t.a.correctionRange, "办理流程")
-            t.check(t.press(15, flags: command) == [true, true], "R did not route the native range operation")
-            await t.settle()
-            t.check(t.a.body == expected && t.a.selection == t.a.end && t.controller.status == "Correction verified.",
-                    "range readback did not verify the host notification")
-        }
-        await run("background-range-advertisement-is-ineligible") { t in
-            Fixture.advertisesRange = true
-            t.seed()
-            Fixture.appIsActive = false
-            t.check(t.press(48) == [false, false], "inactive host passed range dispatch because it advertised the operation")
-            t.check(t.a.view.string == Editor.text + "\t" && t.a.selection == t.a.end, "native Tab did not reach the unchanged caret")
-            t.preservedPrefix()
-        }
-        await run("advertised-range-acknowledged-without-effect", writes: 1) { t in
-            Fixture.advertisesRange = true
-            Fixture.rangeDoesNotWrite = true
-            t.seed()
-            t.check(t.press(48, repeatKey: true) == [true, true, true], "the original press leaked to the host after dispatch")
-            await t.settle()
-            t.check(t.a.body == t.a.original && t.a.selection == t.a.end && t.controller.status.contains("could not be verified"),
-                    "false-positive range acknowledgment was treated as verified")
-        }
-        await run("range-rejected-does-not-fall-back-or-resend", writes: 1) { t in
-            Fixture.advertisesRange = true
-            Fixture.rangeRejection = true
-            t.seed()
-            t.check(t.press(48, repeatKey: true) == [true, true, true], "rejected range request leaked the attempted press")
-            await t.settle()
-            t.check(t.a.body == t.a.original && t.a.selection == t.a.end && t.controller.status.contains("could not be verified"),
-                    "range rejection changed text, caret or success status")
-        }
-        await run("missing-full-style-proof-keeps-selected-fallback", writes: 1) { t in
-            Fixture.advertisesRange = true
-            Fixture.exposesWholeFieldStyle = false
-            t.seed()
-            t.check(Fixture.labels.contains(where: { $0.contains("then press Tab or") }), "selected fallback is missing from the card")
-            t.check(t.press(48, deliverNative: false) == [false, false], "unverified full style armed a range write")
             t.seed()
             t.select(Editor.target)
-            let expected = t.a.expected(Editor.target, "办理流程")
-            t.check(t.press(48) == [true, true], "exact selected fallback was unavailable")
+            t.check(t.press(48) == [true, true], "explicitly selected Tab no longer works")
             await t.settle()
-            t.check(Fixture.writes.first?.hasPrefix("AXSelectedText") == true && t.a.body == expected,
-                    "fallback did not preserve its exact scope and formatting")
+            t.button("Undo correction")
+            t.check(Fixture.writes.count == 1, "undo at the caret dispatched an absolute range")
+            t.select(Editor.corrected)
+            t.button("Undo correction")
+            await t.settle()
+            t.check(t.a.body == t.a.original && t.controller.status == "Undo verified.", "one selected card undo failed to restore the rich source")
         }
         await run("unverified-os-with-advertised-range-uses-selection", writes: 1) { t in
             Fixture.advertisesRange = true
             Fixture.osVersion = OperatingSystemVersion(majorVersion: 26, minorVersion: 5, patchVersion: 1)
             t.seed()
-            t.check(t.press(48, deliverNative: false) == [false, false], "unverified OS accepted the undisclosed range operation")
+            t.check(t.press(48, deliverNative: false) == [false, false], "unverified OS accepted the undocumented range operation")
             t.seed()
             t.select(Editor.target)
             t.check(t.press(48) == [true, true], "selected-text fallback did not accept the exact selection")
             await t.settle()
             t.check(Fixture.writes.first?.hasPrefix("AXSelectedText") == true && t.a.view.string.contains("办理流程"), "fallback used wrong route")
-        }
-        await run("range-timeout-late-write-is-never-resent", writes: 1) { t in
-            Fixture.advertisesRange = true
-            Fixture.loseWriteAcknowledgment = true
-            var delayed: (() -> Void)?
-            Fixture.deferRangeBody = { editor, span, text in delayed = { editor.replaceInPlace(span, with: text) } }
-            t.seed()
-            let expected = t.a.expected(t.a.correctionRange, "办理流程")
-            t.check(t.press(48, repeatKey: true) == [true, true, true], "uncertain request retried or let the same Tab through")
-            await t.settle()
-            t.check(t.a.body == t.a.original && t.controller.status.contains("could not be verified"), "unobserved range was marked successful")
-            delayed?()
-            t.check(t.a.body == expected && t.a.selection == t.a.end, "late response selected source text or changed unexpected text")
-            t.check(t.press(7, typedText: "x") == [false, false] && t.a.view.string == expected.string + "x",
-                    "ordinary input after a late response went into the target word")
         }
         await run("advertised-range-cannot-cross-targets") { t in
             Fixture.advertisesRange = true
@@ -792,6 +748,138 @@ struct Oracle {
             t.check(t.press(48, host: t.c) == [false, false], "advertised range wrote to another window")
             t.check(t.a.body == t.a.original && t.c.view.string == Editor.text + "\t" && t.c.selection == t.c.end,
                     "source changed or native input did not remain in the other window")
+        }
+        await run("selected-result-retains-binding-for-native-caret", web: true, text: "😀" + Editor.text, writes: 1) { t in
+            let span = t.a.correctionRange
+            t.select(span)
+            guard let target = InstructionInsertionTarget.capture(in: .current) else {
+                t.check(false, "selected writing target could not be captured"); return
+            }
+            let selected = await target.write(.insert, text: "新", isValid: { true })
+            if case .needsSelectionEnd = selected {} else { t.check(false, "selection was not offered a caret fallback") }
+            t.check(Fixture.writes.isEmpty && t.a.body == t.a.original && t.a.selection == span,
+                    "selected I dispatched or changed the editor")
+            let end = NSRange(location: NSMaxRange(span), length: 0)
+            t.select(end)
+            let inserted = await target.write(.insert, text: "新", isValid: { true })
+            let prefix = NSRange(location: 0, length: end.location)
+            let suffix = NSRange(location: end.location, length: t.a.original.length - end.location)
+            let expected = (t.a.original.string as NSString).replacingCharacters(in: end, with: "新")
+            let body = t.a.body
+            t.check(inserted.message == nil && body.string == expected, "caret fallback outcome: \(inserted.message ?? body.string)")
+            if body.length == t.a.original.length + 1 {
+                t.check(body.attributedSubstring(from: prefix) == t.a.original.attributedSubstring(from: prefix) &&
+                    body.attributedSubstring(from: NSRange(location: suffix.location + 1, length: suffix.length)) ==
+                    t.a.original.attributedSubstring(from: suffix), "existing selections or suffix lost their style")
+            }
+            t.check(t.a.history.canUndo, "caret insertion did not register native Undo")
+            if t.a.history.canUndo { t.a.history.undo() }
+            t.check(t.a.body == t.a.original, "one native Undo did not restore the formatted source")
+        }
+        await run("selected-result-denies-wrong-caret-composition-and-foreign-field") { t in
+            Fixture.advertisesRange = true
+            t.select(Editor.target)
+            guard let target = InstructionInsertionTarget.capture(in: .current) else {
+                t.check(false, "selection was not captured"); return
+            }
+            let end = NSRange(location: NSMaxRange(Editor.target), length: 0)
+            t.select(NSRange(location: Editor.target.location, length: 0))
+            let wrongCaret = await target.write(.insert, text: "新", isValid: { true })
+            t.check(wrongCaret.message?.contains("changed") == true, "wrong caret accepted")
+            t.select(end, in: t.b)
+            let wrongField = await target.write(.insert, text: "新", isValid: { true })
+            t.check(wrongField.message?.contains("changed") == true && t.b.body == t.b.original, "foreign field accepted")
+            t.select(end)
+            Fixture.inputSource = .chineseIME
+            Fixture.candidate = nil
+            let composing = await target.write(.insert, text: "新", isValid: { true })
+            t.check(composing.message?.contains("changed") == true, "unknown candidate window permitted a write")
+            let expired = await target.write(.insert, text: "新", isValid: { false })
+            t.check(expired.message?.contains("canceled") == true && t.a.body == t.a.original, "expired result dispatched")
+        }
+        await run("selected-result-denies-changed-body-and-replacement-after-collapse") { t in
+            t.select(Editor.target)
+            guard let target = InstructionInsertionTarget.capture(in: .current) else {
+                t.check(false, "selection was not captured"); return
+            }
+            let end = NSRange(location: NSMaxRange(Editor.target), length: 0)
+            t.select(end)
+            let replace = await target.write(.replace, text: "新", isValid: { true })
+            t.check(replace.message?.contains("changed") == true, "R accepted a collapsed selection")
+            t.a.view.insertText("。", replacementRange: t.a.end)
+            t.select(end)
+            let changed = await target.write(.insert, text: "新", isValid: { true })
+            t.check(changed.message?.contains("changed") == true && t.a.body.string == Editor.text + "。", "changed text was treated as original")
+        }
+        for change in ["prefix-before-readback", "prefix-after-timeout", "same-length-replacement", "focus-loss"] {
+            await run("no-range-dispatch-\(change)") { t in
+                Fixture.advertisesRange = true
+                Fixture.loseWriteAcknowledgment = true
+                var delayed: (() -> Void)?
+                Fixture.deferRangeBody = { editor, span, text in delayed = { editor.replaceInPlace(span, with: text) } }
+                t.seed()
+                t.check(t.press(48, repeatKey: true, deliverNative: false) == [false, false, false], "caret Tab was intercepted")
+                t.check(!t.controller.oracleApplying && delayed == nil, "absolute request was queued before host input")
+                if change == "prefix-after-timeout" { await t.settle() }
+                if change == "focus-loss" {
+                    t.select(t.c.end, in: t.c)
+                    t.check(t.press(48, host: t.c) == [false, false] && t.c.body.string == Editor.text + "\t", "new window missed native Tab")
+                } else if change == "same-length-replacement" {
+                    t.select(Editor.target)
+                    _ = t.press(7, typedText: "新词")
+                } else {
+                    t.select(NSRange(location: 0, length: 0))
+                    _ = t.press(7, typedText: "x")
+                }
+                delayed?()
+                let expected = change == "focus-loss" ? Editor.text : change == "same-length-replacement"
+                    ? "审批新词需要重新确认。" : "x" + Editor.text
+                t.check(t.a.body.string == expected && delayed == nil, "unexpected edit after the denied range gesture")
+            }
+        }
+        await run("negative-control-late-selected-text-uses-host-selection", writes: 1) { t in
+            t.seed()
+            t.select(Editor.target)
+            var delayed: (() -> Void)?
+            Fixture.deferSelectedText = { editor, value in delayed = { editor.selectedTextWrite(value) } }
+            t.check(t.press(48, repeatKey: true) == [true, true, true], "explicit selected write was not sent")
+            await t.settle()
+            t.check(t.a.body == t.a.original && t.controller.status.contains("could not be verified"), "late receipt was misreported")
+            let changedSelection = NSRange(location: 0, length: 2)
+            t.select(changedSelection)
+            delayed?()
+            t.check(t.a.body.string == "办理流程留成需要重新确认。", "control did not reproduce late selection-relative overwrite")
+        }
+        await run("foreground-selected-ack-without-write", writes: 1) { t in
+            Fixture.selectedTextDoesNotWrite = true
+            t.seed()
+            t.select(Editor.target)
+            t.check(t.press(48, repeatKey: true) == [true, true, true], "explicit Tab did not complete as a single gesture")
+            await t.settle()
+            t.check(t.a.body == t.a.original && t.a.selection == Editor.target &&
+                t.controller.status.contains("could not be verified"), "an unchanged foreground editor was reported as written")
+            t.select(t.a.end)
+            t.check(t.press(7, typedText: "x") == [false, false] && t.a.body.string == Editor.text + "x", "typing after a false receipt targeted a product selection")
+            t.preservedPrefix()
+        }
+        await run("negative-control-late-menu-paste-resolves-new-focus", web: true, writes: 1) { t in
+            t.select(Editor.target)
+            guard let target = InstructionInsertionTarget.capture(in: .current) else {
+                t.check(false, "could not bind the selected fallback control"); return
+            }
+            var delayed: (() -> Void)?
+            Fixture.deferPaste = {
+                delayed = {
+                    if let value = Fixture.board.string(forType: .string) { Fixture.current.selectedTextWrite(value) }
+                }
+            }
+            let result = await target.write(.replace, text: "新", isValid: { true })
+            t.check(result.message?.contains("verify") == true && Fixture.board.string(forType: .string) == "fixture clipboard",
+                    "menu timeout was reported as success or baseless rejection")
+            t.select(Editor.target, in: t.c)
+            delayed?()
+            t.check(t.a.body == t.a.original && t.c.body.string == "审批fixture clipboard需要重新确认。",
+                    "control did not reproduce late menu resolution and clipboard restoration race")
         }
         exit(passed ? 0 : 1)
     }

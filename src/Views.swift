@@ -655,13 +655,21 @@ struct PanelView: View {
     }
 
     private func resultWriteButton(_ intent: ResultWriteAction) -> some View {
-        Button {
+        let target = engine.outputWriteTarget
+        let help: String
+        if intent == .replace && target?.canReplace == false {
+            help = L10n.text(ResultWriteAction.selectFirst)
+        } else if intent == .insert && target?.originallySelected == true {
+            help = L10n.format(ResultWriteAction.selectionEndHelp, intent.hint)
+        } else {
+            help = intent.labeledHint
+        }
+        return Button {
             engine.performResultKey(intent)
         } label: {
             Text(verbatim: "\(intent.title)  \(intent.rawValue.uppercased()) / \(intent.hint)")
         }
-        .help(intent == .replace && engine.outputWriteTarget?.canReplace == false
-              ? L10n.text(ResultWriteAction.selectFirst) : intent.labeledHint)
+        .help(help)
         .controlSize(.small)
         .disabled(!engine.canInsertOutput)
     }

@@ -28,7 +28,7 @@ run_suite() {
 }
 
 MODEL_SOURCES=(src/ProofreadModel{Store,Sources,Transfer,Delivery}.swift)
-SUITES=(proofread-status-tests proofread-inline-tests proofread-tests selai-tests slashgroup-tests template-tests urltitle-tests writeback-tests template-runner-tests chat-tests library-tests product-tests update-tests)
+SUITES=(proofread-status-tests proofread-inline-tests proofread-tests selai-tests slashgroup-tests template-tests urltitle-tests writeback-tests in-place-writeback template-runner-tests chat-tests library-tests product-tests update-tests)
 if [ "$#" -gt 0 ]; then SUITES=("$@"); fi
 for suite in "${SUITES[@]}"; do
   case "$suite" in
@@ -44,6 +44,9 @@ for suite in "${SUITES[@]}"; do
       run_suite "$suite" "tests/$suite/main.swift" src/SelectionAI.swift src/SelectionToolsView.swift src/Proofread*.swift src/LiveProofread.swift "${COMMON_SOURCES[@]}" ;;
     writeback-host-fixtures)
       run_suite "$suite" -parse-as-library tests/writeback-host-fixtures.swift "${COMMON_SOURCES[@]}" ;;
+    in-place-writeback)
+      echo "==> $suite"
+      python3 -B tests/in-place-writeback/run.py "$OUT/in-place-writeback" ;;
     slashgroup-tests|template-tests|urltitle-tests|template-runner-tests|chat-tests)
       run_suite "$suite" "tests/$suite/main.swift" "${COMMON_SOURCES[@]}" ;;
     library-tests)

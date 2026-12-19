@@ -3,11 +3,11 @@
 **Apple Silicon，macOS 13 及以上。** 实时校对默认关闭。设置路径为「斜杠与文本扩展 → 本地中文校对（预览）」。开启后可选「所有可用应用」或「指定应用」。从 v2.16.3 升级时，未保存过指定应用名单的设置使用全局范围，已保存的名单继续生效。暂停、应用隐私规则、安全输入和浏览器地址栏规则仍生效。选中最多 160 个字符，可在菜单栏或选区写作工具中主动运行本地校对。
 
 - 正文变化可来自按键、粘贴、听写或宿主程序。实时校对等待宿主提供可核实的上屏状态。正在组词或宿主无法提供组词状态时会暂停。受保护字段、搜索框和浏览器地址栏保留原生行为。无法定位原词时可使用边缘提示，无法核实样式、版本或写回位置时可复制修正句。
-- 悬停红线可查看单条建议，`⌃⇧⌘P` 打开全部建议。列表有多条时，按 `⌃⇧⌘` 加对应行的主键区数字 `1`、`2` 或 `3`，看到「已选」后再按 `⌃⇧⌘I` 在原光标插入建议文字，或按 `⌃⇧⌘R` 替换标记的原文。文本编辑的悬停卡显示 Tab 时，Tab 也可替换。浏览器保留原生 Tab。替换保留校对卡片的已核验撤销，插入使用宿主撤销。字段能力不足时可复制修正后的句子。
+- 悬停红线可查看单条建议，`⌃⇧⌘P` 打开全部建议。列表有多条时，按 `⌃⇧⌘` 加对应行的主键区数字 `1`、`2` 或 `3`，看到「已选」后再按 `⌃⇧⌘I` 在原光标插入建议文字，或按 `⌃⇧⌘R` 替换标记的原文。在文本编辑精确选中标记原文后，悬停卡提示的 Tab 也可用于替换。保存的改法会作为建议出现。浏览器保留原生 Tab。替换保留校对卡片的已核验撤销，插入使用宿主撤销。字段能力不足时可复制修正后的句子。
 - 点击编辑器边缘图标或从菜单栏选择「检查当前应用」，可查看等待上屏、实际检查版本、时间、被检查的句子范围及建议数。窗口边缘没有安全空间时使用菜单栏。「检查当前句」可尝试重新核验光标处的句子。撤销适用于仍可核验的原字段和版本。
 - 快检在本机使用领域 MacBERT 和中文 BERT 的 Core ML FP16 权重。断网可校对包括天气记录在内的文字，天气实况等事实需要另行核实。内存紧张时使用单模型排序或暂停。聊天使用的模型配置与此功能独立。
 - 可选复核默认关闭。需要本机安装的 Ollama 和已核验的 `qwen3.5:9b` 权重。应用验证签名、模型清单和各层摘要，在独立的回环实例运行；超时、缺少权重或资源不足时保留快检。Ollama 和复核权重由用户自行安装。
-- 接受、明确误报和撤销分别记录在本机。可保护专名、保存仅对指定应用生效的自动改法、撤销阈值更新。一般反馈使用带本机密钥的摘要；明确保存学习样例时会保留原文与期望改稿。
+- 接受、明确误报和撤销分别记录在本机。可保护专名、保存仅对指定应用显示的改法、撤销阈值更新。一般反馈使用带本机密钥的摘要；明确保存学习样例时会保留原文与期望改稿。
 - v2.16.2 的历史固定评测首选改对 194/300、正确句提示 7/300。v2.16.3 的历史宿主验收有 31 次确切上屏，其中 30 次在各自试验时限内出现红线。
 
 ## 模型安装与迁移
@@ -24,7 +24,7 @@
 Refine requires Apple Silicon and macOS 13 or later. It starts off. Enable **Local Chinese Proofreading (Preview)** in **Settings → Commands & Expansion**. Choose all eligible apps or a list of selected apps. Upgrading from v2.16.3 preserves a saved app list. If you never saved a list, enabling Refine uses the global scope. Pause and app privacy settings still apply.
 
 - Type, commit an IME candidate, paste, dictate, or expand text in an editor where NotesCopilot can verify the committed text. Refine waits during composition and reports when the host cannot expose enough information to check. Secure and sensitive fields, search boxes, and browser address bars are skipped. Use the icon beside the editor or **Check Current App** in the menu bar to see the current state, check version, time, and verified sentence ranges. **Check Current Sentence** can retry a check at the caret. A zero-suggestion result applies to the listed sentences.
-- Hover over an underline to see one suggestion, or press `⌃⇧⌘P` to see the whole list. With several suggestions, hold `⌃⇧⌘` and press the row’s number key `1`, `2` or `3` on the number row. When it shows **Selected**, press `⌃⇧⌘I` to insert its text at the original caret or `⌃⇧⌘R` to replace the marked text. In TextEdit, Tab also replaces when the hover card shows it. Browsers keep native Tab behavior. Use **Copy corrected sentence** when the editor cannot support a verified write. For manual proofreading, select up to 160 characters and use **Proofread Selected Text Locally (Preview)**.
+- Hover over an underline to see one suggestion, or press `⌃⇧⌘P` to see the whole list. With several suggestions, hold `⌃⇧⌘` and press the row’s number key `1`, `2` or `3` on the number row. When it shows **Selected**, press `⌃⇧⌘I` to insert its text at the original caret or `⌃⇧⌘R` to replace the marked text. In TextEdit, select the exact marked text before pressing Tab as shown on the hover card. Saved corrections appear as suggestions. Browsers keep native Tab behavior. Use **Copy corrected sentence** when the editor cannot support a verified write. For manual proofreading, select up to 160 characters and use **Proofread Selected Text Locally (Preview)**.
 - The slim app checks for a local copy before fetching any missing model files. It shows download progress, file verification, and engine loading separately. The verified model runs offline. If preparation fails, retry in settings or use **Import Local Model…** with the standalone TAR, an original v2.16.2 or v2.16.3 DMG, an older app bundle, or a `ProofreadModel` folder. Optional Qwen review requires separately installed and verified local Ollama and Qwen3.5 9B weights.
 - The in-app updater preserves the embedded model from v2.16.2 or v2.16.3 before the old bundle is removed. Before a manual replacement, keep a copy of the old app, original DMG, or standalone TAR for offline migration. Keep the verified models in `~/Library/Application Support/NotesCopilot/ProofreadingModels` when replacing or restoring the app.
 
