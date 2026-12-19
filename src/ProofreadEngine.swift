@@ -49,7 +49,7 @@ enum ProofreadTrace {
     }
 }
 
-struct ProofreadEdit: Equatable {
+struct ProofreadEdit: Equatable, Codable, Sendable {
     let old: String
     let new: String
     let range: NSRange       // Within the sentence, in UTF-16.
@@ -228,9 +228,18 @@ actor LocalProofreader {
     }
     private struct Pack {
         let directory: URL
+        let digest: String
+        let stamps: [String: ProofreadModelFile.Stamp]
+        let revision = UUID()
         let model: MLModel
         let tokenizer: ProofreadTokenizer
         let context: Context?
+
+        func filesAreCurrent() -> Bool {
+            stamps.allSatisfy { path, stamp in
+                (try? ProofreadModelFile.Stamp(ProofreadModelFile.openRead(path, in: directory))) == stamp
+            }
+        }
     }
     private var loaded: Pack?
     private var maskedModel: MLModel?
@@ -253,13 +262,18 @@ actor LocalProofreader {
         return try MLModel(contentsOf: url, configuration: configuration)
     }
 
-    private func verify(_ files: [String: String], in pack: URL) throws {
+    private func verify(_ files: [String: String], in pack: URL) throws -> [String: ProofreadModelFile.Stamp] {
+        var stamps: [String: ProofreadModelFile.Stamp] = [:]
         for (path, hash) in files {
             try Task.checkCancellation()
-            guard try ProofreadModelFile.digest(ProofreadModelFile.openRead(path, in: pack)) == hash else {
+            let file = try ProofreadModelFile.openRead(path, in: pack)
+            let stamp = try ProofreadModelFile.Stamp(file)
+            guard try ProofreadModelFile.digest(file) == hash, try ProofreadModelFile.Stamp(file) == stamp else {
                 throw ProofreadFailure.mismatch
             }
+            stamps[path] = stamp
         }
+        return stamps
     }
 
     private func resolve() async throws -> Pack {
@@ -284,13 +298,15 @@ actor LocalProofreader {
     private func load(_ pack: URL, digest: String) throws -> Pack {
         ProofreadTrace.record("model-load", "verification-started")
         let source = try ProofreadModelFile.openRead("manifest.json", in: pack)
+        let manifestStamp = try ProofreadModelFile.Stamp(source)
         guard try ProofreadModelFile.digest(source) == digest else { throw ProofreadFailure.mismatch }
         try source.seek(toOffset: 0)
         let manifest = try JSONDecoder().decode(Manifest.self, from: source.readToEnd() ?? Data())
         let contextual = manifest.revision == Self.revision
         guard contextual || manifest.revision == Self.baseRevision,
               manifest.files["vocab.txt"] == "45bbac6b341c319adc98a532532882e91a9cefc0329aa57bac9ae761c27b291c" else { throw ProofreadFailure.mismatch }
-        try verify(manifest.files, in: pack)
+        var stamps = try verify(manifest.files, in: pack)
+        stamps["manifest.json"] = manifestStamp
         ProofreadTrace.record("model-load", "verification-finished files=\(manifest.files.count)")
         let tokenizer = try ProofreadTokenizer(String(contentsOf: pack.appendingPathComponent("vocab.txt"), encoding: .utf8))
         ProofreadTrace.record("model-load", "direct-started")
@@ -310,7 +326,8 @@ actor LocalProofreader {
                                   maskedFiles: manifest.files.filter { $0.key.hasPrefix("ContextMLM.mlmodelc/") })
             ProofreadTrace.record("model-load", "context-finished")
         } else { context = nil }
-        let verified = Pack(directory: pack, model: model, tokenizer: tokenizer, context: context)
+        let verified = Pack(directory: pack, digest: digest, stamps: stamps, model: model, tokenizer: tokenizer, context: context)
+        guard verified.filesAreCurrent() else { throw ProofreadFailure.mismatch }
         loaded = verified
         ProofreadTrace.record("model-cache", "pack-ready mode=\(pressure)")
         return verified
@@ -323,7 +340,7 @@ actor LocalProofreader {
         // data and verify the reopened files against the retained manifest hashes.
         if reverify {
             ProofreadTrace.record("model-load", "masked-verification-started")
-            try verify(context.maskedFiles, in: pack)
+            _ = try verify(context.maskedFiles, in: pack)
             ProofreadTrace.record("model-load", "masked-verification-finished files=\(context.maskedFiles.count)")
         }
         ProofreadTrace.record("model-load", "masked-started")
@@ -356,14 +373,48 @@ actor LocalProofreader {
         }
     }
 
-    func candidates(_ sentence: String, usage: Usage = .explicit) async throws -> [ProofreadEdit] {
-        guard pressure != .critical else { throw ProofreadFailure.memoryPressure }
-        guard (1...160).contains(sentence.count), sentence.utf16.count <= 640 else { throw ProofreadFailure.tooLong }
+    func candidates(_ sentence: String, usage: Usage = .explicit,
+                    isCurrent: @Sendable () -> Bool = { true }) async throws -> [ProofreadEdit] {
+        try checkInput(sentence)
         try Task.checkCancellation()
+        guard isCurrent() else { throw CancellationError() }
         let previouslyLoaded = loaded != nil
         ProofreadTrace.record("model-request", "started cached=\(previouslyLoaded) mode=\(pressure) length=\(sentence.utf16.count)")
         let pack = try await resolve()
         try Task.checkCancellation()
+        guard isCurrent() else { throw CancellationError() }
+        return try predict(sentence, usage: usage, pack: pack, previouslyLoaded: previouslyLoaded)
+    }
+
+    func cachedChromeRevision() -> UUID? {
+        guard let loaded else { return nil }
+        guard loaded.filesAreCurrent() else { unload(reason: "installed-pack-changed"); return nil }
+        return pressure == .normal ? loaded.revision : nil
+    }
+
+    /// A browser request can reuse an already verified pack from the installed
+    /// location. This path never calls delivery, loads a pack or downloads one.
+    func residentChromeCandidates(_ sentence: String, usage: Usage, directory: URL, digest: String,
+                                  cached: UUID?, isCurrent: @Sendable () -> Bool) throws -> (revision: UUID, edits: [ProofreadEdit]?)? {
+        guard pressure == .normal else { throw ProofreadFailure.memoryPressure }
+        guard let pack = loaded, pack.directory == directory, pack.digest == digest,
+              cachedChromeRevision() != nil, pack.context?.maskedFiles.isEmpty != false || maskedModel != nil else { return nil }
+        try checkInput(sentence)
+        try Task.checkCancellation()
+        guard isCurrent() else { throw CancellationError() }
+        if cached == pack.revision { return (pack.revision, nil) }
+        ProofreadTrace.record("model-request", "started cached=true mode=normal length=\(sentence.utf16.count) chrome-resident=true")
+        let result = try predict(sentence, usage: usage, pack: pack, previouslyLoaded: true)
+        guard cachedChromeRevision() == pack.revision, isCurrent() else { throw CancellationError() }
+        return (pack.revision, result)
+    }
+
+    private func checkInput(_ sentence: String) throws {
+        guard pressure != .critical else { throw ProofreadFailure.memoryPressure }
+        guard (1...160).contains(sentence.count), sentence.utf16.count <= 640 else { throw ProofreadFailure.tooLong }
+    }
+
+    private func predict(_ sentence: String, usage: Usage, pack: Pack, previouslyLoaded: Bool) throws -> [ProofreadEdit] {
         let preliminary: [ProofreadEdit]
         if let context = pack.context {
             let direct = pressure == .warning ? context.directRanker : nil

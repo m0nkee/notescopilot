@@ -30,6 +30,7 @@ final class ChromeFieldDesktopSession {
 
     private init(_ open: ChromeFieldDesktopMessage, engine: LocalProofreader,
                  chrome: NSRunningApplication?, harness: Harness?, safari: Bool,
+                 completion: SelectionAIRequest.Completion?,
                  ownsLease: @escaping () -> Bool, transmit: @escaping (ChromeFieldDesktopMessage) -> Bool,
                  didFinish: @escaping () -> Void) {
         self.open = open
@@ -43,7 +44,7 @@ final class ChromeFieldDesktopSession {
         if open.workflow == .writing {
             request = SelectionAIRequest()
         } else {
-            let completion: SelectionAIRequest.Completion = harness?.completion ?? { _, text in
+            let completion: SelectionAIRequest.Completion = harness?.completion ?? completion ?? { _, text in
                 try await ChromeFieldNativeHost.desktopResult(text, engine: engine)
             }
             request = SelectionAIRequest(complete: completion)
@@ -53,7 +54,8 @@ final class ChromeFieldDesktopSession {
     }
 
     static func run(_ open: ChromeFieldDesktopMessage, channel: ChromeFieldChannel,
-                    engine: LocalProofreader, harness: Harness?, ownsLease: @escaping () -> Bool) -> Int32 {
+                    engine: LocalProofreader, harness: Harness?, completion: SelectionAIRequest.Completion? = nil,
+                    ownsLease: @escaping () -> Bool) -> Int32 {
         guard open.id.count == 36, UUID(uuidString: open.id) != nil, let selected = open.selected,
               let text = open.text, let workflow = open.workflow, workflow.accepts(text, selected: selected) else { return 2 }
         let chrome = NSRunningApplication(processIdentifier: getppid())
@@ -65,7 +67,7 @@ final class ChromeFieldDesktopSession {
         let app = NSApplication.shared
         app.setActivationPolicy(harness == nil ? .accessory : .prohibited)
         let session = Self(open, engine: engine, chrome: chrome, harness: harness, safari: false,
-                           ownsLease: ownsLease, transmit: { message in
+                           completion: completion, ownsLease: ownsLease, transmit: { message in
             do { try channel.send(message); return true } catch { return false }
         }, didFinish: Self.stopAccessory)
         DispatchQueue.main.async { session.start(channel: channel) }
@@ -79,7 +81,7 @@ final class ChromeFieldDesktopSession {
                               transmit: @escaping (ChromeFieldDesktopMessage) -> Bool,
                               didFinish: @escaping () -> Void) -> ChromeFieldDesktopSession {
         Self(open, engine: engine, chrome: browser, harness: harness, safari: true,
-             ownsLease: ownsLease, transmit: transmit, didFinish: didFinish)
+             completion: nil, ownsLease: ownsLease, transmit: transmit, didFinish: didFinish)
     }
 
     func begin() {

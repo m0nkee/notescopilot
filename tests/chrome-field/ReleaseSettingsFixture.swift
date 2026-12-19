@@ -3,7 +3,8 @@ import SwiftUI
 
 // The fixture drives the same settings view and registration code. Chrome always launches the product binary.
 enum ChromeFieldNativeHost {
-    static func runIfRequested(_ args: [String]) -> Int32? { fatalError("Fixture is not a native host") }
+    static func runIfRequested(_ args: [String], authorization: ChromeFieldRegistration.Authorization?,
+                               stillRegistered: @Sendable () -> Bool) -> Int32? { fatalError("Fixture is not a native host") }
 }
 
 @main

@@ -18,4 +18,4 @@ done
 swiftc -parse-as-library -D NC_APP -D NC_APP_TEST -sdk "$(xcrun --show-sdk-path)" \
   -module-cache-path "${TMPDIR:-/private/tmp}/notescopilot-swift-module-cache" \
   -o "$APP/Contents/MacOS/NotesCopilot" "$TEMP/AppDelegate.swift" "${SOURCES[@]}" tests/chrome-field/DesktopFixture.swift
-codesign --force --sign - "$APP"
+codesign --force --sign "${NC_CHROME_TEST_SIGN_IDENTITY:--}" "$APP"

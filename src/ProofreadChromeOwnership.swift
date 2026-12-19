@@ -8,6 +8,11 @@ struct ChromeFieldOwnership: Sendable {
         let id: UUID
         let expires: TimeInterval
         let revoked: Bool
+        var continuousExpires: TimeInterval? = nil
+
+        var isUnexpired: Bool {
+            expires > ChromeFieldOwnership.now && continuousExpires.map { $0 > ChromeFieldOwnership.continuousNow } != false
+        }
     }
 
     final class Lock: @unchecked Sendable {
@@ -22,6 +27,7 @@ struct ChromeFieldOwnership: Sendable {
     private let key: String
     static let duration: TimeInterval = 5
     static var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+    static var continuousNow: TimeInterval { Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1_000_000_000 }
 
     private static func processInfo(_ pid: pid_t) -> proc_bsdinfo? {
         var info = proc_bsdinfo()
@@ -48,6 +54,13 @@ struct ChromeFieldOwnership: Sendable {
             }
         }
         return nil
+    }
+
+    static func directChromeParent(of peer: pid_t) -> ChromeFieldOwnership? {
+        guard let process = processInfo(peer) else { return nil }
+        let parent = pid_t(process.pbi_ppid)
+        guard browserBundle(parent) == "com.google.Chrome" else { return nil }
+        return Self(pid: parent)
     }
 
     init?(pid: pid_t, directory: URL? = nil) {
@@ -103,17 +116,48 @@ struct ChromeFieldOwnership: Sendable {
         try JSONEncoder().encode(record).write(to: file("state"), options: .atomic)
     }
 
-    func current(_ id: UUID) -> Bool {
-        guard let record, record.id == id, !record.revoked, record.expires > Self.now else { return false }
+    func current(_ id: UUID, renewedAfter: TimeInterval = 0) -> Bool {
+        guard let record, record.id == id, !record.revoked, record.isUnexpired,
+              renewedAfter == 0 || record.continuousExpires.map({ $0 > renewedAfter + Self.duration }) == true else { return false }
         return browserRequestsControl
     }
 }
 
+/// A Chrome memo is valid only under the preferences and feedback files from
+/// its computation. This reads metadata, without opening anyone's feedback.
+struct ChromeFieldFeedbackRevision: Equatable, Sendable {
+    private let settings: [String]
+    private let files: [ProofreadModelFile.Stamp?]
+
+    init(defaults: UserDefaults = .standard, directory: URL? = nil) {
+        settings = [String(defaults.bool(forKey: ProofreadPreferences.enabled)),
+                    String(defaults.bool(forKey: ProofreadPreferences.review)),
+                    ProofreadPreferences.scope(defaults).rawValue, String(SelectionScope.isPaused(in: defaults)),
+                    SelectionScope.privacyMode(in: defaults).rawValue] +
+            [ProofreadPreferences.apps(defaults).joined(separator: "\n"),
+             SelectionScope.privacyApps(in: defaults).joined(separator: "\n")]
+        let root = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("NotesCopilot/Proofreading", isDirectory: true)
+        files = ["feedback.sqlite", "feedback.sqlite-wal", "feedback.sqlite-journal"].map { name in
+            (try? ProofreadModelFile.info(root.appendingPathComponent(name))).map(ProofreadModelFile.Stamp.init)
+        }
+    }
+}
+
+struct ChromeFieldResidentRevision: Codable, Equatable, Sendable {
+    let model: UUID
+    let runtime: UUID
+    let feedback: UUID
+}
+
 actor ChromeFieldBrowserLease {
     struct Analysis {
+        enum Revision: Equatable { case local(UUID), resident(ChromeFieldResidentRevision) }
         let text: String
         let live: Bool
         let edit: ProofreadEdit?
+        let revision: Revision
+        let feedback: ChromeFieldFeedbackRevision
     }
 
     private let ownership: ChromeFieldOwnership
@@ -121,6 +165,7 @@ actor ChromeFieldBrowserLease {
     private var editorLock: ChromeFieldOwnership.Lock?
     private var id: UUID?
     private var expires: TimeInterval = 0
+    private var continuousExpires: TimeInterval = 0
     private var expiry: Task<Void, Never>?
     private var lastAnalysis: Analysis?
 
@@ -144,9 +189,11 @@ actor ChromeFieldBrowserLease {
         }
         guard id == lease, editorLock != nil else { end(lease); return false }
         let deadline = ChromeFieldOwnership.now + ChromeFieldOwnership.duration
-        do { try ownership.publish(.init(id: lease, expires: deadline, revoked: false)) }
+        let continuousDeadline = ChromeFieldOwnership.continuousNow + ChromeFieldOwnership.duration
+        do { try ownership.publish(.init(id: lease, expires: deadline, revoked: false, continuousExpires: continuousDeadline)) }
         catch { end(lease); return false }
         expires = deadline
+        continuousExpires = continuousDeadline
         expiry?.cancel()
         expiry = Task { [weak self] in
             try? await Task.sleep(for: .seconds(ChromeFieldOwnership.duration))
@@ -159,7 +206,9 @@ actor ChromeFieldBrowserLease {
         if id == lease, expires == deadline { end(lease) }
     }
 
-    func activeID() -> UUID? { editorLock != nil && expires > ChromeFieldOwnership.now ? id : nil }
+    func activeID() -> UUID? {
+        editorLock != nil && expires > ChromeFieldOwnership.now && continuousExpires > ChromeFieldOwnership.continuousNow ? id : nil
+    }
 
     func cachedAnalysis(text: String, live: Bool, lease: UUID) -> Analysis? {
         guard activeID() == lease, let lastAnalysis, lastAnalysis.live == live,
@@ -191,6 +240,7 @@ actor ChromeFieldBrowserLease {
         expiry = nil
         lastAnalysis = nil
         expires = 0
+        continuousExpires = 0
         id = nil
         editorLock = nil
         requestLock = nil
@@ -235,7 +285,7 @@ final class ChromeFieldFallback<Focus> {
             }
             observed = nil
         }
-        let live = record.map { $0.expires > ChromeFieldOwnership.now } == true
+        let live = record?.isUnexpired == true
         if ownership.browserRequestsControl || live {
             if rememberExtensionOptOut, let record, !record.revoked, live || record.expires == 0 {
                 if observed?.id != record.id { observed = (record.id, focus) }
@@ -252,7 +302,7 @@ final class ChromeFieldFallback<Focus> {
 
     func browserReservesEditor(pid: pid_t) -> Bool {
         guard let ownership, ownership.pid == pid else { return false }
-        return ownership.browserRequestsControl || (ownership.record?.expires ?? 0) > ChromeFieldOwnership.now
+        return ownership.browserRequestsControl || ownership.record?.isUnexpired == true
     }
 
     func activeLease(pid: pid_t) -> UUID? {

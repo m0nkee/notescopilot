@@ -4,6 +4,10 @@ import AppKit
 struct DesktopFixture {
     @MainActor
     static func main() {
+        if CommandLine.arguments.dropFirst().first == "--resident-chrome-fixture" {
+            runResidentFixture()
+            return
+        }
         if CommandLine.arguments.dropFirst().first == "--ownership-desktop" {
             runOwnershipDesktop()
             return
@@ -83,8 +87,64 @@ struct DesktopFixture {
                 }
             }
         )
-        exit(ChromeFieldNativeHost.runIfRequested(desktop: harness) ?? 2)
+        let address = environment["NC_CHROME_TEST_RESIDENT_SOCKET"].map { URL(fileURLWithPath: $0) }
+        let authorization = CommandLine.arguments.dropFirst(2).first.flatMap { residentAuthorization($0, at: root) }
+        exit(ChromeFieldNativeHost.runIfRequested(desktop: harness, residentSocket: address, authorization: authorization) ?? 2)
     }
+
+    private static func residentAuthorization(_ origin: String, at root: URL) -> ChromeFieldRegistration.Authorization? {
+        var info = stat()
+        guard lstat(root.appendingPathComponent("native-host").path, &info) == 0 else { return nil }
+        return .init(origin: origin, registration: .init(info))
+    }
+
+    @MainActor
+    private static func runResidentFixture() {
+        let arguments = CommandLine.arguments
+        guard arguments.count == 6, let store = try? ProofreadModelStore.standard() else { exit(2) }
+        let url = URL(fileURLWithPath: arguments[2])
+        let model = URL(fileURLWithPath: arguments[3], isDirectory: true)
+        let ready = URL(fileURLWithPath: arguments[4])
+        let origin = arguments[5]
+        let engine = LocalProofreader(pack: model, digest: store.index.modelManifestSHA256)
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+        Task { @MainActor in
+            do { try await engine.warm() } catch { exit(3) }
+            guard let service = ChromeFieldResidentService(url: url, engine: engine, directory: model,
+                    digest: store.index.modelManifestSHA256, authorizes: {
+                        $0.origin == origin && residentAuthorization(origin, at: ready.deletingLastPathComponent())?.registration == $0.registration
+                    }, focus: { _, _, _ in true }) else { exit(4) }
+            try? Data(String(getpid()).utf8).write(to: ready)
+            withExtendedLifetime(service) {
+                // Keep the fixture's main run loop available to the listener.
+                residentFixture = service
+            }
+            let command = ready.deletingLastPathComponent().appendingPathComponent("resident-command")
+            let done = ready.deletingLastPathComponent().appendingPathComponent("resident-command-done")
+            while !Task.isCancelled {
+                if let value = try? String(contentsOf: command, encoding: .utf8) {
+                    try? FileManager.default.removeItem(at: command)
+                    switch value {
+                    case "sleep":
+                        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.willSleepNotification, object: nil)
+                    case "wake":
+                        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+                    case "pressure": service.fixturePressure(.critical)
+                    case "normal": service.fixturePressure(.normal)
+                    case "rewarm":
+                        do { try await engine.warm() } catch { exit(5) }
+                    default: exit(6)
+                    }
+                    try? Data(value.utf8).write(to: done, options: .atomic)
+                }
+                try? await Task.sleep(for: .milliseconds(30))
+            }
+        }
+        app.run()
+    }
+
+    @MainActor private static var residentFixture: ChromeFieldResidentService?
     @MainActor
     private static func driveWritingPanel(_ model: SelectionAIPanel, id: String, root: URL,
                                          append: @escaping (String, String) -> Void) {

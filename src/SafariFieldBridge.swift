@@ -78,6 +78,7 @@ final class SafariFieldBridge {
     private var binding: Binding?
     private var retired: [Binding: TimeInterval] = [:]
     private var renewing = false
+    private var stopped = false
     private let fieldOwnership = ProofreadSafariOwnership.shared
     private var analysis: Analysis?
     private let slots = DispatchSemaphore(value: 8)
@@ -112,9 +113,17 @@ final class SafariFieldBridge {
 
     deinit { acceptSource.cancel() }
 
-    #if NC_APP_TEST
-    func stop() { acceptSource.cancel() }
-    #endif
+    func stop() {
+        stopped = true
+        acceptSource.cancel()
+        cancelDesktop()
+        analysis = nil
+        if let binding {
+            fieldOwnership.clear(lease: binding.id)
+            if let lease { Task { await lease.end(binding.id) } }
+        }
+        binding = nil
+    }
 
     nonisolated private func accept(_ socket: Int32) {
         while true {
@@ -148,12 +157,12 @@ final class SafariFieldBridge {
     }
 
     private func acceptsFocus(for target: Binding, pid: pid_t) -> Bool {
-        frontPID() == pid || (desktop?.binding == target && desktop?.session?.canRenewWhileInApp == true)
+        !stopped && (frontPID() == pid || (desktop?.binding == target && desktop?.session?.canRenewWhileInApp == true))
     }
 
     private func respond(to request: SafariFieldWire.Request) async -> SafariFieldWire.Reply {
         let target = Binding(id: request.lease ?? request.id, document: request.document, profile: request.profile)
-        guard request.kind == .desktop || request.command == nil,
+        guard !stopped, request.kind == .desktop || request.command == nil,
               request.kind == .hold || request.field == nil else { return .init() }
         switch request.kind {
         case .hold:

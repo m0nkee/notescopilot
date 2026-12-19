@@ -100,6 +100,27 @@ enum ProofreadModelPhase: Equatable, Sendable {
 }
 
 enum ProofreadModelFile {
+    struct Stamp: Equatable, Sendable {
+        private let device: Int32
+        private let inode: UInt64
+        private let size: Int64
+        private let changed: [Int]
+
+        init(_ info: stat) {
+            device = info.st_dev
+            inode = info.st_ino
+            size = info.st_size
+            changed = [info.st_ctimespec.tv_sec, info.st_ctimespec.tv_nsec,
+                       info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec]
+        }
+
+        init(_ file: FileHandle) throws {
+            var info = stat()
+            guard fstat(file.fileDescriptor, &info) == 0 else { throw ProofreadModelFile.posix() }
+            self.init(info)
+        }
+    }
+
     static func posix() -> NSError { NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
 
     static func hex(_ digest: SHA256.Digest) -> String {

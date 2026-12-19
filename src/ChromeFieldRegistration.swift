@@ -23,7 +23,7 @@ struct ChromeFieldRegistration: Sendable {
         case noRelease, installApp, conflict, unavailable
     }
 
-    private struct FileIdentity: Codable, Equatable {
+    struct FileIdentity: Codable, Equatable, Sendable {
         let device: Int32
         let inode: UInt64
         let createdSeconds: Int
@@ -35,6 +35,11 @@ struct ChromeFieldRegistration: Sendable {
             createdSeconds = info.st_birthtimespec.tv_sec
             createdNanos = info.st_birthtimespec.tv_nsec
         }
+    }
+
+    struct Authorization: Codable, Sendable {
+        let origin: String
+        let registration: FileIdentity
     }
 
     private struct Manifest: Encodable {
@@ -81,6 +86,12 @@ struct ChromeFieldRegistration: Sendable {
 
     private var origin: String? {
         extensionID.map { "chrome-extension://\($0)/" }
+    }
+
+    var hasConfiguredOrigin: Bool { origin != nil }
+
+    func authorizes(_ candidate: Authorization) -> Bool {
+        candidate.origin == origin && activeLease() == candidate.registration
     }
 
     func status() -> Status {
@@ -157,7 +168,9 @@ struct ChromeFieldRegistration: Sendable {
         }
         watchdog.resume()
         defer { watchdog.cancel() }
-        return ChromeFieldNativeHost.runIfRequested([args[0], "--chrome-field-host", origin, "--installed-model", origin])
+        let authorization = Authorization(origin: origin, registration: lease)
+        return ChromeFieldNativeHost.runIfRequested([args[0], "--chrome-field-host", origin, "--installed-model", origin],
+            authorization: authorization, stillRegistered: { authorizes(authorization) })
     }
 
     private func activeLease() -> FileIdentity? {

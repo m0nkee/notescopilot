@@ -42,6 +42,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var localizationObserver: AnyCancellable?
     private var regularFeaturesStarted = false
     private var safariFieldBridge: SafariFieldBridge?
+    private var chromeResidentService: ChromeFieldResidentService?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if startBackgroundServices {
@@ -107,6 +108,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if startBackgroundServices {
             UpdateInstaller.acknowledgeStartup()
             ProofreadModelDelivery.shared.probe()
+            chromeResidentService = ChromeFieldResidentService.startIfConfigured()
         }
         // Status-bar window geometry settles after the launch callback returns.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
@@ -133,6 +135,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        safariFieldBridge?.stop()
+        chromeResidentService?.stop()
         if startBackgroundServices { SelectionWatcher.shared.stop(); LiveProofreadController.shared.stop() }
     }
 
