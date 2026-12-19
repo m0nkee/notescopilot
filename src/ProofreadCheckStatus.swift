@@ -30,6 +30,7 @@ enum ProofreadCheckPhase: Equatable {
     case waiting, settling, composing, compositionUnknown, checking, checked, ignored
     case merged, superseded, unverified, noEligibleSentence
     case disabled, outsideScope, privacy, paused, permissions, secureInput, protectedField, unreadable, unlocated, chromeFieldAdapter
+    case editorTimedOut, notesReadOnly, notesInputUnavailable
     case preparing, downloading, verifyingModel, loadingModel, modelUnavailable, memoryPressure, feedbackUnavailable, failed, timedOut
 
     var title: String {
@@ -54,6 +55,9 @@ enum ProofreadCheckPhase: Equatable {
         case .chromeFieldAdapter: return L10n.text("Chrome page proofreading settings apply to this field.")
         case .protectedField: return L10n.text("Live proofreading skips secure, sensitive, search, and address fields.")
         case .unreadable: return L10n.text("Unable to verify the editor or read the current sentence")
+        case .editorTimedOut: return L10n.text("The Notes editor did not respond in time")
+        case .notesReadOnly: return L10n.text("The focused Notes editor is read-only")
+        case .notesInputUnavailable: return L10n.text("Local typing in Notes cannot be observed")
         case .unlocated: return L10n.text("No safe space beside this editor")
         case .preparing: return L10n.text("Preparing the local proofreading model")
         case .downloading: return L10n.text("Downloading the local proofreading model")
@@ -278,6 +282,9 @@ extension ProofreadCheckPhase {
         case .compositionUnverifiable: self = .compositionUnknown
         case .memoryPressure: self = .memoryPressure
         case .focusUnavailable, .noEditableField, .textUnavailable, .writingPanel: self = .unreadable
+        case .editorTimedOut: self = .editorTimedOut
+        case .notesReadOnly: self = .notesReadOnly
+        case .notesInputUnavailable: self = .notesInputUnavailable
         case .geometryUnavailable: return nil
         }
     }

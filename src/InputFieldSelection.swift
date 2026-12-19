@@ -254,8 +254,15 @@ enum AXText {
             [.noValue, .attributeUnsupported, .notImplemented].contains(status)
     }
 
-    static func chineseCandidateWindowIsAbsent(in application: AXUIElement, canRead: () -> Bool = { true }) -> Bool? {
-        guard canRead(), let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+    static func chineseCandidateWindowIsAbsent(timeout: Float? = nil, in application: AXUIElement,
+                                               canRead: () -> Bool = { true }) -> Bool? {
+        let deadline = timeout.map { ProcessInfo.processInfo.systemUptime + Double($0) * 2 }
+        func permitted() -> Bool { canRead() && (deadline.map { ProcessInfo.processInfo.systemUptime < $0 } ?? true) }
+        func setTimeout(_ element: AXUIElement) -> Bool {
+            guard let timeout else { return true }
+            return AXUIElementSetMessagingTimeout(element, timeout) == .success
+        }
+        guard permitted(), let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]] else { return nil }
         let inputPIDs = Set(NSWorkspace.shared.runningApplications.compactMap { app -> pid_t? in
             guard let id = app.bundleIdentifier,
@@ -263,9 +270,10 @@ enum AXText {
             return app.processIdentifier
         })
         if windows.contains(where: { ($0[kCGWindowOwnerPID as String] as? pid_t).map(inputPIDs.contains) == true }) { return false }
-        guard canRead(), let hostWindows = AXText.attribute(application, kAXWindowsAttribute) as? [AXUIElement] else { return nil }
+        guard permitted(), setTimeout(application),
+              let hostWindows = AXText.attribute(application, kAXWindowsAttribute) as? [AXUIElement] else { return nil }
         func readOptionalString(_ element: AXUIElement, _ attribute: String) -> (verified: Bool, value: String?) {
-            guard canRead() else { return (false, nil) }
+            guard permitted(), setTimeout(element) else { return (false, nil) }
             var raw: CFTypeRef?
             switch AXUIElementCopyAttributeValue(element, attribute as CFString, &raw) {
             case .success:
@@ -281,14 +289,14 @@ enum AXText {
             let subrole = readOptionalString(window, kAXSubroleAttribute)
             guard subrole.verified else { return nil }
             guard subrole.value == kAXDialogSubrole else { continue }
-            guard canRead(), let children = AXText.attribute(window, kAXChildrenAttribute) as? [AXUIElement] else { return nil }
+            guard permitted(), let children = AXText.attribute(window, kAXChildrenAttribute) as? [AXUIElement] else { return nil }
             for child in children {
                 let identifier = readOptionalString(child, kAXIdentifierAttribute)
                 guard identifier.verified else { return nil }
                 if identifier.value == "InputMethodCandidateList" { return false }
             }
         }
-        return canRead() ? true : nil
+        return permitted() ? true : nil
     }
 }
 

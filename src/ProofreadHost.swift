@@ -60,6 +60,33 @@ struct ProofreadHost {
     let page: AXUIElement?
     let document: String?
     let scope: String
+    var isNotesObservation: Bool { scope == NotesBridge.notesBundleID }
+
+    private static func notesQuery<T>(_ app: NSRunningApplication, timeout: Float? = nil, canRead: () -> Bool,
+                                      onPause: (ProofreadInputPause) -> Void,
+                                      _ query: (AXUIElement, Float, () -> Bool) throws -> T) -> T? {
+        let deadline = ProcessInfo.processInfo.systemUptime + (timeout.map(Double.init) ?? 0.16)
+        return withoutActuallyEscaping(canRead) { read in
+            func permitted() -> Bool {
+                read() && AXIsProcessTrusted() && !IsSecureEventInputEnabled() &&
+                    NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier &&
+                    ProcessInfo.processInfo.systemUptime < deadline
+            }
+            do {
+                let value = try query(AXUIElementCreateApplication(app.processIdentifier), timeout ?? 0.05, permitted)
+                guard permitted() else { throw ProofreadNotesAX.Failure(.focusUnavailable) }
+                return value
+            } catch let failure as ProofreadNotesAX.Failure {
+                let pause = ProcessInfo.processInfo.systemUptime >= deadline ? .editorTimedOut : failure.pause
+                ProofreadTrace.record("notes-editor", pause.rawValue)
+                onPause(pause)
+                return nil
+            } catch {
+                onPause(.focusUnavailable)
+                return nil
+            }
+        }
+    }
 
     private static var browserBundles: [URL: Bool] = [:]
 
@@ -143,6 +170,12 @@ struct ProofreadHost {
         }
         guard foreground() else { return reject(.focusUnavailable) }
         ProofreadTrace.record("binding-start", id)
+        if id == NotesBridge.notesBundleID, !forManualSelection {
+            return notesQuery(app, timeout: applicationTimeout, canRead: foreground, onPause: onPause) { ax, timeout, allowed in
+                let target = try ProofreadNotesAX.system.focus(ax, timeout: timeout, canRead: allowed)
+                return ProofreadEditorFocus(app: app, field: target.field, window: target.window, page: nil)
+            }
+        }
         let ax = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(ax, applicationTimeout ?? 0.12)
         guard let window = AXText.element(ax, kAXFocusedWindowAttribute), foreground(),
@@ -181,22 +214,22 @@ struct ProofreadHost {
             canRead() && !IsSecureEventInputEnabled() &&
                 NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
         }
-        guard foreground(), ((AXText.attribute(field, kAXSelectedTextRangesAttribute) as? [Any])?.count ?? 0) <= 1 else {
+        guard foreground() else { onPause(.focusUnavailable); return nil }
+        if id == NotesBridge.notesBundleID, !forManualSelection {
+            ProofreadTrace.record("binding", "\(id) bound ax-editor-only")
+            return Self(app: app, field: field, window: window, page: nil, document: nil, scope: id)
+        }
+        guard ((AXText.attribute(field, kAXSelectedTextRangesAttribute) as? [Any])?.count ?? 0) <= 1 else {
             onPause(.focusUnavailable)
             return nil
         }
-        let doc: String?
-        if id == NotesBridge.notesBundleID, !forManualSelection {
-            doc = NotesBridge.shared.canIdentifyNoteWithoutPrompt ? NotesBridge.shared.selectedNoteID() : nil
-        } else {
-            let source = page ?? window
-            let value = AXText.attribute(source, page == nil ? kAXDocumentAttribute : kAXURLAttribute)
-            doc = (value as? URL)?.absoluteString ?? value as? String
-            if let doc, page != nil, let scheme = URL(string: doc)?.scheme?.lowercased(),
-               ["chrome", "chrome-extension", "edge", "about", "moz-extension", "safari-extension"].contains(scheme) {
-                onPause(.privateField)
-                return nil
-            }
+        let source = page ?? window
+        let value = AXText.attribute(source, page == nil ? kAXDocumentAttribute : kAXURLAttribute)
+        let doc = (value as? URL)?.absoluteString ?? value as? String
+        if let doc, page != nil, let scheme = URL(string: doc)?.scheme?.lowercased(),
+           ["chrome", "chrome-extension", "edge", "about", "moz-extension", "safari-extension"].contains(scheme) {
+            onPause(.privateField)
+            return nil
         }
         guard foreground() else { onPause(.focusUnavailable); return nil }
         ProofreadTrace.record("binding", "\(id) bound web=\(page != nil) document=\(doc != nil)")
@@ -223,16 +256,29 @@ struct ProofreadHost {
         guard canRead(), !IsSecureEventInputEnabled(), input != .unsupported else { return .unknown }
         let metadata = FieldMetadata(field, canRead: canRead)
         guard metadata.role != nil, !metadata.isPrivate, canRead() else { return .unknown }
-        let candidateWindowIsAbsent = input == .chineseIME
-            ? AXText.chineseCandidateWindowIsAbsent(in: AXUIElementCreateApplication(app.processIdentifier), canRead: canRead)
-            : true
+        let candidateWindowIsAbsent: Bool?
+        if input == .chineseIME {
+            let application = AXUIElementCreateApplication(app.processIdentifier)
+            candidateWindowIsAbsent = scope == NotesBridge.notesBundleID
+                ? AXText.chineseCandidateWindowIsAbsent(timeout: 0.04, in: application, canRead: canRead)
+                : AXText.chineseCandidateWindowIsAbsent(in: application, canRead: canRead)
+        } else {
+            candidateWindowIsAbsent = true
+        }
         if candidateWindowIsAbsent == false {
             ProofreadTrace.record("ime", "\(scope) candidate-present")
             return .composing
         }
         guard canRead() else { return .unknown }
         var raw: CFTypeRef?
-        let status = AXUIElementCopyAttributeValue(field, "AXMarkedTextRange" as CFString, &raw)
+        let status: AXError
+        if scope == NotesBridge.notesBundleID {
+            // AppKit's Notes text view advertises this marked range via AX.
+            // Only accept its absence in a keyboard layout, or a decoded empty range.
+            status = AXUIElementCopyAttributeValue(field, "AXTextInputMarkedRange" as CFString, &raw)
+        } else {
+            status = AXUIElementCopyAttributeValue(field, "AXMarkedTextRange" as CFString, &raw)
+        }
         ProofreadTrace.record("ime", "\(scope) source=\(input) marked-status=\(status.rawValue)")
         var markedLength: Int?
         switch status {
@@ -244,17 +290,30 @@ struct ProofreadHost {
             markedLength = range.length
         default: markedLength = nil
         }
-        if markedLength == nil, canRead(), let markers = AXText.attribute(field, "AXMarkedTextMarkerRange"),
+        if scope != NotesBridge.notesBundleID, markedLength == nil, canRead(),
+           let markers = AXText.attribute(field, "AXMarkedTextMarkerRange"),
            CFGetTypeID(markers) == AXTextMarkerRangeGetTypeID() {
             let range = markers as! AXTextMarkerRange
             markedLength = CFEqual(AXTextMarkerRangeCopyStartMarker(range), AXTextMarkerRangeCopyEndMarker(range)) ? 0 : 1
         }
+        guard canRead() else { return .unknown }
         return ProofreadFieldPolicy.composition(isKeyboardLayout: input == .layout, markedLength: markedLength,
             markedUnavailable: [.noValue, .attributeUnsupported, .notImplemented].contains(status),
             candidateWindowIsAbsent: candidateWindowIsAbsent)
     }
-    func textSample(canRead: () -> Bool = { true }) -> ProofreadTextSample? {
+    func textSample(onPause: (ProofreadInputPause) -> Void = { _ in },
+                    canRead: () -> Bool = { true }) -> ProofreadTextSample? {
         ProofreadTrace.record("capture-start", scope)
+        if isNotesObservation {
+            let target = ProofreadNotesAX.Focus(window: window, field: field)
+            return Self.notesQuery(app, canRead: canRead, onPause: onPause) { ax, timeout, allowed in
+                let sample = try ProofreadNotesAX.system.capture(target, app: ax, timeout: timeout, canRead: allowed) {
+                    compositionState(canRead: allowed)
+                }
+                ProofreadTrace.record("capture", "\(scope) bounded offset=\(sample.offset) span=\(sample.end - sample.offset)")
+                return sample
+            }
+        }
         guard canRead(), !IsSecureEventInputEnabled(), let length = textLength else {
             ProofreadTrace.record("capture", "\(scope) no-bounded-length")
             return nil
@@ -339,11 +398,12 @@ struct ProofreadSnapshot {
     }
 
     func verifiedSample(requireSameSelection: Bool, selected expected: NSRange? = nil, timeout: Float? = nil,
+                        onPause: (ProofreadInputPause) -> Void = { _ in },
                         canRead: () -> Bool = { true }) -> ProofreadTextSample? {
-        guard host.same(as: ProofreadHost.focused(host.app, applicationTimeout: timeout, canRead: canRead)),
+        guard host.same(as: ProofreadHost.focused(host.app, applicationTimeout: timeout, onPause: onPause, canRead: canRead)),
               host.compositionState(canRead: canRead) == .committed,
               expected == nil || (canRead() && host.selectedRange == expected),
-              let observed = host.textSample(canRead: canRead),
+              let observed = host.textSample(onPause: onPause, canRead: canRead),
               requireSameSelection ? observed == sample : observed.sameText(as: sample),
               canRead(), host.compositionState(canRead: canRead) == .committed else { return nil }
         return observed
@@ -377,7 +437,7 @@ struct ProofreadSnapshot {
 
     func replacement(_ edit: ProofreadEdit, forPresentation: Bool = false, timeout: Float? = nil,
                      canRead: () -> Bool = { true }) -> Replacement? {
-        guard InputFieldBridge.hasHostBoundWriteTransaction else { return nil }
+        guard !host.isNotesObservation, InputFieldBridge.hasHostBoundWriteTransaction else { return nil }
         guard let source = Range(edit.range, in: sentence.text),
               sentence.text[source].utf16.elementsEqual(edit.old.utf16), !edit.old.isEmpty, !edit.new.isEmpty,
               !edit.old.utf16.elementsEqual(edit.new.utf16), sample.isComplete,

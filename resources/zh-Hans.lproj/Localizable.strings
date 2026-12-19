@@ -896,3 +896,6 @@
 "Insert after the original selection in Chrome." = "在 Chrome 原选区末尾追加。";
 "Insert at the original cursor in Chrome." = "在 Chrome 原光标处插入。";
 "Chrome page proofreading settings apply to this field." = "此字段遵循 Chrome 网页上的校对设置。";
+"The Notes editor did not respond in time" = "备忘录正文编辑器响应超时";
+"The focused Notes editor is read-only" = "当前备忘录正文为只读";
+"Local typing in Notes cannot be observed" = "无法观察备忘录中的本机键入";
