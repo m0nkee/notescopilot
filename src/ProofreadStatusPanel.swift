@@ -23,12 +23,14 @@ final class ProofreadStatusPanel {
     private var button: ProofreadButton?
     private var snapshot: ProofreadCheckReport?
     private var action: ProofreadCheckAction?
+    private var sentenceTarget: LiveProofreadController.SentenceTarget?
     private var open = false
     private let toggle: () -> Void
-    private let perform: (ProofreadCheckAction) -> Void
+    private let perform: (ProofreadCheckAction, LiveProofreadController.SentenceTarget?) -> Void
     private let badgeSize = CGSize(width: 27, height: 27)
 
-    init(toggle: @escaping () -> Void, perform: @escaping (ProofreadCheckAction) -> Void) {
+    init(toggle: @escaping () -> Void,
+         perform: @escaping (ProofreadCheckAction, LiveProofreadController.SentenceTarget?) -> Void) {
         self.toggle = toggle
         self.perform = perform
         badge.backgroundColor = .clear
@@ -58,6 +60,7 @@ final class ProofreadStatusPanel {
     }
 
     func render(_ report: ProofreadCheckReport, action: ProofreadCheckAction?,
+                sentenceTarget: LiveProofreadController.SentenceTarget?,
                 editor: CGRect, window: CGRect) -> Bool {
         let screens = NSScreen.screens.map(\.visibleFrame).sorted { a, b in
             func area(_ frame: CGRect) -> CGFloat {
@@ -96,15 +99,21 @@ final class ProofreadStatusPanel {
             button?.setAccessibilityValue(report.title)
         }
         display(badge, at: frame)
-        if open { renderDetails(report, action: action, editor: editor, window: window, screen: screen, badgeFrame: frame) }
+        if open {
+            renderDetails(report, action: action, sentenceTarget: sentenceTarget,
+                          editor: editor, window: window, screen: screen, badgeFrame: frame)
+        }
         snapshot = report
         self.action = action
+        self.sentenceTarget = sentenceTarget
         return true
     }
 
     private func renderDetails(_ report: ProofreadCheckReport, action: ProofreadCheckAction?,
+                               sentenceTarget: LiveProofreadController.SentenceTarget?,
                                editor: CGRect, window: CGRect, screen: CGRect, badgeFrame: CGRect) {
-        if snapshot != report || self.action != action || !details.isVisible {
+        if snapshot != report || self.action != action || !details.isVisible ||
+            self.sentenceTarget?.binding != sentenceTarget?.binding || self.sentenceTarget?.revision != sentenceTarget?.revision {
             let stack = NSStackView()
             stack.orientation = .vertical
             stack.alignment = .leading
@@ -123,7 +132,9 @@ final class ProofreadStatusPanel {
             }
             let actions = NSStackView()
             if let action {
-                actions.addArrangedSubview(ProofreadButton(title: action.title) { [weak self] in self?.perform(action) })
+                actions.addArrangedSubview(ProofreadButton(title: action.title) { [weak self] in
+                    self?.perform(action, sentenceTarget)
+                })
             }
             actions.addArrangedSubview(ProofreadButton(title: L10n.text("Close")) { [weak self] in self?.closeDetails() })
             stack.addArrangedSubview(actions)

@@ -11,6 +11,7 @@ enum NotesFixture {
     static var timeOut = false
     static var beforeBody: (() -> Void)?
     static var finishInference: (() -> Void)?
+    static var beforeLayoutRead: (() -> Void)?
     static var missingDocument = false
     static let menu = AXUIElementCreateApplication(45500)
     static let heading = AXUIElementCreateApplication(45501)
@@ -99,6 +100,7 @@ enum Replay {
     }
 
     static func main() async throws {
+        setvbuf(stdout, nil, _IOLBF, 0)
         NSApplication.shared.setActivationPolicy(.prohibited)
         let baseline = "审批留成需要重新确认"
         let main = Editor("main", field: 45300, window: AXUIElementCreateApplication(45301), web: false, text: baseline)
@@ -264,6 +266,9 @@ enum Replay {
         expect(options.isEmpty, "real model and protection filter preserve protected financial usage")
         expect(!FileManager.default.fileExists(atPath: "home/Library/Application Support/NotesCopilot/Proofreading/feedback.sqlite"),
                "no persistent feedback store in isolated home")
+        controller.endInPlaceOracle()
+        await ManualEntryFixture.run(engine: engine, defaults: defaults, expect: expect)
+        await ManualEntryFixture.runIMETimeout(engine: engine, defaults: defaults, expect: expect)
         #endif
         expect(!NSApplication.shared.isActive && NSApplication.shared.windows.allSatisfy { !$0.isVisible },
                "fixture never activates or displays a window")

@@ -43,11 +43,27 @@ def run(source, profile, output, pack):
         replace_once(old_host, "guard let id = app.bundleIdentifier, knownApps", "guard let id = Optional(Fixture.scope), knownApps")
     live = overlay / "LiveProofread.swift"
     if profile == "revised":
+        delegate = overlay / "AppDelegate.swift"
+        delegate.write_text(delegate.read_text()
+                            .replace("LiveProofreadController.shared", "ManualEntryFixture.controller!")
+                            .replace("FrontmostTracker.shared.menuTarget", "ManualEntryFixture.target")
+                            .replace("statusItem.button?.toolTip = L10n.text(\"NotesCopilot ·", "statusItem?.button?.toolTip = L10n.text(\"NotesCopilot ·")
+                            .replace("statusItem.menu = menu", "ManualEntryFixture.menu = menu")
+                            .replace("menu === statusItem.menu", "menu === ManualEntryFixture.menu")
+                            .replace("WritingToolsInspection.report(for: app, inspectText: false)", "\"\"")
+                            .replace("if alert.runModal() == .alertSecondButtonReturn, let action {",
+                                     "if ManualEntryFixture.diagnostic() == .alertSecondButtonReturn, let action {")
+                            + "\n@MainActor extension AppDelegate { func buildManualFixtureMenu() { buildStatusMenu() } }\n")
         live.write_text(live.read_text() + "\n" + (HERE / "Driver.swift").read_text())
         replace_once(live, "let raw = try await engine.candidates(sentence.text, usage: .live)",
                      "let raw = try await engine.candidates(sentence.text, usage: .live)\n                    NotesFixture.finishInference?()")
+        layout_trace = 'ProofreadTrace.record("layout", "\\(host.scope) started")'
+        replace_once(live, layout_trace, "NotesFixture.beforeLayoutRead?()\n        " + layout_trace)
         replace_once(live, "NSScreen.screens.contains(where: { $0.frame.intersects(frame) })", "true")
         replace_once(overlay / "ProofreadStatusPanel.swift", "display(badge, at: frame)", "NotesFixture.rendered = report")
+        panel = overlay / "ProofreadStatusPanel.swift"
+        replace_once(panel, "guard badge.isVisible else { return }", "guard NotesFixture.rendered != nil else { return }")
+        replace_once(panel, "display(details, at: frame)", "ManualEntryFixture.details = details.contentView")
         adapter_path = overlay / "ProofreadNotesEditor.swift"
         for name in ("AXUIElementCopyAttributeValue", "AXUIElementCopyParameterizedAttributeValue",
                      "AXUIElementIsAttributeSettable", "AXUIElementSetMessagingTimeout",
@@ -101,7 +117,7 @@ def run(source, profile, output, pack):
         subprocess.run(["/usr/bin/xcrun", "swiftc", "-parse-as-library", "-D", "NC_APP", "-D", "NC_APP_TEST",
                         "-D", define, "-target", "arm64-apple-macos13",
                         "-module-cache-path", output / "module-cache", "-o", binary,
-                        *sorted(overlay.glob("*.swift")), HERE / "Replay.swift"],
+                        *sorted(overlay.glob("*.swift")), HERE / "Replay.swift", HERE / "ManualEntry.swift"],
                        stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, check=True, timeout=240)
     shutil.rmtree(overlay)
     env = {"HOME": str(home), "CFFIXED_USER_HOME": str(home), "TMPDIR": str(isolated),

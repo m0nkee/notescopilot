@@ -72,10 +72,14 @@ final class LiveProofreadController: ObservableObject {
     private var statusEditor: ProofreadEditorFocus?
     private var statusPlacementUnavailable = false
     private lazy var statusPanel: ProofreadStatusPanel = ProofreadStatusPanel(
-        toggle: { [weak self] in self?.toggleCheckDetails() }, perform: { [weak self] action in
+        toggle: { [weak self] in self?.toggleCheckDetails() }, perform: { [weak self] action, target in
             guard let self else { return }
             self.statusPanel.closeDetails()
-            self.performCheckAction(action, for: self.trackedApp)
+            if action == .retry {
+                if let target { _ = self.retryCurrentSentence(at: target) }
+            } else {
+                self.performCheckAction(action, for: self.trackedApp)
+            }
         }
     )
     private var enabled = false, pressureLimited = false, criticalPressure = false
@@ -203,7 +207,7 @@ final class LiveProofreadController: ObservableObject {
         case .ignored, .noEligibleSentence: return .retry
         case .unverified where !suggestions.isEmpty: return .suggestions
         case .unreadable where inputEvent == .paused(.textUnavailable) && host?.isNotesObservation != true: return .checkSelection
-        default: return report.phase.retryable ? .retry : nil
+        default: return report.phase.allowsSentenceCheck ? .retry : nil
         }
     }
 
@@ -229,18 +233,71 @@ final class LiveProofreadController: ObservableObject {
         }
     }
 
+    struct SentenceTarget {
+        let host: ProofreadHost
+        let binding: ProofreadCheckBinding
+        let revision: Int
+    }
+
+    func sentenceTarget(for app: NSRunningApplication?, verifyFocus: Bool = false) -> SentenceTarget? {
+        guard let app, let host, app.processIdentifier == host.app.processIdentifier,
+              let binding = checkStatus.binding else { return nil }
+        if verifyFocus {
+            let front = NSWorkspace.shared.frontmostApplication
+            if front?.processIdentifier == app.processIdentifier {
+                guard allowed(host),
+                      host.same(as: ProofreadHost.focused(app, canRead: { allowed(host) })) else { return nil }
+            } else if !isTransientMenuFocus(front) { return nil }
+        }
+        return SentenceTarget(host: host, binding: binding, revision: revision)
+    }
+
+    private func ownsSentenceTarget(_ target: SentenceTarget) -> Bool {
+        checkStatus.binding == target.binding && revision == target.revision && target.host.same(as: host)
+    }
+
+    private func isTransientMenuFocus(_ app: NSRunningApplication?) -> Bool {
+        app == nil || app?.processIdentifier == ProcessInfo.processInfo.processIdentifier ||
+            ["com.apple.systemuiserver", "com.apple.controlcenter"].contains(app?.bundleIdentifier ?? "")
+    }
+
+    func checkSentenceAfterMenu(_ target: SentenceTarget, deadline: TimeInterval) async {
+        // AppKit can send an item action before closing its menu. Give the
+        // original editor a short chance to resume focus without activating it.
+        while !Task.isCancelled, ProcessInfo.processInfo.systemUptime < deadline, ownsSentenceTarget(target) {
+            let front = NSWorkspace.shared.frontmostApplication
+            if front?.processIdentifier == target.host.app.processIdentifier {
+                guard checkReport(for: target.host.app).phase.allowsSentenceCheck else { return }
+                _ = retryCurrentSentence(at: target, deadline: deadline)
+                return
+            }
+            guard isTransientMenuFocus(front) else { return }
+            do { try await Task.sleep(nanoseconds: 20_000_000) } catch { return }
+        }
+    }
+
     func retryCurrentSentence(for app: NSRunningApplication?) -> Bool {
+        guard let target = sentenceTarget(for: app) else { return false }
+        return retryCurrentSentence(at: target)
+    }
+
+    private func retryCurrentSentence(at target: SentenceTarget, deadline: TimeInterval? = nil) -> Bool {
+        let host = target.host
+        func permitted() -> Bool {
+            ownsSentenceTarget(target) && allowed(host) &&
+                (deadline.map { ProcessInfo.processInfo.systemUptime < $0 } ?? true)
+        }
         var pause: ProofreadInputPause?
-        guard let app, let host, app.processIdentifier == host.app.processIdentifier, allowed(host),
-              !criticalPressure, modelAvailability == .ready, confirmation.applying == nil, job == nil else { return false }
-        guard host.same(as: ProofreadHost.focused(app, onPause: { pause = $0 }, canRead: { allowed(host) })) else {
+        guard permitted(), !criticalPressure, modelAvailability == .ready,
+              confirmation.applying == nil, job == nil else { return false }
+        guard host.same(as: ProofreadHost.focused(host.app, onPause: { pause = $0 }, canRead: permitted)) else {
             rejectStaleSample(in: host, pause: pause)
             return false
         }
-        let state = host.compositionState(canRead: { allowed(host) })
+        let state = host.compositionState(canRead: permitted)
         guard state == .committed else { pauseForComposition(state); return false }
-        guard let sample = host.textSample(onPause: { pause = $0 }, canRead: { allowed(host) }),
-              host.compositionState(canRead: { allowed(host) }) == .committed else {
+        guard let sample = host.textSample(onPause: { pause = $0 }, canRead: permitted),
+              host.compositionState(canRead: permitted) == .committed, permitted() else {
             rejectStaleSample(in: host, pause: pause)
             return false
         }
@@ -249,13 +306,14 @@ final class LiveProofreadController: ObservableObject {
             deferReconciliation(by: ProofreadReconciliation.notificationDelay)
             return true
         }
-        let outstanding = pendingAnalysis.matching(sample)
+        let outstanding = host.isNotesObservation ? nil : pendingAnalysis.matching(sample)
         let range = outstanding?.range ?? NSRange(location: sample.cursor, length: 0)
         let request = outstanding ?? ProofreadAnalysisRequest(sample: sample, range: range, excluded: changes.untrustedRanges)
         invalidate(reason: nil)
         changes.reset(to: sample)
         lastSample = sample
         if host.isNotesObservation {
+            pendingAnalysis.clear()
             notesInput.reset(to: .init(selection: NSRange(location: sample.cursor, length: sample.selectionLength ?? 0),
                                        length: sample.length))
             notesMenu = nil
@@ -327,7 +385,9 @@ final class LiveProofreadController: ObservableObject {
         }
         statusPlacementUnavailable = false
         let report = checkReport(for: editor.app)
-        statusPlacementUnavailable = !statusPanel.render(report, action: checkAction(for: report, in: editor.app),
+        let action = checkAction(for: report, in: editor.app)
+        let target = action == .retry ? sentenceTarget(for: editor.app) : nil
+        statusPlacementUnavailable = !statusPanel.render(report, action: action, sentenceTarget: target,
             editor: SelectionAIPanel.screenRect(for: frames.viewport), window: SelectionAIPanel.screenRect(for: frames.window))
     }
 
@@ -1345,10 +1405,19 @@ final class LiveProofreadController: ObservableObject {
                     if suggestions.count > previousCount, !host.isNotesObservation { refreshLayout() }
                     if suggestions.count == ProofreadKeyboardSelection.rowKeys.count { break }
                 }
+                @MainActor func finish() -> Bool {
+                    guard checkStatus.finish(receipt, with: .checked, at: ProcessInfo.processInfo.systemUptime) else { return false }
+                    pendingAnalysis.complete(request)
+                    return true
+                }
+                if host.isNotesObservation, !suggestions.isEmpty {
+                    // The last Notes verification follows the glyph AX reads.
+                    // Publish the receipt only once that verification succeeds.
+                    refreshLayout(beforeRendering: finish)
+                    guard checkStatus.owns(receipt) else { return }
+                }
                 guard verifiedSample(reference) != nil else { abandonCheck(receipt, pause: pause); return }
-                checkStatus.finish(receipt, with: .checked, at: ProcessInfo.processInfo.systemUptime)
-                pendingAnalysis.complete(request)
-                if host.isNotesObservation { refreshLayout() }
+                _ = finish()
             } catch {
                 ProofreadTrace.record("candidates", "\(host.scope) failed cancelled=\(Task.isCancelled)")
                 var pause: ProofreadInputPause?
@@ -1504,9 +1573,9 @@ final class LiveProofreadController: ObservableObject {
             "alpha=\(panel.alphaValue) scale=\(panel.backingScaleFactor)")
     }
 
-    private func refreshLayout() {
+    private func refreshLayout(beforeRendering: (() -> Bool)? = nil) {
         guard let host, allowed(host), !suggestions.isEmpty || undo != nil else { return }
-        if host.isNotesObservation, checkStatus.current?.phase == .checking { return }
+        if host.isNotesObservation, checkStatus.current?.phase == .checking, beforeRendering == nil { return }
         guard ProcessInfo.processInfo.systemUptime >= layoutAfter else {
             ProofreadTrace.record("visibility", "\(host.scope) layout-deferred-during-scroll")
             return
@@ -1520,6 +1589,7 @@ final class LiveProofreadController: ObservableObject {
             (item.id, item.snapshot.geometry(item.edit, visible: visible, viewport: viewport))
         })
         if host.isNotesObservation, let first = suggestions.first, !valid(first) { return }
+        if let beforeRendering, !beforeRendering() { return }
         let moved = layout != geometry
         let summaryChanged = Set(layout.keys) != Set(geometry.keys)
         geometry = layout

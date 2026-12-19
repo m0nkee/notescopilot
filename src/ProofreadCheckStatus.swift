@@ -76,6 +76,10 @@ enum ProofreadCheckPhase: Equatable {
         [.timedOut, .failed, .feedbackUnavailable, .unverified, .unreadable, .waiting,
          .notesDocumentUnverified, .notesEditUnverified].contains(self)
     }
+
+    var allowsSentenceCheck: Bool {
+        retryable || [.checked, .ignored, .noEligibleSentence].contains(self)
+    }
 }
 
 struct ProofreadCheckBinding: Equatable {

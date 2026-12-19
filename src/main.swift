@@ -17,6 +17,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let engine = ChatEngine()
     private var statusItem: NSStatusItem!
     private var menuTarget: NSRunningApplication?
+    private var menuSentenceTarget: LiveProofreadController.SentenceTarget?
+    private var sentenceMenuOpen = false
+    private var sentenceMenuActionTaken = false
+    private var pendingMenuSentence: (target: LiveProofreadController.SentenceTarget, deadline: TimeInterval)?
     private var panel: NSPanel!
     private var settingsWindow: NSWindow?
     private var libraryWindow: NSWindow?
@@ -308,7 +312,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuWillOpen(_ menu: NSMenu) {
-        if menu === statusItem.menu { menuTarget = FrontmostTracker.shared.menuTarget }
+        guard menu === statusItem.menu else { return }
+        menuTarget = FrontmostTracker.shared.menuTarget
+        menuSentenceTarget = LiveProofreadController.shared.sentenceTarget(for: menuTarget, verifyFocus: true)
+        sentenceMenuOpen = true
+        sentenceMenuActionTaken = false
+        pendingMenuSentence = nil
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        guard menu === statusItem.menu else { return }
+        sentenceMenuOpen = false
+        dispatchMenuSentence()
     }
 
     @objc private func checkLocalSelection() {
@@ -324,12 +339,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func checkCurrentApp() {
+        presentCurrentAppDiagnostic(revalidate: true)
+    }
+
+    private func presentCurrentAppDiagnostic(revalidate: Bool) {
         let controller = LiveProofreadController.shared
         let app = menuTarget
-        let report = controller.checkReport(for: app, revalidate: true)
+        let report = controller.checkReport(for: app, revalidate: revalidate)
         let alert = NSAlert()
         alert.messageText = L10n.text("Check Current App")
-        alert.informativeText = [report.title, report.details, WritingToolsInspection.report(for: app, inspectText: false)]
+        let capabilities = revalidate ? WritingToolsInspection.report(for: app, inspectText: false) : ""
+        alert.informativeText = [report.title, report.details, capabilities]
             .filter { !$0.isEmpty }.joined(separator: "\n\n")
         alert.addButton(withTitle: L10n.text("OK"))
         let action = controller.checkAction(for: report, in: app)
@@ -340,14 +360,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func checkCurrentSentence() {
+        guard !sentenceMenuActionTaken else { return }
+        sentenceMenuActionTaken = true
         let controller = LiveProofreadController.shared
-        let report = controller.checkReport(for: menuTarget, revalidate: true)
-        switch report.phase {
-        case .waiting, .unverified, .failed, .timedOut, .feedbackUnavailable,
-             .checked, .ignored, .noEligibleSentence, .unreadable:
-            if !controller.retryCurrentSentence(for: menuTarget) { checkCurrentApp() }
-        default:
-            checkCurrentApp()
+        let report = controller.checkReport(for: menuTarget)
+        if report.phase == .checking { return }
+        guard let target = menuSentenceTarget, report.phase.allowsSentenceCheck else {
+            presentCurrentAppDiagnostic(revalidate: false)
+            return
+        }
+        menuSentenceTarget = nil
+        pendingMenuSentence = (target, ProcessInfo.processInfo.systemUptime + 0.4)
+        if !sentenceMenuOpen { dispatchMenuSentence() }
+    }
+
+    private func dispatchMenuSentence() {
+        guard let request = pendingMenuSentence else { return }
+        pendingMenuSentence = nil
+        let controller = LiveProofreadController.shared
+        Task { @MainActor in
+            await controller.checkSentenceAfterMenu(request.target, deadline: request.deadline)
         }
     }
 
