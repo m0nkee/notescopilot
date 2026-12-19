@@ -146,6 +146,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         KeywordListener.shared.startIfNeeded()
         AXSlashWatcher.shared.startIfNeeded()
         SelectionWatcher.shared.startIfNeeded()
+        LiveProofreadController.shared.openCheckSettings = { [weak self] in self?.presentSettings(at: .expansion) }
         LiveProofreadController.shared.start()
         TemplateSeeder.ensureSeeded()
         retryNotesStore()
@@ -289,6 +290,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusLine.isEnabled = false
         menu.addItem(statusLine)
         add(L10n.text("Check Current App"), #selector(checkCurrentApp), target: self)
+        add(L10n.text("Check Current Sentence"), #selector(checkCurrentSentence), target: self)
         add(L10n.text("Proofread Selected Text Locally (Preview)"), #selector(checkLocalSelection), target: self)
         add(L10n.text("Check Permissions and Log"), #selector(selfCheck), target: self)
         menu.addItem(.separator())
@@ -324,11 +326,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func checkCurrentApp() {
+        let controller = LiveProofreadController.shared
+        let app = menuTarget
+        let report = controller.checkReport(for: app, revalidate: true)
         let alert = NSAlert()
         alert.messageText = L10n.text("Check Current App")
-        alert.informativeText = WritingToolsInspection.report(for: menuTarget) + "\n\n" + LiveProofreadController.shared.diagnostic(for: menuTarget)
+        alert.informativeText = [report.title, report.details, WritingToolsInspection.report(for: app, inspectText: false)]
+            .filter { !$0.isEmpty }.joined(separator: "\n\n")
         alert.addButton(withTitle: L10n.text("OK"))
-        alert.runModal()
+        let action = controller.checkAction(for: report, in: app)
+        if let action, action != .retry, action != .suggestions { alert.addButton(withTitle: action.title) }
+        if alert.runModal() == .alertSecondButtonReturn, let action {
+            controller.performCheckAction(action, for: app)
+        }
+    }
+
+    @objc private func checkCurrentSentence() {
+        let controller = LiveProofreadController.shared
+        let report = controller.checkReport(for: menuTarget, revalidate: true)
+        switch report.phase {
+        case .waiting, .unverified, .failed, .timedOut, .feedbackUnavailable,
+             .checked, .ignored, .noEligibleSentence, .unreadable:
+            if !controller.retryCurrentSentence(for: menuTarget) { checkCurrentApp() }
+        default:
+            checkCurrentApp()
+        }
     }
 
     /// 菜单展开时刷新监听状态行，让「斜杠不生效」一眼可诊断
@@ -536,6 +558,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let window = settingsWindow { present(window) }
         if page == .general {
             NotificationCenter.default.post(name: SettingsView.showUpdatesNotification, object: nil)
+        } else if page == .expansion {
+            NotificationCenter.default.post(name: SettingsView.showProofreadingNotification, object: nil)
         }
     }
 

@@ -54,6 +54,7 @@ struct ProofreadSettingsView: View {
     @ObservedObject private var live = LiveProofreadController.shared
     @AppStorage(ProofreadPreferences.enabled) private var enabled = false
     @AppStorage(ProofreadPreferences.review) private var review = false
+    @AppStorage(ProofreadPreferences.edgeStatus) private var edgeStatus = true
     @State private var liveScope = ProofreadPreferences.scope()
     @State private var hosts = ProofreadPreferences.apps()
     @State private var newHost = ""
@@ -73,6 +74,9 @@ struct ProofreadSettingsView: View {
         VStack(alignment: .leading, spacing: 8) {
             Toggle(L10n.text("Enable Live Proofreading"), isOn: $enabled).toggleStyle(.switch)
             Text(L10n.text("Checks committed Chinese text on this Mac. Suggestions can be incorrect or missing. For a manual check, select text and choose Proofread Selected Text Locally (Preview) from the status menu."))
+                .font(.caption).foregroundStyle(.secondary)
+            Toggle(L10n.text("Show proofreading status beside editors"), isOn: $edgeStatus)
+            Text(L10n.text("Click the icon beside the editor or choose Check Current App in the NotesCopilot menu to see what was checked."))
                 .font(.caption).foregroundStyle(.secondary)
             if enabled {
                 Text(L10n.text("Hover over a red underline for the suggestion and its reason. Apply by clicking, or press Tab when the card offers it. Use the proofreading button beside the editor to see all suggestions."))
@@ -106,6 +110,17 @@ struct ProofreadSettingsView: View {
                     }
                 }
                 Toggle(L10n.text("Review with a Verified Local Qwen3.5 9B Model"), isOn: $review)
+                if live.modelAvailability == .downloading {
+                    if let progress = live.modelDownloadProgress {
+                        ProgressView(ProofreadCheckPhase.downloading.title, value: progress)
+                    } else {
+                        ProgressView(ProofreadCheckPhase.downloading.title)
+                    }
+                }
+                if live.modelAvailability == .unavailable {
+                    Text(L10n.text("Use a NotesCopilot build that includes the verified local proofreading model."))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Text([live.modelStatus, live.status, live.reviewerStatus, live.assessment].filter { !$0.isEmpty }.joined(separator: "\n"))
                     .font(.caption).textSelection(.enabled)
             }
@@ -153,7 +168,13 @@ struct ProofreadSettingsView: View {
                     if !message.isEmpty { Text(message).font(.caption) }
                 }.padding(.top, 6)
             }.onChange(of: expanded) { if $0 { refresh() } }.onChange(of: scope) { _ in refresh() }
-        }.alert("清空词表、反馈和回放例句？", isPresented: $clearAlert) {
+        }.onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
+            hosts = ProofreadPreferences.apps()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
+            hosts = ProofreadPreferences.apps()
+        }
+        .alert("清空词表、反馈和回放例句？", isPresented: $clearAlert) {
             Button("取消", role: .cancel) {}
             Button("清空", role: .destructive) { perform { try store?.clear() } }
         }

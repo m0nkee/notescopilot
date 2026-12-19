@@ -356,7 +356,18 @@ do {
           "A persisted legacy list is explicit even when it matches the old built-in list")
     s.set([String](), forKey: ProofreadPreferences.hosts)
     check(!ProofreadPreferences.allows("com.apple.TextEdit", in: s), "An explicitly empty legacy list remains empty")
+    s.set(true, forKey: ProofreadPreferences.allEditors)
+    check(ProofreadPreferences.scope(s) == .global && ProofreadPreferences.allows(other, in: s),
+          "The old all-editors toggle migrates an explicitly global setup")
+    s.set(false, forKey: ProofreadPreferences.allEditors)
+    check(ProofreadPreferences.scope(s) == .selected && !ProofreadPreferences.allows(other, in: s),
+          "Turning off the old all-editors toggle retains the explicit app limit")
     s.set(ProofreadPreferences.Scope.global.rawValue, forKey: ProofreadPreferences.scopeKey)
+    check(ProofreadPreferences.allows(other, in: s) && ProofreadPreferences.showsStatus(in: s),
+          "Current explicit scope wins and the edge status defaults on independently")
+    s.set(false, forKey: ProofreadPreferences.edgeStatus)
+    check(!ProofreadPreferences.showsStatus(in: s) && ProofreadPreferences.allows(other, in: s),
+          "Hiding the edge status does not narrow live proofreading")
     s.set([other], forKey: SelectionScope.privacyAppsKey)
     check(ProofreadPreferences.denial(other, in: s) == .privacyExcluded, "Global scope respects the privacy blocklist")
     s.set(SelectionScope.PrivacyMode.allowlist.rawValue, forKey: SelectionScope.PrivacyMode.defaultsKey)

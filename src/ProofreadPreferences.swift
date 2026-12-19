@@ -5,6 +5,7 @@ enum ProofreadPreferences {
 
     static let enabled = "nc.proofread.enabled", hosts = "nc.proofread.hosts", review = "nc.proofread.review"
     static let scopeKey = "nc.proofread.scope"
+    static let allEditors = "nc.proofread.allEditors", edgeStatus = "nc.proofread.edgeStatus"
 
     static func apps(_ defaults: UserDefaults = .standard) -> [String] {
         defaults.stringArray(forKey: hosts) ?? ["com.apple.Notes", "com.apple.TextEdit"]
@@ -12,8 +13,13 @@ enum ProofreadPreferences {
 
     static func scope(_ defaults: UserDefaults = .standard) -> Scope {
         if let explicit = defaults.string(forKey: scopeKey).flatMap(Scope.init(rawValue:)) { return explicit }
+        if let oldScope = defaults.object(forKey: allEditors) as? Bool { return oldScope ? .global : .selected }
         // v2.16.3 used a default in code and persisted the array only after a user edit.
         return defaults.object(forKey: hosts) == nil ? .global : .selected
+    }
+
+    static func showsStatus(in defaults: UserDefaults) -> Bool {
+        defaults.object(forKey: edgeStatus) == nil || defaults.bool(forKey: edgeStatus)
     }
 
     static func denial(_ id: String, in defaults: UserDefaults) -> ProofreadInputPause? {

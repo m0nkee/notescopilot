@@ -1,5 +1,14 @@
 import Foundation
 
+enum ProofreadComposition: String {
+    case composing = "组词中"
+    case committed = "已提交"
+    case chineseFallback = "未检测到候选窗，组词状态未核实"
+    case unknown = "输入法状态未知"
+
+    var permitsSampling: Bool { self == .committed || self == .chineseFallback }
+}
+
 // This vocabulary carries no editor content and can be consumed by a status recorder.
 enum ProofreadInputPause: String, Equatable {
     case disabled, paused, privacyExcluded, outsideScope, accessibilityUnavailable

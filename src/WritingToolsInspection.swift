@@ -3,7 +3,7 @@ import Carbon
 
 @MainActor
 enum WritingToolsInspection {
-    static func report(for app: NSRunningApplication?, defaults: UserDefaults = .standard) -> String {
+    static func report(for app: NSRunningApplication?, defaults: UserDefaults = .standard, inspectText: Bool = true) -> String {
         let scope = SelectionScope.current(in: defaults)
         let enabled = SelectionScope.isEnabled(in: defaults)
         let paused = SelectionScope.isPaused(in: defaults)
@@ -28,6 +28,7 @@ enum WritingToolsInspection {
         if isNotes {
             lines.append(L10n.format("Notes Automation: %@", L10n.text(NotesBridge.shared.canIdentifyNoteWithoutPrompt ? "Granted" : "Unconfirmed")))
         }
+        guard inspectText else { return lines.joined(separator: "\n") }
         let finding: String
         if let app, FrontmostTracker.isHost(app) {
             if !enabled || (!isNotes && (scope != .global || paused || listAllows != true)) {

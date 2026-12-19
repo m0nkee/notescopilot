@@ -95,10 +95,28 @@ Task { @MainActor in
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: folder) }
             let store = try ProofreadFeedbackStore(directory: folder)
+            var live = ProofreadCheckStatus()
+            let editor = ProofreadCheckBinding(process: 42)
+            live.bind(editor)
+            let goodRange = NSRange(location: 0, length: protected.utf16.count)
+            live.observeInput(.committed(utf16Length: goodRange.length), requestedRange: goodRange)
+            let receipt = live.begin(eligible: 1, at: 1)!
             let good = try await engine.candidates(protected)
+            let goodSuggestions = try store.suggestions(good, text: protected, scope: "com.apple.TextEdit")
             let bad = try await engine.candidates(corrected)
-            check(try store.suggestions(good, text: protected, scope: "com.apple.TextEdit").isEmpty, "default preserves the revenue share")
+            check(goodSuggestions.isEmpty, "default preserves the revenue share")
+            check(live.record(goodRange, suggestions: goodSuggestions.count, for: receipt) &&
+                  live.finish(receipt, with: .checked, at: 2) && live.current?.phase == .checked &&
+                  live.current?.checkedRanges == [goodRange] && live.current?.suggestions == 0,
+                  "real local model plus committed event reports one checked sentence with zero suggestions")
             check(try store.suggestions(bad, text: corrected, scope: "com.apple.TextEdit").first?.0.new == "流程", "default first corrects the approval workflow")
+            let correctedRange = NSRange(location: 0, length: corrected.utf16.count)
+            live.observeInput(.committed(utf16Length: correctedRange.length), requestedRange: correctedRange)
+            let stale = live.begin(eligible: 1, at: 3)!
+            live.bind(ProofreadCheckBinding(process: editor.process))
+            let returned = try await engine.candidates(corrected)
+            check(!returned.isEmpty && !live.record(correctedRange, suggestions: returned.count, for: stale) &&
+                  live.current == nil, "real local result arriving after a same-process field switch is discarded")
             if FileManager.default.fileExists(atPath: pack.appendingPathComponent("context.json").path) {
                 let request = "请核对审批留成。"
                 let ranked = try await engine.candidates(request)

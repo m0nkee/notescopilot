@@ -907,6 +907,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
 
 struct SettingsView: View {
     static let showUpdatesNotification = Notification.Name("nc.showUpdates")
+    static let showProofreadingNotification = Notification.Name("nc.showProofreadingSettings")
 
     @ObservedObject private var updater: AppUpdater
     @ObservedObject private var localization = L10n.shared
@@ -996,6 +997,9 @@ struct SettingsView: View {
         .environment(\.locale, localization.locale)
         .onReceive(NotificationCenter.default.publisher(for: Self.showUpdatesNotification)) { _ in
             page = .general
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Self.showProofreadingNotification)) { _ in
+            page = .expansion
         }
         .onReceive(NotificationCenter.default.publisher(for: .init("nc.kwStatus")).receive(on: DispatchQueue.main)) { n in
             kwStatus = n.object as? KeywordListener.Status

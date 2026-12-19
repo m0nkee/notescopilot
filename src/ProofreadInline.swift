@@ -1,15 +1,6 @@
 import CoreGraphics
 import Foundation
 
-enum ProofreadComposition: String {
-    case composing = "组词中"
-    case committed = "已提交"
-    case chineseFallback = "未检测到候选窗，组词状态未核实"
-    case unknown = "输入法状态未知"
-
-    var permitsSampling: Bool { self == .committed || self == .chineseFallback }
-}
-
 struct ProofreadTextSample: Equatable {
     let cursor: Int
     let length: Int
@@ -28,8 +19,11 @@ struct ProofreadTextSample: Equatable {
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.cursor == rhs.cursor && lhs.selectionLength == rhs.selectionLength &&
-            lhs.length == rhs.length && lhs.offset == rhs.offset &&
-            lhs.text.utf16.elementsEqual(rhs.text.utf16)
+            lhs.sameText(as: rhs)
+    }
+
+    func sameText(as other: Self) -> Bool {
+        length == other.length && offset == other.offset && text.utf16.elementsEqual(other.text.utf16)
     }
 
     static let wholeFieldLimit = 2_048
@@ -85,7 +79,7 @@ struct ProofreadTextSample: Equatable {
         while left < endOfOverlap, new[left - offset] == old[left - previous.offset] { left += 1 }
         let delta = length - previous.length
         var right = max(left, min(end, previous.end + delta))
-        while right > left, right - delta > previous.offset,
+        while right > left, right - delta > max(left, previous.offset),
               new[right - 1 - offset] == old[right - 1 - delta - previous.offset] { right -= 1 }
         // Nonoverlapping windows are expected after a large paste. Prefer the
         // bounded inserted span ending at the new caret over untouched context.
@@ -152,7 +146,7 @@ struct ProofreadTextChanges {
                 return .unchanged
             }
         }
-        guard pending == sample else {
+        guard pending?.sameText(as: sample) == true else {
             pending = sample
             settlesAt = now + interval
             return .settle
@@ -258,7 +252,7 @@ struct ProofreadPendingAnalysis {
 
     mutating func matching(_ sample: ProofreadTextSample) -> ProofreadAnalysisRequest? {
         if let prior = request, prior.sample != sample {
-            if prior.sample.isComplete, sample.isComplete, prior.sample.text.utf16.elementsEqual(sample.text.utf16) {
+            if prior.sample.sameText(as: sample) {
                 request = ProofreadAnalysisRequest(sample: sample, ranges: prior.ranges, excluded: prior.excluded)
             } else {
                 request = nil

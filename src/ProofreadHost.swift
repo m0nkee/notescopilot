@@ -1,6 +1,53 @@
 import AppKit
 import Carbon
 
+// The same metadata binding supports the status badge and the text pipeline.
+// It can be discovered without asking the window or editor for any text.
+@MainActor
+struct ProofreadEditorFocus {
+    let app: NSRunningApplication
+    let field: AXUIElement
+    let window: AXUIElement
+    let page: AXUIElement?
+
+    func same(as other: Self?) -> Bool {
+        guard let other else { return false }
+        return app.processIdentifier == other.app.processIdentifier && CFEqual(window, other.window) &&
+            CFEqual(field, other.field) && page == other.page
+    }
+
+    private func frame(_ element: AXUIElement) -> CGRect? {
+        if let rect = AXText.rect(AXText.attribute(element, "AXFrame")) { return rect }
+        guard let position = AXText.attribute(element, kAXPositionAttribute), CFGetTypeID(position) == AXValueGetTypeID(),
+              let size = AXText.attribute(element, kAXSizeAttribute), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
+        var point = CGPoint.zero, dimensions = CGSize.zero
+        guard AXValueGetValue(position as! AXValue, .cgPoint, &point),
+              AXValueGetValue(size as! AXValue, .cgSize, &dimensions),
+              point.x.isFinite, point.y.isFinite, dimensions.width.isFinite, dimensions.height.isFinite else { return nil }
+        return CGRect(origin: point, size: dimensions)
+    }
+
+    var windowViewport: CGRect? {
+        guard AXText.attribute(window, kAXMinimizedAttribute) as? Bool != true else { return nil }
+        return frame(window)
+    }
+
+    func frames() -> (viewport: CGRect, window: CGRect)? {
+        guard let windowFrame = windowViewport, let fieldFrame = frame(field) else { return nil }
+        var clipped = windowFrame.intersection(fieldFrame)
+        var ancestor = AXText.element(field, kAXParentAttribute)
+        for _ in 0..<32 {
+            guard let node = ancestor, !CFEqual(node, window) else { break }
+            let role = AXText.attribute(node, kAXRoleAttribute) as? String
+            if role == kAXScrollAreaRole || role == "AXWebArea" || role == "AXClipView" {
+                if let frame = frame(node) { clipped = clipped.intersection(frame) }
+            }
+            ancestor = AXText.element(node, kAXParentAttribute)
+        }
+        return (clipped, windowFrame)
+    }
+}
+
 @MainActor
 struct ProofreadHost {
     static let knownApps = ["com.apple.Notes": "Notes", "com.apple.TextEdit": "TextEdit",
@@ -74,8 +121,16 @@ struct ProofreadHost {
     static func focused(_ app: NSRunningApplication, applicationTimeout: Float? = nil,
                         forManualSelection: Bool = false, onPause: (ProofreadInputPause) -> Void = { _ in },
                         canRead: () -> Bool = { true }) -> Self? {
+        guard let editor = focusedEditor(app, applicationTimeout: applicationTimeout, forManualSelection: forManualSelection,
+                                         onPause: onPause, canRead: canRead) else { return nil }
+        return bound(to: editor, forManualSelection: forManualSelection, onPause: onPause, canRead: canRead)
+    }
+
+    static func focusedEditor(_ app: NSRunningApplication, applicationTimeout: Float? = nil,
+                              forManualSelection: Bool = false, onPause: (ProofreadInputPause) -> Void = { _ in },
+                              canRead: () -> Bool = { true }) -> ProofreadEditorFocus? {
         let id = identity(app)
-        func reject(_ reason: ProofreadInputPause) -> Self? {
+        func reject(_ reason: ProofreadInputPause) -> ProofreadEditorFocus? {
             onPause(reason)
             ProofreadTrace.record("binding", reason.rawValue)
             return nil
@@ -83,7 +138,7 @@ struct ProofreadHost {
         guard AXIsProcessTrusted() else { return reject(.accessibilityUnavailable) }
         guard !IsSecureEventInputEnabled() else { return reject(.privateField) }
         func foreground() -> Bool {
-            canRead() && app.processIdentifier != ProcessInfo.processInfo.processIdentifier &&
+            canRead() && FrontmostTracker.isHost(app) && !IsSecureEventInputEnabled() &&
                 NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
         }
         guard foreground() else { return reject(.focusUnavailable) }
@@ -114,10 +169,22 @@ struct ProofreadHost {
         if let owner = AXText.element(field, kAXWindowAttribute) {
             guard CFEqual(owner, window) else { return reject(.focusUnavailable) }
         } else if !reachedWindow { return reject(.focusUnavailable) }
-        guard foreground(), ((AXText.attribute(field, kAXSelectedTextRangesAttribute) as? [Any])?.count ?? 0) <= 1 else {
-            return reject(.focusUnavailable)
-        }
+        guard foreground() else { return reject(.focusUnavailable) }
+        return ProofreadEditorFocus(app: app, field: field, window: window, page: page)
+    }
 
+    static func bound(to editor: ProofreadEditorFocus, forManualSelection: Bool = false,
+                      onPause: (ProofreadInputPause) -> Void = { _ in }, canRead: () -> Bool = { true }) -> Self? {
+        let (app, field, window, page) = (editor.app, editor.field, editor.window, editor.page)
+        let id = identity(app)
+        func foreground() -> Bool {
+            canRead() && !IsSecureEventInputEnabled() &&
+                NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
+        }
+        guard foreground(), ((AXText.attribute(field, kAXSelectedTextRangesAttribute) as? [Any])?.count ?? 0) <= 1 else {
+            onPause(.focusUnavailable)
+            return nil
+        }
         let doc: String?
         if id == NotesBridge.notesBundleID, !forManualSelection {
             doc = NotesBridge.shared.canIdentifyNoteWithoutPrompt ? NotesBridge.shared.selectedNoteID() : nil
@@ -127,22 +194,31 @@ struct ProofreadHost {
             doc = (value as? URL)?.absoluteString ?? value as? String
             if let doc, page != nil, let scheme = URL(string: doc)?.scheme?.lowercased(),
                ["chrome", "chrome-extension", "edge", "about", "moz-extension", "safari-extension"].contains(scheme) {
-                return reject(.privateField)
+                onPause(.privateField)
+                return nil
             }
         }
-        guard foreground(), !IsSecureEventInputEnabled() else { return reject(.focusUnavailable) }
+        guard foreground() else { onPause(.focusUnavailable); return nil }
         ProofreadTrace.record("binding", "\(id) bound web=\(page != nil) document=\(doc != nil)")
         return Self(app: app, field: field, window: window, page: page, document: doc, scope: id)
     }
 
     func same(as other: Self?) -> Bool {
         guard let other else { return false }
-        return app.processIdentifier == other.app.processIdentifier && CFEqual(field, other.field) &&
-            CFEqual(window, other.window) && page == other.page && document == other.document
+        return editorFocus.same(as: other.editorFocus) && document == other.document
     }
+
+    var editorFocus: ProofreadEditorFocus { ProofreadEditorFocus(app: app, field: field, window: window, page: page) }
     var composition: ProofreadComposition { compositionState() }
 
     func compositionState(input: HostShortcutInputSource = .current, canRead: () -> Bool = { true }) -> ProofreadComposition {
+        Self.composition(of: editorFocus, input: input, canRead: canRead)
+    }
+
+    static func composition(of editor: ProofreadEditorFocus, input: HostShortcutInputSource = .current,
+                            canRead: () -> Bool = { true }) -> ProofreadComposition {
+        let (app, field) = (editor.app, editor.field)
+        let scope = identity(app)
         ProofreadTrace.record("ime-start", "\(scope) source=\(input)")
         guard canRead(), !IsSecureEventInputEnabled() else { return .unknown }
         let metadata = FieldMetadata(field, canRead: canRead)
@@ -237,36 +313,9 @@ struct ProofreadHost {
         return NSRange(location: range.location, length: range.length)
     }
 
-    private func frame(_ element: AXUIElement) -> CGRect? {
-        if let rect = AXText.rect(AXText.attribute(element, "AXFrame")) { return rect }
-        guard let position = AXText.attribute(element, kAXPositionAttribute), CFGetTypeID(position) == AXValueGetTypeID(),
-              let size = AXText.attribute(element, kAXSizeAttribute), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
-        var point = CGPoint.zero, dimensions = CGSize.zero
-        guard AXValueGetValue(position as! AXValue, .cgPoint, &point),
-              AXValueGetValue(size as! AXValue, .cgSize, &dimensions),
-              point.x.isFinite, point.y.isFinite, dimensions.width.isFinite, dimensions.height.isFinite else { return nil }
-        return CGRect(origin: point, size: dimensions)
-    }
+    var windowViewport: CGRect? { editorFocus.windowViewport }
 
-    var windowViewport: CGRect? {
-        guard AXText.attribute(window, kAXMinimizedAttribute) as? Bool != true else { return nil }
-        return frame(window)
-    }
-
-    func viewport() -> CGRect? {
-        guard let windowFrame = windowViewport, let fieldFrame = frame(field) else { return nil }
-        var clipped = windowFrame.intersection(fieldFrame)
-        var ancestor = AXText.element(field, kAXParentAttribute)
-        for _ in 0..<32 {
-            guard let node = ancestor, !CFEqual(node, window) else { break }
-            let role = AXText.attribute(node, kAXRoleAttribute) as? String
-            if role == kAXScrollAreaRole || role == "AXWebArea" || role == "AXClipView" {
-                if let frame = frame(node) { clipped = clipped.intersection(frame) }
-            }
-            ancestor = AXText.element(node, kAXParentAttribute)
-        }
-        return clipped
-    }
+    func viewport() -> CGRect? { editorFocus.frames()?.viewport }
     func formatting(in r: CFRange, matching original: String) -> NSDictionary? {
         var range = r
         guard !IsSecureEventInputEnabled() else { return nil }
@@ -293,10 +342,17 @@ struct ProofreadSnapshot {
     let sample: ProofreadTextSample
 
     func current(timeout: Float? = nil, canRead: () -> Bool = { true }) -> Bool {
+        verifiedSample(requireSameSelection: true, timeout: timeout, canRead: canRead) != nil
+    }
+
+    func verifiedSample(requireSameSelection: Bool, timeout: Float? = nil,
+                        canRead: () -> Bool = { true }) -> ProofreadTextSample? {
         guard host.same(as: ProofreadHost.focused(host.app, applicationTimeout: timeout, canRead: canRead)),
-              host.compositionState(canRead: canRead).permitsSampling else { return false }
-        return host.textSample(canRead: canRead) == sample && canRead() &&
-            host.compositionState(canRead: canRead).permitsSampling
+              host.compositionState(canRead: canRead) == .committed,
+              let observed = host.textSample(canRead: canRead),
+              requireSameSelection ? observed == sample : observed.sameText(as: sample),
+              canRead(), host.compositionState(canRead: canRead) == .committed else { return nil }
+        return observed
     }
 
     func range(_ edit: ProofreadEdit) -> CFRange {

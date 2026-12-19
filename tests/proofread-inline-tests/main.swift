@@ -23,6 +23,16 @@ check(changes.observe(first) == .unchanged, "a delayed duplicate value signal ne
 check(changes.observe(sample(first.text, cursor: 2)) == .unchanged, "cursor-only changes never trigger inference")
 
 changes.reset(to: initial)
+check(changes.observe(first, at: 0, stableFor: 0.09) == .settle &&
+      changes.observe(sample(first.text, cursor: 2), at: 0.10, stableFor: 0.09) ==
+        .committed(NSRange(location: 5, length: 7)),
+      "selection movement within one capture does not create a second text version or restart settlement")
+let firstWindow = ProofreadTextSample(cursor: 2100, length: 3000, offset: 2080, text: "相同片段")
+let otherWindow = ProofreadTextSample(cursor: 2400, length: 3000, offset: 2380, text: "相同片段")
+check(!firstWindow.sameText(as: otherWindow),
+      "matching bytes in a different long-document window do not prove the same text version")
+
+changes.reset(to: initial)
 changes.reportValueChange()
 check(changes.observe(first) == .settle, "the first reported change starts settlement")
 for index in 1...5 {
