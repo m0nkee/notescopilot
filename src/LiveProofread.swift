@@ -661,7 +661,8 @@ final class LiveProofreadController: ObservableObject {
         defer { AXUIElementSetMessagingTimeout(system, 0) }
         func permitted(until elapsed: TimeInterval) -> Bool {
             ProcessInfo.processInfo.systemUptime < started + elapsed &&
-                hostInteraction == interaction && current(token, item.snapshot.host)
+                hostInteraction == interaction && current(token, item.snapshot.host) &&
+                HostShortcutInputSource.current == .layout
         }
         guard let prepared = item.snapshot.replacement(item.edit, checkPaste: false, timeout: timeout, canRead: {
             permitted(until: 0.065)

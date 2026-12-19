@@ -40,8 +40,9 @@ enum ProofreadFieldPolicy {
     }
 
     static func composition(isKeyboardLayout: Bool, markedLength: Int?, markedUnavailable: Bool,
-                            candidatePresent: Bool) -> ProofreadComposition {
-        if candidatePresent || markedLength.map({ $0 > 0 }) == true { return .composing }
+                            candidateWindowIsAbsent: Bool?) -> ProofreadComposition {
+        if candidateWindowIsAbsent == false || markedLength.map({ $0 > 0 }) == true { return .composing }
+        guard candidateWindowIsAbsent == true else { return .unknown }
         if markedLength == 0 || (isKeyboardLayout && markedUnavailable) { return .committed }
         return .unknown
     }

@@ -224,13 +224,28 @@ enum AXText {
         })
         if windows.contains(where: { ($0[kCGWindowOwnerPID as String] as? pid_t).map(inputPIDs.contains) == true }) { return false }
         guard canRead(), let hostWindows = AXText.attribute(application, kAXWindowsAttribute) as? [AXUIElement] else { return nil }
+        func readOptionalString(_ element: AXUIElement, _ attribute: String) -> (verified: Bool, value: String?) {
+            guard canRead() else { return (false, nil) }
+            var raw: CFTypeRef?
+            switch AXUIElementCopyAttributeValue(element, attribute as CFString, &raw) {
+            case .success:
+                let value = raw as? String
+                return (value != nil, value)
+            case .noValue, .attributeUnsupported:
+                return (true, nil)
+            default:
+                return (false, nil)
+            }
+        }
         for window in hostWindows {
-            guard canRead() else { return nil }
-            guard AXText.attribute(window, kAXSubroleAttribute) as? String == kAXDialogSubrole else { continue }
-            guard let children = AXText.attribute(window, kAXChildrenAttribute) as? [AXUIElement] else { return nil }
+            let subrole = readOptionalString(window, kAXSubroleAttribute)
+            guard subrole.verified else { return nil }
+            guard subrole.value == kAXDialogSubrole else { continue }
+            guard canRead(), let children = AXText.attribute(window, kAXChildrenAttribute) as? [AXUIElement] else { return nil }
             for child in children {
-                guard canRead() else { return nil }
-                if AXText.attribute(child, kAXIdentifierAttribute) as? String == "InputMethodCandidateList" { return false }
+                let identifier = readOptionalString(child, kAXIdentifierAttribute)
+                guard identifier.verified else { return nil }
+                if identifier.value == "InputMethodCandidateList" { return false }
             }
         }
         return canRead() ? true : nil

@@ -223,12 +223,12 @@ struct ProofreadHost {
         guard canRead(), !IsSecureEventInputEnabled() else { return .unknown }
         let metadata = FieldMetadata(field, canRead: canRead)
         guard metadata.role != nil, !metadata.isPrivate, canRead() else { return .unknown }
-        if input == .chineseIME {
-            if AXText.chineseCandidateWindowIsAbsent(in: AXUIElementCreateApplication(app.processIdentifier),
-                                                              canRead: canRead) == false {
-                ProofreadTrace.record("ime", "\(scope) candidate-present")
-                return .composing
-            }
+        let candidateWindowIsAbsent = input == .chineseIME
+            ? AXText.chineseCandidateWindowIsAbsent(in: AXUIElementCreateApplication(app.processIdentifier), canRead: canRead)
+            : true
+        if candidateWindowIsAbsent == false {
+            ProofreadTrace.record("ime", "\(scope) candidate-present")
+            return .composing
         }
         guard canRead() else { return .unknown }
         var raw: CFTypeRef?
@@ -250,7 +250,8 @@ struct ProofreadHost {
             markedLength = CFEqual(AXTextMarkerRangeCopyStartMarker(range), AXTextMarkerRangeCopyEndMarker(range)) ? 0 : 1
         }
         return ProofreadFieldPolicy.composition(isKeyboardLayout: input == .layout, markedLength: markedLength,
-            markedUnavailable: [.noValue, .attributeUnsupported, .notImplemented].contains(status), candidatePresent: false)
+            markedUnavailable: [.noValue, .attributeUnsupported, .notImplemented].contains(status),
+            candidateWindowIsAbsent: candidateWindowIsAbsent)
     }
     var writable: Bool {
         if scope == NotesBridge.notesBundleID && document == nil { return false }

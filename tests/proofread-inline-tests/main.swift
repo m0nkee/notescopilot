@@ -80,17 +80,20 @@ check(!ProofreadFieldPolicy.isPrivate(role: "AXTextArea", subrole: nil, identifi
                                       protected: false, secureEntry: false, toolbar: false),
       "ordinary private-policy metadata allows inspection")
 check(ProofreadFieldPolicy.composition(isKeyboardLayout: false, markedLength: nil, markedUnavailable: true,
-                                        candidatePresent: false) == .unknown,
+                                        candidateWindowIsAbsent: true) == .unknown,
       "a missing candidate or marked-range capability never proves IME commitment")
 check(ProofreadFieldPolicy.composition(isKeyboardLayout: false, markedLength: 2, markedUnavailable: false,
-                                        candidatePresent: false) == .composing,
+                                        candidateWindowIsAbsent: nil) == .composing,
       "marked Han from an arbitrary input method is still provisional")
 check(ProofreadFieldPolicy.composition(isKeyboardLayout: false, markedLength: 0, markedUnavailable: false,
-                                        candidatePresent: false) == .committed,
-      "an independently exposed empty marked range allows any input source")
+                                        candidateWindowIsAbsent: true) == .committed,
+      "an independently exposed empty marked range with candidate absence allows input")
 check(ProofreadFieldPolicy.composition(isKeyboardLayout: false, markedLength: 0, markedUnavailable: false,
-                                        candidatePresent: true) == .composing,
+                                        candidateWindowIsAbsent: false) == .composing,
       "a visible candidate list blocks a falsely empty marked range")
+check(ProofreadFieldPolicy.composition(isKeyboardLayout: false, markedLength: 0, markedUnavailable: false,
+                                        candidateWindowIsAbsent: nil) == .unknown,
+      "unavailable candidate evidence cannot authorize live capture or writeback with a zero marked range")
 check(ProofreadTextSample.captureRange(length: 80, selection: nil) == NSRange(location: 0, length: 80) &&
       ProofreadTextSample.captureRange(length: 3_000, selection: nil) == nil,
       "no-caret capture is limited to fields with a known small length")
