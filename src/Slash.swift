@@ -736,8 +736,7 @@ final class KeywordListener {
     }
 
     private static func createTap(options: CGEventTapOptions) -> CFMachPort? {
-        let types: [CGEventType] = [.null, .keyDown, .keyUp, .flagsChanged, .leftMouseDown, .leftMouseDragged,
-                                    .leftMouseUp, .rightMouseDown, .otherMouseDown]
+        let types: [CGEventType] = [.null, .keyDown, .keyUp, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown]
         let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
         return CGEvent.tapCreate(
             tap: .cgSessionEventTap,
@@ -762,7 +761,6 @@ final class KeywordListener {
         consumedResultKeys.removeAll()
         MainActor.assumeIsolated {
             proofreadController.noteHostInteraction()
-            proofreadController.relinquishTabRestoration()
         }
         replayHostShortcut()
         #endif
@@ -1006,15 +1004,15 @@ final class KeywordListener {
         switch command {
         case .showSuggestions:
             guard !hostShortcutPanel.isShowingWritingPanel,
-                  LiveProofreadController.shared.routeSuggestionListKey(row: nil, in: app, isEventValid: valid) else { return false }
+                  proofreadController.routeSuggestionListKey(row: nil, in: app, isEventValid: valid) else { return false }
         case .selectSuggestion(let row):
             guard !hostShortcutPanel.isShowingWritingPanel,
-                  LiveProofreadController.shared.routeSuggestionListKey(row: row, in: app, isEventValid: valid) else { return false }
+                  proofreadController.routeSuggestionListKey(row: row, in: app, isEventValid: valid) else { return false }
         case .write(let action):
             if hostShortcutPanel.isShowingWritingPanel {
                 guard hostShortcutPanel.routeHostResult(action, in: app, isEventValid: valid) else { return false }
-            } else if LiveProofreadController.shared.hasOpenSuggestionCard {
-                guard LiveProofreadController.shared.routeResultKey(action, in: app, isEventValid: valid) else { return false }
+            } else if proofreadController.hasOpenSuggestionCard {
+                guard proofreadController.routeResultKey(action, in: app, isEventValid: valid) else { return false }
             } else {
                 guard (NSApp.delegate as? AppDelegate)?.routeHostResult(action, in: app, isEventValid: valid) == true else { return false }
             }
@@ -1041,11 +1039,6 @@ final class KeywordListener {
         if event.getIntegerValueField(.eventSourceUserData) == Self.replayTag {
             return Unmanaged.passUnretained(event)
         }
-        MainActor.assumeIsolated {
-            if hostShortcutPanel.panelIsKey { proofreadController.relinquishTabRestoration() }
-            else { proofreadController.beforeTabRecoveryInput(event) }
-        }
-        if event.type == .leftMouseDragged || event.type == .leftMouseUp { return Unmanaged.passUnretained(event) }
         if routeHostShortcut(event, proxy: proxy) { return nil }
         if MainActor.assumeIsolated({ routeResultShortcut(event) }) { return nil }
         switch event.type {
@@ -1073,6 +1066,7 @@ final class KeywordListener {
             slashBuf = ""
             return nil
         }
+        MainActor.assumeIsolated { proofreadController.noteNativeKey(event) }
         #endif
         let flags = event.flags
         if !flags.intersection([.maskCommand, .maskAlternate, .maskControl]).isEmpty {

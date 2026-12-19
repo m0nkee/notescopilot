@@ -11,6 +11,7 @@ enum ResultWriteAction: String {
     static let relevantModifiers: NSEvent.ModifierFlags = [.control, .shift, .command, .option, .function, .help]
     static let relevantCGModifiers: CGEventFlags = [.maskControl, .maskShift, .maskCommand, .maskAlternate, .maskSecondaryFn, .maskHelp]
     static let selectFirst = "Select the text you want to replace, then reopen the writing tool."
+    static let placeCaret = "Place the caret where you want to insert, then reopen the writing tool."
     static let unavailable = "Writing is unavailable in this field. You can still copy the result."
 
     var hint: String { Self.modifierHint + rawValue.uppercased() }
@@ -37,6 +38,12 @@ enum ResultWriteAction: String {
         guard valid(original), valid(anchor) else { return nil }
         if self == .replace { return anchor.length > 0 ? anchor : nil }
         return CFRange(location: original.location + original.length, length: 0)
+    }
+
+    func inPlaceRange(at original: CFRange, explicitAnchor: CFRange? = nil, in value: String) -> CFRange? {
+        guard let target = range(at: original, explicitAnchor: explicitAnchor, in: value),
+              target.location == original.location, target.length == original.length else { return nil }
+        return target
     }
 }
 
@@ -193,7 +200,7 @@ enum AXText {
     static func permitsWriting(input: HostShortcutInputSource, hasNoMarkedText: @autoclosure () -> Bool,
                                candidateWindowIsAbsent: @autoclosure () -> Bool?) -> Bool {
         // Chinese candidate UI can remain active with an empty marked range.
-        hasNoMarkedText() && (input != .chineseIME || candidateWindowIsAbsent() == true)
+        input != .unsupported && hasNoMarkedText() && (input != .chineseIME || candidateWindowIsAbsent() == true)
     }
 
     private static func hasNoMarkedText(_ element: AXUIElement, input: HostShortcutInputSource,
@@ -400,10 +407,13 @@ struct InstructionInsertionTarget {
     let application: NSRunningApplication
     private let replacementAnchor: CFRange?
     var canReplace: Bool {
-        if let replacementAnchor { return replacementAnchor.length > 0 }
         switch destination {
-        case .notes(let target): return target.snapshot.range.length > 0
-        case .input(let target): return target.field.range.length > 0
+        case .notes(let target):
+            return ResultWriteAction.replace.inPlaceRange(at: target.snapshot.range, explicitAnchor: replacementAnchor,
+                                                          in: target.snapshot.documentText) != nil
+        case .input(let target):
+            return ResultWriteAction.replace.inPlaceRange(at: target.field.range, explicitAnchor: replacementAnchor,
+                                                          in: target.field.value) != nil
         }
     }
 
@@ -461,9 +471,14 @@ struct InstructionInsertionTarget {
             value = caret.field.value
             selected = caret.field.range
         }
-        guard !foreground.switchedAway, InputFieldBridge.canPaste(in: app) else { return nil }
+        let field: AXUIElement
+        switch destination {
+        case .notes(let target): field = target.snapshot.element
+        case .input(let target): field = target.element
+        }
+        guard !foreground.switchedAway, InputFieldBridge.canWriteAtSelection(in: app, field: field) else { return nil }
         if let matchingSelection {
-            guard let span = ResultWriteAction.replace.range(at: selected, in: value),
+            guard let span = ResultWriteAction.replace.inPlaceRange(at: selected, in: value),
                   (value as NSString).substring(with: NSRange(location: span.location, length: span.length))
                     .utf16.elementsEqual(matchingSelection.utf16) else { return nil }
         }
@@ -514,6 +529,14 @@ struct InstructionInsertionTarget {
         guard isValid(), !Task.isCancelled else { return L10n.text("Operation canceled.") }
         guard !text.isEmpty else { return nil }
         guard action != .replace || canReplace else { return L10n.text(ResultWriteAction.selectFirst) }
+        if action == .insert {
+            let length: Int
+            switch destination {
+            case .notes(let target): length = target.snapshot.range.length
+            case .input(let target): length = target.field.range.length
+            }
+            guard length == 0 else { return L10n.text(ResultWriteAction.placeCaret) }
+        }
         guard !foreground.switchedAway else { return L10n.text("The original app, text field, or selection changed.") }
         guard ResultWriteClaim.begin() else { return L10n.text("Another write is in progress.") }
         defer { ResultWriteClaim.end() }
@@ -636,7 +659,6 @@ enum InputFieldBridge {
 
     private static func instructionRange(in element: AXUIElement, value: String) -> CFRange? {
         guard isEditableField(element, role: AXText.attribute(element, kAXRoleAttribute) as? String),
-              AXText.isSettable(element, kAXSelectedTextRangeAttribute),
               let range = AXText.range(of: element), ResultWriteAction.insert.range(at: range, in: value) != nil,
               ((AXText.attribute(element, kAXSelectedTextRangesAttribute) as? [Any])?.count ?? 0) <= 1
         else { return nil }
@@ -969,6 +991,19 @@ enum InputFieldBridge {
         !pasteInProgress && pasteItem(in: app, retainingStyle: retainingStyle) != nil
     }
 
+    static func hasVerifiedTextEditBridge(in app: NSRunningApplication) -> Bool {
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        return app.bundleIdentifier == "com.apple.TextEdit" && os.majorVersion == 26 && os.minorVersion == 5 && os.patchVersion == 2
+    }
+
+    private static func canWriteTextEditSelection(in app: NSRunningApplication, field: AXUIElement) -> Bool {
+        hasVerifiedTextEditBridge(in: app) && AXText.isSettable(field, kAXSelectedTextAttribute)
+    }
+
+    static func canWriteAtSelection(in app: NSRunningApplication, field: AXUIElement) -> Bool {
+        canWriteTextEditSelection(in: app, field: field) || canPaste(in: app)
+    }
+
     static func pasteText(_ text: String, html: String? = nil, into app: NSRunningApplication,
                           isReady: () -> Bool, willDispatch: () -> Void = {},
                           verify: () async -> String?) async -> String? {
@@ -1038,7 +1073,7 @@ enum InputFieldBridge {
         }
 
         let field = target.field
-        guard let span = action.range(at: field.range, explicitAnchor: anchor, in: field.value),
+        guard let span = action.inPlaceRange(at: field.range, explicitAnchor: anchor, in: field.value),
               isValid(), instructionFocus(target) == .ready else { return stale }
         let role = AXText.attribute(target.element, kAXRoleAttribute) as? String
         if (role == kAXTextFieldRole || role == kAXComboBoxRole), text.rangeOfCharacter(from: .newlines) != nil {
@@ -1047,10 +1082,22 @@ enum InputFieldBridge {
         let edited = InstructionFieldSnapshot(value: field.value, range: span, editorIsEmpty: field.showsPlaceholder ? true : nil)
         let expected = edited.expectedValue(inserting: text)
         if !field.showsPlaceholder && expected.utf16.elementsEqual(field.value.utf16) { return nil }
-        return await writeVerified(text, into: app, original: field.range, target: span, element: target.element,
+        if canWriteTextEditSelection(in: app, field: target.element) {
+            guard app.isActive, isValid(), !Task.isCancelled, instructionFocus(target, matching: field) == .ready, isValid() else { return stale }
+            _ = AXUIElementSetAttributeValue(target.element, kAXSelectedTextAttribute as CFString, text as CFString)
+            guard isValid(), instructionFocus(target, checkingText: false) == .ready,
+                  let result = AXText.attribute(target.element, kAXValueAttribute) as? String,
+                  edited.verifiesInsertion(result, expected: expected, pasted: false,
+                                           editorIsEmpty: emptyProseMirrorState(in: target.element)),
+                  let caret = AXText.range(of: target.element),
+                  caret.length == 0, caret.location == span.location + text.utf16.count else {
+                return L10n.text("Couldn’t verify the final text. Check the original field.")
+            }
+            return nil
+        }
+        return await writeVerified(text, into: app, at: span,
             isReady: { range in
-                let snapshot = range.location == field.range.location && range.length == field.range.length ? field : edited
-                return isValid() && instructionFocus(target, matching: snapshot) == .ready && isValid()
+                isValid() && instructionFocus(target, matching: field) == .ready && isValid()
             }, readBack: {
                 guard isValid(), instructionFocus(target, checkingText: false) == .ready,
                       let value = AXText.attribute(target.element, kAXValueAttribute) as? String else { return .changed }
@@ -1063,29 +1110,13 @@ enum InputFieldBridge {
     enum WriteReadback { case pending, changed, verified }
 
     static func writeVerified(_ text: String, html: String? = nil, into app: NSRunningApplication,
-                              original: CFRange, target: CFRange, element: AXUIElement,
-                              isReady: (CFRange) -> Bool, readBack: () -> WriteReadback) async -> String? {
+                              at target: CFRange,
+                              isReady: (CFRange) -> Bool, willDispatch: () -> Void = {},
+                              readBack: () -> WriteReadback) async -> String? {
         let stale = L10n.text("The original app, text field, or selection changed.")
-        func setRange(_ range: CFRange) -> Bool {
-            var range = range
-            guard let parameter = AXValueCreate(.cfRange, &range) else { return false }
-            return AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, parameter) == .success
-        }
-        guard !Task.isCancelled, isReady(original) else { return stale }
-        guard canPaste(in: app, retainingStyle: html != nil) else { return L10n.text("Paste is unavailable in this app.") }
-        let moved = target.location != original.location || target.length != original.length
-        var dispatched = false
-        defer { if moved && !dispatched && isReady(target) { _ = setRange(original) } }
-        if moved {
-            guard isReady(original), setRange(target) else { return stale }
-            for attempt in 0..<12 {
-                if isReady(target) { break }
-                guard !Task.isCancelled, isReady(original), attempt < 11 else { return stale }
-                try? await Task.sleep(nanoseconds: 25_000_000)
-            }
-        }
+        guard !Task.isCancelled, isReady(target) else { return stale }
         return await pasteText(text, html: html, into: app,
-                               isReady: { !Task.isCancelled && isReady(target) }, willDispatch: { dispatched = true }) {
+                               isReady: { !Task.isCancelled && isReady(target) }, willDispatch: willDispatch) {
             for attempt in 0..<20 {
                 switch readBack() {
                 case .verified: return nil

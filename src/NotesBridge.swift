@@ -357,8 +357,7 @@ final class NotesBridge {
               AXText.attribute(editor, "AXEditable") as? Bool != false,
               (AXText.attribute(editor, kAXSelectedTextRangesAttribute) as? [Any])?.count ?? 0 <= 1,
               !AXText.isPrivateForWriting(editor), AXText.hasCommittedWritingInput(editor, in: application) else { return false }
-        // Notes can expose an editor that accepts Paste without exposing a value setter.
-        return AXText.isSettable(editor, kAXSelectedTextRangeAttribute)
+        return true
     }
 
     @MainActor
@@ -368,7 +367,7 @@ final class NotesBridge {
         let original = target.snapshot
         let editor = original.element
         let app = target.application
-        guard let span = action.range(at: original.range, explicitAnchor: anchor, in: original.documentText),
+        guard let span = action.inPlaceRange(at: original.range, explicitAnchor: anchor, in: original.documentText),
               let pasted = Self.expectedPastedText(text, html: html),
               await InstructionInsertionTarget.restoreHost(app, isValid: isValid) else { return stale }
         let application = AXUIElementCreateApplication(app.processIdentifier)
@@ -396,8 +395,7 @@ final class NotesBridge {
             if html != nil { return L10n.text("The text is unchanged. Copy the result to apply formatting separately.") }
             return isCurrent(original) && editorIsCurrent() ? nil : stale
         }
-        return await InputFieldBridge.writeVerified(text, html: html, into: app, original: original.range,
-            target: span, element: editor, isReady: { targetRange in
+        return await InputFieldBridge.writeVerified(text, html: html, into: app, at: span, isReady: { targetRange in
                 guard editorIsCurrent(), let current = readTextSnapshot(), original.noteID == current.noteID,
                       CFEqual(current.element, editor), current.range.location == targetRange.location,
                       current.range.length == targetRange.length,
@@ -580,8 +578,10 @@ final class NotesBridge {
               range.length <= size - range.location else { return L10n.text("Writing was canceled because the target range is invalid.") }
         guard isOperationValid() else { return L10n.text("Operation canceled.") }
         if let replacementWriter { willWrite(); return replacementWriter(snap, range, text, html) }
-        guard setSelectionRange(snap.element, range) else { return L10n.text("Writing was canceled because the original selection couldn't be found.") }
-        didSelect()
+        if range.location != snap.range.location || range.length != snap.range.length {
+            guard setSelectionRange(snap.element, range) else { return L10n.text("Writing was canceled because the original selection couldn't be found.") }
+            didSelect()
+        }
         let selected = (snap.documentText as NSString).substring(with: NSRange(location: range.location, length: range.length))
         let target = SelectionSnapshot(element: snap.element, range: range, text: selected, bounds: snap.bounds,
                                        noteID: snap.noteID, documentText: snap.documentText)

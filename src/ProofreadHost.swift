@@ -220,7 +220,7 @@ struct ProofreadHost {
         let (app, field) = (editor.app, editor.field)
         let scope = identity(app)
         ProofreadTrace.record("ime-start", "\(scope) source=\(input)")
-        guard canRead(), !IsSecureEventInputEnabled() else { return .unknown }
+        guard canRead(), !IsSecureEventInputEnabled(), input != .unsupported else { return .unknown }
         let metadata = FieldMetadata(field, canRead: canRead)
         guard metadata.role != nil, !metadata.isPrivate, canRead() else { return .unknown }
         let candidateWindowIsAbsent = input == .chineseIME
@@ -253,12 +253,6 @@ struct ProofreadHost {
             markedUnavailable: [.noValue, .attributeUnsupported, .notImplemented].contains(status),
             candidateWindowIsAbsent: candidateWindowIsAbsent)
     }
-    var writable: Bool {
-        if scope == NotesBridge.notesBundleID && document == nil { return false }
-        guard AXText.isSettable(field, kAXSelectedTextRangeAttribute) else { return false }
-        if page != nil { return document?.isEmpty == false }
-        return AXText.isSettable(field, kAXSelectedTextAttribute)
-    }
     func textSample(canRead: () -> Bool = { true }) -> ProofreadTextSample? {
         ProofreadTrace.record("capture-start", scope)
         guard canRead(), !IsSecureEventInputEnabled(), let length = textLength else {
@@ -287,6 +281,42 @@ struct ProofreadHost {
         guard let range = AXText.range(of: field), range.location >= 0, range.location != NSNotFound,
               range.length >= 0, range.length <= Int.max - range.location else { return nil }
         return NSRange(location: range.location, length: range.length)
+    }
+
+    var selectedText: String? { AXText.attribute(field, kAXSelectedTextAttribute) as? String }
+
+    private static let replaceRangeAttribute = "AXReplaceRangeWithText"
+
+    func supportsRangeReplacement(canRead: () -> Bool = { true }) -> Bool {
+        // The AX transport is public. This mutation attribute and payload are
+        // not a documented cross-host contract. Only enable the verified host
+        // and macOS version, and verify its advertisement on the current field.
+        guard page == nil, InputFieldBridge.hasVerifiedTextEditBridge(in: app),
+              canRead(), AXText.attribute(field, kAXRoleAttribute) as? String == kAXTextAreaRole, canRead() else { return false }
+        var names: CFArray?
+        return AXUIElementCopyParameterizedAttributeNames(field, &names) == .success && canRead() &&
+            (names as? [String])?.contains(Self.replaceRangeAttribute) == true
+    }
+
+    func dispatchRangeReplacement(in range: CFRange, source: String, text: String, caret: Int,
+                                  canWrite: () -> Bool) -> Bool {
+        var span = range
+        let application = AXUIElementCreateApplication(app.processIdentifier)
+        guard let value = AXValueCreate(.cfRange, &span), canWrite(), app.isActive,
+              AXText.attribute(application, kAXFrontmostAttribute) as? Bool == true, canWrite(),
+              let keyWindow = AXText.element(application, kAXFocusedWindowAttribute), CFEqual(keyWindow, window),
+              AXText.attribute(window, kAXMainAttribute) as? Bool == true,
+              AXText.attribute(window, kAXMinimizedAttribute) as? Bool == false, canWrite(),
+              AXText.attribute(field, kAXFocusedAttribute) as? Bool == true, canWrite(),
+              (AXText.parameter(field, kAXStringForRangeParameterizedAttribute, value) as? String)?
+                .utf16.elementsEqual(source.utf16) == true, canWrite(),
+              selectedRange == NSRange(location: caret, length: 0), selectedText == "", canWrite() else { return false }
+        let arguments = ["AXReplacementRange": value, "AXReplacementText": text as CFString] as CFDictionary
+        var result: CFTypeRef?
+        let status = AXUIElementCopyParameterizedAttributeValue(field, Self.replaceRangeAttribute as CFString, arguments, &result)
+        let acknowledged = status == .success && result.map { CFGetTypeID($0) == CFBooleanGetTypeID() && CFEqual($0, kCFBooleanTrue) } == true
+        ProofreadTrace.record("write-dispatch", "\(scope) range-replacement status=\(status.rawValue) acknowledged=\(acknowledged)")
+        return true
     }
 
     func text(in span: NSRange, fieldLength: Int, canRead: () -> Bool = { true }) -> String? {
@@ -318,22 +348,18 @@ struct ProofreadHost {
 
     func viewport() -> CGRect? { editorFocus.frames()?.viewport }
     func formatting(in r: CFRange, matching original: String) -> NSDictionary? {
+        ProofreadEditFormatting.uniform(attributedText(in: r), matching: original)
+    }
+
+    func attributedText(in r: CFRange) -> NSAttributedString? {
         var range = r
         guard !IsSecureEventInputEnabled() else { return nil }
         let metadata = FieldMetadata(field)
         guard metadata.role != nil, !metadata.isPrivate,
               let value = AXValueCreate(.cfRange, &range) else { return nil }
-        let rich = AXText.parameter(field, kAXAttributedStringForRangeParameterizedAttribute, value) as? NSAttributedString
-        return ProofreadEditFormatting.uniform(rich, matching: original)
+        return AXText.parameter(field, kAXAttributedStringForRangeParameterizedAttribute, value) as? NSAttributedString
     }
-    func setRange(_ r: CFRange) -> Bool {
-        setRangeResult(r) == .success
-    }
-    func setRangeResult(_ r: CFRange, canSet: () -> Bool = { true }) -> AXError? {
-        var range = r
-        guard let v = AXValueCreate(.cfRange, &range), canSet() else { return nil }
-        return AXUIElementSetAttributeValue(field, kAXSelectedTextRangeAttribute as CFString, v)
-    }
+
 }
 
 @MainActor
@@ -346,10 +372,11 @@ struct ProofreadSnapshot {
         verifiedSample(requireSameSelection: true, timeout: timeout, canRead: canRead) != nil
     }
 
-    func verifiedSample(requireSameSelection: Bool, timeout: Float? = nil,
+    func verifiedSample(requireSameSelection: Bool, selected expected: NSRange? = nil, timeout: Float? = nil,
                         canRead: () -> Bool = { true }) -> ProofreadTextSample? {
         guard host.same(as: ProofreadHost.focused(host.app, applicationTimeout: timeout, canRead: canRead)),
               host.compositionState(canRead: canRead) == .committed,
+              expected == nil || (canRead() && host.selectedRange == expected),
               let observed = host.textSample(canRead: canRead),
               requireSameSelection ? observed == sample : observed.sameText(as: sample),
               canRead(), host.compositionState(canRead: canRead) == .committed else { return nil }
@@ -379,495 +406,136 @@ struct ProofreadSnapshot {
         let target: CFRange
         let sampleRange: NSRange
         let formatting: NSDictionary
+        let caretForRangeWrite: Int?
+        let usesPaste: Bool
+        let expectedStyles: NSAttributedString?
+
+        var existingSelection: NSRange {
+            caretForRangeWrite.map { NSRange(location: $0, length: 0) } ?? sampleRange
+        }
+
+        func caretAfterWrite(_ replacementLength: Int) -> Int {
+            guard let caretForRangeWrite else { return target.location + replacementLength }
+            return caretForRangeWrite >= NSMaxRange(sampleRange) ? caretForRangeWrite + replacementLength - target.length : caretForRangeWrite
+        }
     }
 
-    func replacement(_ edit: ProofreadEdit, checkPaste: Bool = true, timeout: Float? = nil,
+    func replacement(_ edit: ProofreadEdit, forPresentation: Bool = false, timeout: Float? = nil,
                      canRead: () -> Bool = { true }) -> Replacement? {
         guard let source = Range(edit.range, in: sentence.text),
               sentence.text[source].utf16.elementsEqual(edit.old.utf16), !edit.old.isEmpty, !edit.new.isEmpty,
-              !edit.old.utf16.elementsEqual(edit.new.utf16), sample.isComplete, sample.hasCaret,
+              !edit.old.utf16.elementsEqual(edit.new.utf16), sample.isComplete,
               sample.length - edit.old.utf16.count + edit.new.utf16.count <= ProofreadTextSample.wholeFieldLimit else { return nil }
+        guard (host.scope != NotesBridge.notesBundleID && host.page == nil) || host.document?.isEmpty == false else { return nil }
         let target = range(edit)
-        guard target.location >= sample.offset, target.location <= sample.end,
-              target.length <= sample.end - target.location else { return nil }
-        let sampleRange = NSRange(location: target.location - sample.offset, length: target.length)
-        guard let source = Range(sampleRange, in: sample.text), sample.text[source].utf16.elementsEqual(edit.old.utf16),
-              canRead(), host.writable, current(timeout: timeout, canRead: canRead) else {
-            ProofreadTrace.record("preflight", "\(host.scope) source-range-or-writability-rejected")
-            return nil
+        let span = NSRange(location: target.location, length: target.length)
+        guard let source = Range(span, in: sample.text), sample.text[source].utf16.elementsEqual(edit.old.utf16),
+              canRead(), let live = verifiedSample(requireSameSelection: false, timeout: timeout, canRead: canRead) else { return nil }
+        let userSelectedTarget = live.cursor == span.location && live.selectionLength == span.length
+        var rangeCaret = !userSelectedTarget && live.hasCaret &&
+            (live.cursor < span.location || live.cursor >= NSMaxRange(span)) && host.supportsRangeReplacement(canRead: canRead)
+            ? live.cursor : nil
+        guard forPresentation || userSelectedTarget || rangeCaret != nil, canRead(),
+              let formatting = host.formatting(in: target, matching: edit.old), canRead() else { return nil }
+        var expectedStyles: NSAttributedString?
+        if rangeCaret != nil {
+            if let complete = host.attributedText(in: CFRange(location: 0, length: sample.length)), canRead(),
+               complete.string.utf16.elementsEqual(sample.text.utf16),
+               let attributes = formatting as? [NSAttributedString.Key: Any] {
+                let styled = NSMutableAttributedString(attributedString: ProofreadEditFormatting.visibleRuns(complete))
+                styled.replaceCharacters(in: span, with: NSAttributedString(string: edit.new, attributes: attributes))
+                expectedStyles = styled
+            } else {
+                rangeCaret = nil
+            }
         }
-        guard let formatting = host.formatting(in: target, matching: edit.old), canRead() else {
-            ProofreadTrace.record("preflight", "\(host.scope) style-unverified-or-mixed")
-            return nil
-        }
-        if checkPaste, host.page != nil, !InputFieldBridge.canPaste(in: host.app) {
-            ProofreadTrace.record("preflight", "\(host.scope) browser-paste-unavailable")
-            return nil
-        }
-        ProofreadTrace.record("preflight", "\(host.scope) eligible")
-        return Replacement(target: target, sampleRange: sampleRange, formatting: formatting)
+        guard canRead(), forPresentation || userSelectedTarget || rangeCaret != nil else { return nil }
+        let usesPaste = rangeCaret == nil && (host.page != nil || !AXText.isSettable(host.field, kAXSelectedTextAttribute))
+        return Replacement(target: target, sampleRange: span, formatting: formatting, caretForRangeWrite: rangeCaret,
+                           usesPaste: usesPaste, expectedStyles: expectedStyles)
     }
 
     enum Outcome { case verified(ProofreadSnapshot), notWritten, uncertain }
 
-    func dispatchTab(_ edit: ProofreadEdit, prepared: Replacement, timeout: Float,
-                     recovery: inout ProofreadTabSelection, canWrite: () -> Bool,
-                     canRestore: () -> Bool) -> ProofreadTabWrite.Disposition {
-        typealias Readback = ProofreadTabWrite.Readback
-        typealias SelectionRequest = ProofreadTabWrite.SelectionRequest
-        let target = prepared.target
-        let original = CFRange(location: sample.cursor, length: 0)
-        func trace(_ step: String, _ result: @autoclosure () -> String) {
-            ProofreadTrace.record("tab-check", "\(host.scope) \(step) \(result())")
-        }
-        func missingBinding(_ step: String) -> Readback {
-            let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier == host.app.processIdentifier
-            trace(step, "binding-unavailable foreground-match=\(foreground)")
-            return foreground ? .unavailable : .changed
-        }
-        func bound(_ step: String, _ permitted: () -> Bool) -> Readback {
-            guard permitted() else { return missingBinding(step) }
-            guard let live = ProofreadHost.focused(host.app, applicationTimeout: timeout, canRead: permitted) else {
-                return missingBinding(step)
-            }
-            let same = host.same(as: live)
-            trace(step, "binding-match=\(same) field-match=\(CFEqual(host.field, live.field)) " +
-                "window-match=\(CFEqual(host.window, live.window)) document-match=\(host.document == live.document) " +
-                "document-present=\(live.document != nil)")
-            guard same else { return .changed }
-            let state = host.compositionState(canRead: permitted)
-            trace(step, "composition=\(state)")
-            guard permitted() else { return missingBinding(step) }
-            return state == .committed ? .verified : .changed
-        }
-        func setSelection(_ range: CFRange, _ step: String, _ permitted: () -> Bool) -> SelectionRequest {
-            guard let status = host.setRangeResult(range, canSet: permitted) else {
-                trace(step, "not-dispatched range=\(range.location)/\(range.length)")
-                return .notDispatched
-            }
-            trace(step, "status=\(status.rawValue) acknowledged=\(status == .success) " +
-                "range=\(range.location)/\(range.length)")
-            return status == .success ? .acknowledged : .unconfirmed
-        }
-        func attribute(_ key: String, _ step: String) -> CFTypeRef? {
-            var value: CFTypeRef?
-            let status = AXUIElementCopyAttributeValue(host.field, key as CFString, &value)
-            trace(step, "\(key) status=\(status.rawValue)")
-            return status == .success ? value : nil
-        }
-        func rangeMatches(_ value: CFTypeRef?, _ expected: CFRange, _ step: String,
-                          admittingSelection: Bool = false) -> Readback {
-            guard let value, CFGetTypeID(value) == AXValueGetTypeID() else {
-                trace(step, "selected-range unavailable"); return .unavailable
-            }
-            var live = CFRange()
-            guard AXValueGetValue(value as! AXValue, .cfRange, &live),
-                  live.location >= 0, live.location != NSNotFound, live.length >= 0 else {
-                trace(step, "selected-range invalid"); return .changed
-            }
-            let result = ProofreadTabWrite.matchRange(NSRange(location: live.location, length: live.length),
-                expected: NSRange(location: expected.location, length: expected.length),
-                pendingAt: admittingSelection ? NSRange(location: original.location, length: original.length) : nil)
-            trace(step, "selected-range match=\(result == .verified) actual=\(live.location)/\(live.length)")
-            if result == .unavailable { trace(step, "selected-range waiting-for-target") }
-            return result
-        }
-        func textMatches(_ value: CFTypeRef?, _ step: String) -> Readback {
-            guard let text = value as? String else {
-                trace(step, "selected-text unavailable"); return .unavailable
-            }
-            guard !text.isEmpty else {
-                trace(step, "selected-text unavailable length=0"); return .unavailable
-            }
-            let matches = text.utf16.elementsEqual(edit.old.utf16)
-            trace(step, "selected-text match=\(matches) length=\(text.utf16.count)")
-            return matches ? .verified : .changed
-        }
-        func lengthMatches(_ value: CFTypeRef?, _ step: String) -> Readback {
-            guard let length = (value as? NSNumber)?.intValue else {
-                trace(step, "source-length unavailable"); return .unavailable
-            }
-            trace(step, "source-length match=\(length == sample.length) actual=\(length)")
-            return length == sample.length ? .verified : .changed
-        }
-        func exactSource(_ step: String, _ permitted: () -> Bool) -> Readback {
-            guard permitted() else { trace(step, "source-budget-or-ownership"); return .unavailable }
-            var span = CFRange(location: sample.offset, length: sample.end - sample.offset)
-            guard let parameter = AXValueCreate(.cfRange, &span) else { return .changed }
-            var value: CFTypeRef?
-            let status = AXUIElementCopyParameterizedAttributeValue(host.field, kAXStringForRangeParameterizedAttribute as CFString,
-                                                                     parameter, &value)
-            trace(step, "source-span status=\(status.rawValue)")
-            let text: String
-            if status == .success, let exact = value as? String {
-                text = exact
-            } else if [.cannotComplete, .noValue, .parameterizedAttributeUnsupported].contains(status), permitted() {
-                value = nil
-                let fallback = AXUIElementCopyParameterizedAttributeValue(host.field,
-                    kAXAttributedStringForRangeParameterizedAttribute as CFString, parameter, &value)
-                trace(step, "attributed-source-span status=\(fallback.rawValue)")
-                guard fallback == .success, let attributed = value as? NSAttributedString else { return .unavailable }
-                text = attributed.string
-            } else { return .unavailable }
-            let matches = text.utf16.elementsEqual(sample.text.utf16)
-            trace(step, "source-span match=\(matches) length=\(text.utf16.count)")
-            return matches ? .verified : .changed
-        }
-        func selected(_ step: String, _ permitted: () -> Bool) -> Bool {
-            permitted() &&
-                textMatches(attribute(kAXSelectedTextAttribute, step), step) == .verified &&
-                permitted() && rangeMatches(attribute(kAXSelectedTextRangeAttribute, step), target, step) == .verified &&
-                permitted()
-        }
-        func ready(_ step: String) -> Readback {
-            guard canWrite() else { return missingBinding(step) }
-            let range = rangeMatches(attribute(kAXSelectedTextRangeAttribute, step), target, step, admittingSelection: true)
-            guard range == .verified else { return range }
-            guard canWrite() else { return missingBinding(step) }
-            let text = textMatches(attribute(kAXSelectedTextAttribute, step), step)
-            guard text == .verified else { return text }
-            recovery.sawTarget = true
-            for name in [kAXSelectedTextRangeAttribute, kAXSelectedTextAttribute] {
-                guard canWrite() else { return missingBinding(step) }
-                var writable = DarwinBoolean(false)
-                let status = AXUIElementIsAttributeSettable(host.field, name as CFString, &writable)
-                trace(step, "writable \(name) status=\(status.rawValue) settable=\(writable.boolValue)")
-                if status == .cannotComplete || status == .noValue { return .unavailable }
-                guard status == .success, writable.boolValue else { return .rejected }
-            }
-            guard canWrite() else { return missingBinding(step) }
-            var selectedRange = target
-            guard let parameter = AXValueCreate(.cfRange, &selectedRange) else { return .changed }
-            var raw: CFTypeRef?
-            let status = AXUIElementCopyParameterizedAttributeValue(host.field,
-                kAXAttributedStringForRangeParameterizedAttribute as CFString, parameter, &raw)
-            trace(step, "style status=\(status.rawValue)")
-            if status == .cannotComplete || status == .noValue { return .unavailable }
-            guard status == .success, let attributed = raw as? NSAttributedString else { return .rejected }
-            let formatting = ProofreadEditFormatting.uniform(attributed, matching: edit.old)
-            trace(step, "style-verified=\(formatting != nil) style-match=\(formatting == prepared.formatting)")
-            guard formatting == prepared.formatting else { return .rejected }
-            return bound(step, canWrite)
-        }
-        func finalRead(_ retry: Bool) -> Readback {
-            let step = retry ? "final-retry" : "final"
-            // Match the native click/Undo order: rebind and verify source
-            // after selecting, before asking the host to read that selection.
-            let ownership = retry ? "retry-before-selection-read" : "before-selection-read"
-            let binding = bound(ownership, canWrite)
-            guard binding == .verified else { return binding }
-            let beforeSelection = exactSource(ownership, canWrite)
-            guard beforeSelection == .verified else { return beforeSelection }
-            let evidence = ready(retry ? "selected-retry" : "selected")
-            guard evidence == .verified else { return evidence }
-            let source = exactSource(step, canWrite)
-            guard source == .verified else { return source }
-            let bindingBeforeWrite = focusProof(step, canWrite)
-            guard bindingBeforeWrite == .verified else { return bindingBeforeWrite }
-            guard canWrite() else { return missingBinding(step) }
-            if retry {
-                let length = lengthMatches(attribute(kAXNumberOfCharactersAttribute, step), step)
-                guard length == .verified else { return length }
-                guard canWrite() else { return missingBinding(step) }
-                let text = textMatches(attribute(kAXSelectedTextAttribute, step), step)
-                guard text == .verified else { return text }
-                guard canWrite() else { return missingBinding(step) }
-                return rangeMatches(attribute(kAXSelectedTextRangeAttribute, step), target, step)
-            }
-            let keys = [kAXNumberOfCharactersAttribute, kAXSelectedTextRangeAttribute, kAXSelectedTextAttribute]
-            var raw: CFArray?
-            let status = AXUIElementCopyMultipleAttributeValues(host.field, keys as CFArray, [], &raw)
-            trace(step, "selected-attributes status=\(status.rawValue)")
-            guard status == .success, let values = raw as? [AnyObject], values.count == keys.count else { return .unavailable }
-            let attributes: [CFTypeRef?] = zip(keys, values).map { key, value in
-                if CFGetTypeID(value) == AXValueGetTypeID(), AXValueGetType(value as! AXValue) == .axError {
-                    var failure = AXError.failure
-                    if AXValueGetValue(value as! AXValue, .axError, &failure) {
-                        trace(step, "\(key) status=\(failure.rawValue)")
-                    }
-                    return nil
-                }
-                return value
-            }
-            let checks = [lengthMatches(attributes[0], step), rangeMatches(attributes[1], target, step),
-                          textMatches(attributes[2], step)]
-            if checks.contains(.changed) { return .changed }
-            return checks.contains(.unavailable) ? .unavailable : .verified
-        }
-        func focusProof(_ step: String, _ permitted: () -> Bool) -> Readback {
-            guard permitted() else { return missingBinding(step) }
-            let app = AXUIElementCreateApplication(host.app.processIdentifier)
-            guard AXUIElementSetMessagingTimeout(app, timeout) == .success,
-                  let window = AXText.element(app, kAXFocusedWindowAttribute) else { return missingBinding(step) }
-            guard CFEqual(window, host.window) else {
-                trace(step, "window-match=false")
-                return .changed
-            }
-            guard permitted(), let field = AXText.element(app, kAXFocusedUIElementAttribute) else {
-                return missingBinding(step)
-            }
-            guard CFEqual(field, host.field) else {
-                trace(step, "field-match=false")
-                return .changed
-            }
-            guard permitted() else { return missingBinding(step) }
-            var document: CFTypeRef?
-            let status = AXUIElementCopyAttributeValue(window, kAXDocumentAttribute as CFString, &document)
-            guard status == .success ||
-                    (host.document == nil && [.noValue, .attributeUnsupported].contains(status)) else {
-                return .unavailable
-            }
-            let documentID = (document as? URL)?.absoluteString ?? document as? String
-            guard document == nil || documentID != nil else { return .unavailable }
-            let matches = documentID == host.document
-            trace(step, "window-match=true field-match=true document-match=\(matches)")
-            guard matches else { return .changed }
-            return permitted() ? .verified : missingBinding(step)
-        }
-        func originalReadback(_ step: String) -> Bool {
-            guard canRestore(), current(timeout: timeout, canRead: canRestore),
-                  focusProof(step, canRestore) == .verified, canRestore() else {
-                trace(step, "original-caret-and-source-unverified")
-                return false
-            }
-            var raw: CFTypeRef?
-            let status = AXUIElementCopyAttributeValue(host.field, kAXSelectedTextAttribute as CFString, &raw)
-            let empty = (status == .success && (raw as? String)?.isEmpty == true) ||
-                (status == .noValue && raw == nil)
-            trace(step, "selected-text status=\(status.rawValue) empty=\(empty)")
-            return empty && canRestore() &&
-                rangeMatches(attribute(kAXSelectedTextRangeAttribute, step), original, step) == .verified && canRestore()
-        }
-        func resolveWithoutWrite(_: SelectionRequest) -> ProofreadTabWrite.NoWriteEvidence {
-            guard bound("no-write", canRestore) == .verified, canRestore() else { return .unresolved }
-            let range = attribute(kAXSelectedTextRangeAttribute, "no-write")
-            // Even an acknowledged selection request can disagree with a
-            // read of the old caret. Restore only a selection we can identify.
-            guard rangeMatches(range, target, "no-write") == .verified, canRestore(),
-                  lengthMatches(attribute(kAXNumberOfCharactersAttribute, "restore"), "restore") == .verified,
-                  exactSource("restore", canRestore) == .verified, focusProof("restore", canRestore) == .verified,
-                  selected("restore", canRestore) else { return .unresolved }
-            recovery.sawTarget = true
-            let request = setSelection(original, "restore-select", canRestore)
-            recovery.restoreSent = request != .notDispatched
-            guard request == .acknowledged else { return .unresolved }
-            let restored = originalReadback("restored")
-            recovery.caretRestored = restored
-            if restored { recovery.mayRestore = false }
-            ProofreadTrace.record("selection", "\(host.scope) tab-restoration verified=\(restored)")
-            return restored ? .restored : .unresolved
-        }
-        guard canWrite(), lengthMatches(attribute(kAXNumberOfCharactersAttribute, "preselect"), "preselect") == .verified,
-              exactSource("preselect", canWrite) == .verified, focusProof("preselect", canWrite) == .verified, canWrite(),
-              rangeMatches(attribute(kAXSelectedTextRangeAttribute, "preselect"), original, "preselect") == .verified,
-              canWrite() else { return .pass }
-        return ProofreadTabWrite.run(select: {
-            let request = setSelection(target, "select", canWrite)
-            recovery.selectionAcknowledged = request == .acknowledged
-            return request
-        }, ready: {
-            let proof = ProofreadTabWrite.verify(canRead: canWrite, read: finalRead)
-            if proof == .changed { recovery.mayRestore = false }
-            return proof
-        }, resolveWithoutWrite: resolveWithoutWrite, write: {
-            guard canWrite() else { trace("write", "not-dispatched"); return nil }
-            let started = ProcessInfo.processInfo.systemUptime * 1_000
-            let result = AXUIElementSetAttributeValue(host.field, kAXSelectedTextAttribute as CFString, edit.new as CFString)
-            ProofreadTrace.record("write-dispatch", "\(host.scope) attempted tab")
-            trace("write", "status=\(result.rawValue) call-start-ms=\(started)")
-            return result == .success
-        })
+    private func readyToWrite(_ edit: ProofreadEdit, prepared: Replacement?, timeout: Float? = nil,
+                              permitted: () -> Bool) -> Replacement? {
+        guard permitted(), let current = replacement(edit, timeout: timeout, canRead: permitted),
+              prepared.map({ $0.existingSelection == current.existingSelection && $0.formatting == current.formatting &&
+                  $0.usesPaste == current.usesPaste && $0.expectedStyles == current.expectedStyles }) ?? true,
+              permitted(), host.same(as: ProofreadHost.focused(host.app, applicationTimeout: timeout, canRead: permitted)), permitted(),
+              host.selectedText?.utf16.elementsEqual((current.caretForRangeWrite == nil ? edit.old : "").utf16) == true,
+              permitted(), host.selectedRange == current.existingSelection, permitted() else { return nil }
+        return current
     }
 
-    func apply(_ edit: ProofreadEdit, prepared: Replacement, ownsOperation: () -> Bool, beginDispatch: () -> Void,
-               valid: () -> Bool) async -> Outcome {
+    func dispatchNative(_ edit: ProofreadEdit, prepared: Replacement? = nil, timeout: Float? = nil,
+                        permitted: () -> Bool) -> Replacement? {
+        guard host.page == nil, let ready = readyToWrite(edit, prepared: prepared, timeout: timeout, permitted: permitted),
+              !ready.usesPaste else { return nil }
+        if timeout != nil {
+            let app = AXUIElementCreateApplication(host.app.processIdentifier)
+            guard AXUIElementSetMessagingTimeout(app, 0.050) == .success, permitted() else { return nil }
+        }
+        if let caret = ready.caretForRangeWrite {
+            guard host.dispatchRangeReplacement(in: ready.target, source: edit.old, text: edit.new, caret: caret,
+                                                canWrite: permitted) else { return nil }
+        } else {
+            let result = AXUIElementSetAttributeValue(host.field, kAXSelectedTextAttribute as CFString, edit.new as CFString)
+            ProofreadTrace.record("write-dispatch", "\(host.scope) selected-text status=\(result.rawValue)")
+        }
+        // Verification uses the resulting document. Neither a false receipt nor
+        // a transport timeout permits a second write or delivery of the same Tab.
+        return ready
+    }
+
+    func apply(_ edit: ProofreadEdit, prepared: Replacement, valid: () -> Bool,
+               verifyNative: (Replacement) async -> Outcome) async -> Outcome {
         guard valid(), ResultWriteClaim.begin() else { return .notWritten }
         defer { ResultWriteClaim.end() }
-        guard let checked = replacement(edit), checked.formatting == prepared.formatting else { return .notWritten }
-        let target = checked.target
-        let originalCaret = CFRange(location: sample.cursor, length: 0)
-        let browser = host.page != nil
-        var originalBrowserText: String?
-        var browserSelectionLost = false
-        func sameRange(_ lhs: CFRange, _ rhs: CFRange) -> Bool {
-            lhs.location == rhs.location && lhs.length == rhs.length
+        if !prepared.usesPaste {
+            guard let written = dispatchNative(edit, prepared: prepared, permitted: valid) else { return .notWritten }
+            return await verifyNative(written)
         }
-        func sourceStillBound() -> Bool {
-            ownsOperation() && host.same(as: ProofreadHost.focused(host.app)) && host.composition == .committed
-        }
-        func bound() -> Bool {
-            valid() && sourceStillBound()
-        }
-        func sourceTextMatches() -> Bool {
-            host.textLength == sample.length &&
-                host.text(in: NSRange(location: sample.offset, length: sample.end - sample.offset), fieldLength: sample.length)?
-                    .utf16.elementsEqual(sample.text.utf16) == true
-        }
-        func selection() -> ProofreadSelectionWrite.Selection {
-            guard sourceStillBound(), sourceTextMatches(), let live = AXText.range(of: host.field) else { return .changed }
-            if sameRange(live, originalCaret) { return .pending }
-            guard sameRange(live, target) else { return .changed }
-            guard let selected = AXText.attribute(host.field, kAXSelectedTextAttribute) as? String, !selected.isEmpty else {
-                return .pending
+        var dispatched = false
+        var outcome = Outcome.uncertain
+        _ = await InputFieldBridge.writeVerified(edit.new, into: host.app, at: prepared.target, isReady: { _ in
+            readyToWrite(edit, prepared: prepared, permitted: valid) != nil
+        }, willDispatch: {
+            dispatched = true
+            ProofreadTrace.record("write-dispatch", "\(host.scope) paste into existing selection")
+        }, readBack: {
+            outcome = verifyWrite(edit, prepared: prepared, valid: valid)
+            if case .verified = outcome { return .verified }
+            guard valid(), verifiedSample(requireSameSelection: false, selected: prepared.sampleRange, canRead: valid) != nil else {
+                return .changed
             }
-            return selected.utf16.elementsEqual(edit.old.utf16) ? .target : .changed
-        }
-        var restoringSelection = false
-        func restoreIfOwned() {
-            guard sourceStillBound() else { return }
-            if browser {
-                guard let originalBrowserText, let value = AXText.attribute(host.field, kAXValueAttribute) as? String,
-                      value.utf16.elementsEqual(originalBrowserText.utf16) else { return }
-            }
-            guard selection() == .target, ownsOperation() else { return }
-            restoringSelection = host.setRange(originalCaret)
-            ProofreadTrace.record("selection", "\(host.scope) restore-before-write acknowledged=\(restoringSelection)")
-        }
-        func ready() -> Bool {
-            valid() && selection() == .target && host.writable && host.formatting(in: target, matching: edit.old) == prepared.formatting
-                && bound() && sourceTextMatches() && AXText.range(of: host.field).map { sameRange($0, target) } == true
-        }
-        func dispatch() {
-            beginDispatch()
-            ProofreadTrace.record("write-dispatch", "\(host.scope) attempted")
-        }
-        let result: ProofreadSelectionWrite.Result
-        if host.scope == NotesBridge.notesBundleID {
-            guard let snap = NotesBridge.shared.readTextSnapshot(), snap.noteID == host.document, CFEqual(snap.element, host.field),
-                  sameRange(snap.range, originalCaret), current(), bound() else { return .notWritten }
-            var selected = false, dispatched = false
-            let error = NotesBridge.shared.replaceText(in: snap, range: target, with: edit.new, retryWithPaste: false,
-                                                       didSelect: { selected = true },
-                                                       willWrite: { dispatched = true; dispatch() }, isOperationValid: {
-                bound() && host.writable && host.formatting(in: target, matching: edit.old) == prepared.formatting
-            })
-            if selected && !dispatched { restoreIfOwned() }
-            result = error == nil && dispatched ? .verified : dispatched ? .attempted : .notWritten
-        } else {
-            var deadline = TimeInterval.zero
-            if browser {
-                guard let value = AXText.attribute(host.field, kAXValueAttribute) as? String,
-                      value.utf16.count == sample.length else { return .notWritten }
-                originalBrowserText = value
-            }
-            result = await ProofreadSelectionWrite.run(attempts: browser ? 12 : 1, select: {
-                guard valid(), current(), bound(),
-                      let status = host.setRangeResult(target, canSet: bound) else { return false }
-                deadline = ProcessInfo.processInfo.systemUptime + 0.275
-                return status == .success || status == .cannotComplete
-            }, read: {
-                guard valid(), !browser || ProcessInfo.processInfo.systemUptime <= deadline else { return .changed }
-                let state = selection()
-                if state == .changed { browserSelectionLost = true }
-                guard !browser || ProcessInfo.processInfo.systemUptime <= deadline else {
-                    ProofreadTrace.record("selection", "\(host.scope) settlement-deadline")
-                    return .changed
-                }
-                ProofreadTrace.record("selection", "\(host.scope) \(state)")
-                return state
-            }, wait: { try? await Task.sleep(nanoseconds: 20_000_000) }, restoreIfOwned: {
-                if browser {
-                    guard !browserSelectionLost else { return }
-                    let retirementDeadline = deadline + 0.30
-                    ProofreadTrace.record("selection", "\(host.scope) watching-undispatched-selection")
-                    await ProofreadSelectionWrite.restoreLateSelection(attempts: 16, read: {
-                        guard ProcessInfo.processInfo.systemUptime < retirementDeadline else { return .changed }
-                        let state = selection()
-                        return ProcessInfo.processInfo.systemUptime < retirementDeadline ? state : .changed
-                    }, wait: { try? await Task.sleep(nanoseconds: 20_000_000) }, restore: {
-                        guard ProcessInfo.processInfo.systemUptime < retirementDeadline else { return }
-                        restoreIfOwned()
-                    })
-                } else {
-                    restoreIfOwned()
-                }
-            }) { willDispatch in
-                guard ready() else { return false }
-                if browser {
-                    guard let originalBrowserText else { return false }
-                    let expected = (originalBrowserText as NSString).replacingCharacters(
-                        in: NSRange(location: target.location, length: target.length), with: edit.new)
-                    let error = await InputFieldBridge.pasteText(edit.new, into: host.app, isReady: {
-                        ready() && (AXText.attribute(host.field, kAXValueAttribute) as? String)?
-                            .utf16.elementsEqual(originalBrowserText.utf16) == true
-                    }, willDispatch: { willDispatch(); dispatch() }) {
-                        for attempt in 0..<20 {
-                            guard bound(), let value = AXText.attribute(host.field, kAXValueAttribute) as? String else { break }
-                            let inserted = NSRange(location: target.location, length: edit.new.utf16.count)
-                            if InputFieldBridge.matchesWrite(value, expected: expected, inserted: inserted, pasted: true) { return nil }
-                            guard attempt < 19, value.utf16.elementsEqual(originalBrowserText.utf16) else { break }
-                            try? await Task.sleep(nanoseconds: 30_000_000)
-                        }
-                        return L10n.text("Couldn’t verify the final text. Check the original field.")
-                    }
-                    return error == nil
-                }
-                willDispatch(); dispatch()
-                return AXUIElementSetAttributeValue(host.field, kAXSelectedTextAttribute as CFString, edit.new as CFString) == .success
-            }
-        }
-        ProofreadTrace.record("write", "\(host.scope) \(result)")
-        if result == .notWritten, restoringSelection {
-            for attempt in 0..<(host.page == nil ? 1 : 6) {
-                guard sourceStillBound(), sourceTextMatches(), let live = AXText.range(of: host.field) else { break }
-                if sameRange(live, originalCaret) {
-                    ProofreadTrace.record("selection", "\(host.scope) restoration-readback")
-                    break
-                }
-                guard sameRange(live, target), attempt < 5 else { break }
-                try? await Task.sleep(nanoseconds: 20_000_000)
-            }
-        }
-        guard result != .notWritten else { return .notWritten }
-        return await verifyWrite(edit, prepared: checked, bound: bound)
+            return .pending
+        })
+        return dispatched ? outcome : .notWritten
     }
 
-    func verifyWrite(_ edit: ProofreadEdit, prepared: Replacement, bound: () -> Bool) async -> Outcome {
-        let target = prepared.target
-        func sameRange(_ lhs: CFRange, _ rhs: CFRange) -> Bool {
-            lhs.location == rhs.location && lhs.length == rhs.length
+    func verifyWrite(_ edit: ProofreadEdit, prepared: Replacement, valid: () -> Bool) -> Outcome {
+        let expected = (sample.text as NSString).replacingCharacters(in: prepared.sampleRange, with: edit.new)
+        let writtenRange = CFRange(location: prepared.target.location, length: edit.new.utf16.count)
+        guard valid(), host.same(as: ProofreadHost.focused(host.app, canRead: valid)),
+              host.compositionState(canRead: valid) == .committed,
+              let next = host.textSample(canRead: valid), next.isComplete,
+              next.text.utf16.elementsEqual(expected.utf16), next.hasCaret,
+              next.cursor == prepared.caretAfterWrite(writtenRange.length),
+              host.formatting(in: writtenRange, matching: edit.new) == prepared.formatting, valid() else {
+            ProofreadTrace.record("write-readback", "\(host.scope) unverified")
+            return .uncertain
         }
-        let expectedSample = (sample.text as NSString).replacingCharacters(in: prepared.sampleRange, with: edit.new)
-        let expectedSentence = (sentence.text as NSString).replacingCharacters(in: edit.range, with: edit.new)
-        let delta = edit.new.utf16.count - edit.range.length
-        let cursor = sample.cursor + (target.location + target.length <= sample.cursor ? delta : 0)
-        // If a programmatic edit left the caret inside this suggestion, put it at
-        // the end of the replacement instead of pointing into a changed range.
-        let end = target.location + edit.new.utf16.count
-        let restoredCursor = sample.cursor > target.location && sample.cursor < target.location + target.length ? end : cursor
-        for _ in 0..<10 {
-            guard bound() else { return .uncertain }
-            let expectedLength = sample.length + delta
-            if host.textLength == expectedLength,
-               host.text(in: NSRange(location: sample.offset, length: expectedSample.utf16.count), fieldLength: expectedLength)?
-                    .utf16.elementsEqual(expectedSample.utf16) == true {
-                let writtenRange = CFRange(location: target.location, length: edit.new.utf16.count)
-                guard host.formatting(in: writtenRange, matching: edit.new) == prepared.formatting else {
-                    ProofreadTrace.record("write-readback", "\(host.scope) formatting-mismatch")
-                    return .uncertain
-                }
-                guard let caret = AXText.range(of: host.field),
-                      (caret.location == end && caret.length == 0) ||
-                      (caret.location == target.location && caret.length == edit.new.utf16.count) ||
-                      (caret.location == restoredCursor && caret.length == 0), bound() else { return .uncertain }
-                if !sameRange(caret, CFRange(location: restoredCursor, length: 0)),
-                   !host.setRange(CFRange(location: restoredCursor, length: 0)) { return .uncertain }
-                for attempt in 0..<(host.page == nil ? 1 : 10) {
-                    guard bound(), let selected = AXText.range(of: host.field),
-                          sameRange(selected, caret) || (selected.location == restoredCursor && selected.length == 0) else { break }
-                    if let next = host.textSample(), next.hasCaret, next.cursor == restoredCursor, next.length == expectedLength,
-                       next.text.utf16.elementsEqual(expectedSample.utf16),
-                       bound() {
-                        let updated = ProofreadSentence(text: expectedSentence, offset: sentence.offset, context: sentence.context)
-                        ProofreadTrace.record("write-readback", "\(host.scope) verified")
-                        return .verified(ProofreadSnapshot(host: host, sentence: updated, sample: next))
-                    }
-                    if attempt < 9 { try? await Task.sleep(nanoseconds: 20_000_000) }
-                }
+        if let expectedStyles = prepared.expectedStyles {
+            guard let rich = host.attributedText(in: CFRange(location: 0, length: next.length)),
+                  ProofreadEditFormatting.visibleRuns(rich) == expectedStyles, valid() else {
+                ProofreadTrace.record("write-readback", "\(host.scope) range-replacement formatting-mismatch")
                 return .uncertain
             }
-            try? await Task.sleep(nanoseconds: 20_000_000)
         }
-        return .uncertain
+        let sentenceText = (sentence.text as NSString).replacingCharacters(in: edit.range, with: edit.new)
+        let updated = ProofreadSentence(text: sentenceText, offset: sentence.offset, context: sentence.context)
+        ProofreadTrace.record("write-readback", "\(host.scope) verified")
+        return .verified(ProofreadSnapshot(host: host, sentence: updated, sample: next))
     }
 }

@@ -288,15 +288,27 @@ struct ProofreadReconciliation {
 }
 
 enum ProofreadEditFormatting {
+    private static func visibleAttributes(_ attributes: [NSAttributedString.Key: Any]) -> [NSAttributedString.Key: Any] {
+        attributes.filter { key, _ in
+            let name = key.rawValue.lowercased()
+            return !["misspell", "spelling", "grammar", "autocorrect"].contains(where: name.contains)
+        }
+    }
+
+    static func visibleRuns(_ rich: NSAttributedString) -> NSAttributedString {
+        let result = NSMutableAttributedString(string: rich.string)
+        rich.enumerateAttributes(in: NSRange(location: 0, length: rich.length)) { attributes, range, _ in
+            result.setAttributes(visibleAttributes(attributes), range: range)
+        }
+        return result
+    }
+
     static func uniform(_ rich: NSAttributedString?, matching original: String) -> NSDictionary? {
         guard let rich, rich.length > 0, rich.string.utf16.elementsEqual(original.utf16) else { return nil }
         var style: NSDictionary?
         var verified = true
         rich.enumerateAttributes(in: NSRange(location: 0, length: rich.length)) { attributes, _, stop in
-            let visible = attributes.filter { key, _ in
-                let name = key.rawValue.lowercased()
-                return !["misspell", "spelling", "grammar", "autocorrect"].contains(where: name.contains)
-            } as NSDictionary
+            let visible = visibleAttributes(attributes) as NSDictionary
             let keys = visible.allKeys.map { String(describing: $0).lowercased() }
             guard keys.contains(where: { key in
                       ["font", "color", "paragraph", "kern", "baseline", "superscript", "underline", "strikethrough",
@@ -311,91 +323,6 @@ enum ProofreadEditFormatting {
             style = visible
         }
         return verified ? style : nil
-    }
-}
-
-enum ProofreadTabWrite {
-    enum Disposition: Equatable {
-        case pass, selectionUncertain, dispatched(acknowledged: Bool)
-
-        // A selection can still be active when no text write was sent.
-        var consumesOriginalPress: Bool { self != .pass }
-    }
-    enum SelectionRequest { case notDispatched, acknowledged, unconfirmed }
-    enum Readback { case verified, unavailable, rejected, changed }
-    enum NoWriteEvidence { case restored, unresolved }
-
-    static func matchRange(_ actual: NSRange, expected: NSRange, pendingAt original: NSRange?) -> Readback {
-        if actual == expected { return .verified }
-        return actual == original ? .unavailable : .changed
-    }
-
-    // A missing AX response is not a mismatch. Re-read it once within the
-    // original budget, without ever retrying a contradictory observation.
-    static func verify(canRead: () -> Bool, read: (_ retry: Bool) -> Readback) -> Readback {
-        guard canRead() else { return .unavailable }
-        let first = read(false)
-        let result = first == .unavailable && canRead() ? read(true) : first
-        return result == .verified && !canRead() ? .unavailable : result
-    }
-
-    // The original event can still be returned. A submitted AX request can
-    // take effect even when no acknowledgment arrived. Only independent
-    // readback authorizes a write, and only a proved no-write permits a pass.
-    static func run(select: () -> SelectionRequest, ready: () -> Readback,
-                    resolveWithoutWrite: (SelectionRequest) -> NoWriteEvidence, write: () -> Bool?) -> Disposition {
-        let request = select()
-        guard request != .notDispatched else { return .pass }
-        let proof = ready()
-        guard proof != .changed else { return .selectionUncertain }
-        if proof == .verified, let acknowledged = write() {
-            return .dispatched(acknowledged: acknowledged)
-        }
-        return resolveWithoutWrite(request) == .restored ? .pass : .selectionUncertain
-    }
-}
-
-@MainActor
-enum ProofreadSelectionWrite {
-    enum Selection: Equatable { case pending, target, changed }
-    enum Result: Equatable { case notWritten, attempted, verified }
-
-    static func run(attempts: Int, select: () -> Bool, read: () -> Selection,
-                    wait: () async -> Void, restoreIfOwned: () async -> Void,
-                    write: (_ willDispatch: () -> Void) async -> Bool) async -> Result {
-        guard select() else { return .notWritten }
-        let result = await attemptWrite(attempts: attempts, read: read, wait: wait, write: write)
-        if result == .notWritten { await restoreIfOwned() }
-        return result
-    }
-
-    private static func attemptWrite(attempts: Int, read: () -> Selection, wait: () async -> Void,
-                                     write: (_ willDispatch: () -> Void) async -> Bool) async -> Result {
-        var dispatched = false
-        for attempt in 0..<attempts {
-            switch read() {
-            case .changed:
-                return .notWritten
-            case .pending:
-                if attempt + 1 < attempts { await wait() }
-            case .target:
-                let verified = await write { dispatched = true }
-                return verified && dispatched ? .verified : dispatched ? .attempted : .notWritten
-            }
-        }
-        return .notWritten
-    }
-
-    static func restoreLateSelection(attempts: Int, read: () -> Selection,
-                                     wait: () async -> Void, restore: () -> Void) async {
-        for attempt in 0..<attempts where !Task.isCancelled {
-            switch read() {
-            case .changed: return
-            case .target: restore(); return
-            case .pending:
-                if attempt + 1 < attempts { await wait() }
-            }
-        }
     }
 }
 
@@ -451,10 +378,12 @@ struct ProofreadKeyboardSelection {
 }
 
 struct ProofreadConfirmation {
+    #if !NC_APP
+    // Historical state machine assertions run against the archived transaction.
     private(set) var tabTarget: UUID?
-    private(set) var applying: UUID?
-
     mutating func activate(_ id: UUID?) { tabTarget = id }
+    #endif
+    private(set) var applying: UUID?
 
     static func supportsTab(in scope: String, hasWebArea: Bool) -> Bool {
         scope == "com.apple.TextEdit" && !hasWebArea
@@ -469,6 +398,7 @@ struct ProofreadConfirmation {
             event.flags.intersection([.maskShift, .maskControl, .maskAlternate, .maskCommand, .maskSecondaryFn, .maskAlphaShift, .maskHelp]).isEmpty
     }
 
+    #if !NC_APP
     func tabSuggestion(for event: CGEvent, validate: (UUID) -> Bool) -> UUID? {
         guard applying == nil, let tabTarget, Self.isPlainTab(event), validate(tabTarget) else { return nil }
         return tabTarget
@@ -480,6 +410,13 @@ struct ProofreadConfirmation {
         tabTarget = nil
         return true
     }
+    #else
+    mutating func claim(_ id: UUID) -> Bool {
+        guard applying == nil else { return false }
+        applying = id
+        return true
+    }
+    #endif
 
     mutating func finish() { applying = nil }
 }

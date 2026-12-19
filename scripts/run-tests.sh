@@ -35,7 +35,7 @@ for suite in "${SUITES[@]}"; do
     proofread-status-tests)
       run_suite "$suite" tests/proofread-status-tests/main.swift src/ProofreadCheckStatus.swift src/ProofreadInputPolicy.swift "${MODEL_SOURCES[@]}" ;;
     proofread-inline-tests)
-      run_suite "$suite" tests/proofread-inline-tests/main.swift src/ProofreadInline.swift src/ProofreadInputPolicy.swift src/ProofreadSentence.swift src/ProofreadEngine.swift src/ProofreadContext.swift src/ProofreadRanking.swift "${MODEL_SOURCES[@]}" ;;
+      run_suite "$suite" tests/proofread-inline-tests/main.swift tests/legacy/pre-in-place-writeback/SelectionTransactions.swift src/ProofreadInline.swift src/ProofreadInputPolicy.swift src/ProofreadSentence.swift src/ProofreadEngine.swift src/ProofreadContext.swift src/ProofreadRanking.swift "${MODEL_SOURCES[@]}" ;;
     proofread-tests)
       run_suite "$suite" tests/proofread-tests/main.swift src/ProofreadEngine.swift src/ProofreadContext.swift src/ProofreadRanking.swift src/ProofreadFeedback.swift src/ProofreadCheckStatus.swift src/ProofreadInputPolicy.swift "${MODEL_SOURCES[@]}" ;;
     update-tests)
