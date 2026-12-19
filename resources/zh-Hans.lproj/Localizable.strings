@@ -899,3 +899,8 @@
 "The Notes editor did not respond in time" = "备忘录正文编辑器响应超时";
 "The focused Notes editor is read-only" = "当前备忘录正文为只读";
 "Local typing in Notes cannot be observed" = "无法观察备忘录中的本机键入";
+
+"Your follow-up and this conversation use the configured writing model." = "追问将与本次对话一起交给设置中的写作模型。";
+"Drafting sends your instruction to the configured writing model." = "起草时，只有指令会交给设置中的写作模型。";
+"Running a writing action sends your selection to the configured writing model." = "执行写作操作时，选中的文字会交给设置中的写作模型。";
+"Chrome could not use this result. You can still copy it." = "Chrome 无法写入此结果。仍可复制。";

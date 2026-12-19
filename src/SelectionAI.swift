@@ -512,7 +512,9 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     private var instructionSource: NSRunningApplication?
     private struct ChromeTarget {
         let selected: Bool
-        let submit: (ResultWriteAction, String) -> Bool
+        let localProofreading: Bool
+        let canUseSource: () -> Bool
+        let submit: (ResultWriteAction, String, @escaping () -> Bool) -> Bool
         let cancel: () -> Void
     }
 
@@ -592,9 +594,11 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         return false
     }
     var isChromeSession: Bool { chromeTarget != nil }
+    var isChromeProofreading: Bool { chromeTarget?.localProofreading == true }
     var canAppendInChrome: Bool { chromeTarget?.selected == true && canInsert }
 
     var isSourceAllowed: Bool {
+        if let chromeTarget { return chromeTarget.canUseSource() }
         if let instructionSource { return allowsHost(instructionSource) }
         if case .input(let host) = anchor?.source { return allowsHost(host.application) }
         return true
@@ -659,7 +663,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         chromeTarget?.selected == true || insertionTarget?.canReplace == true || (notes.hasInjectedWriteback && hasNotesTarget)
     }
     private var permitsWriteTarget: Bool {
-        if isChromeSession { return true }
+        if let chromeTarget { return chromeTarget.canUseSource() }
         if let target = insertionTarget {
             return SelectionScope.allowsResultWrite(in: target.application, defaults: defaults,
                                                     requiresGlobalScope: !manualTarget)
@@ -668,7 +672,8 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
     private var hasWritableResult: Bool {
         (phase == .review || (phase == .menu && isComposingFollowUp)) &&
-            !writing && !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            !writing && (!isChromeSession || request.lastError == nil) &&
+            !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
             (reviewMode == .preview || reviewMode == .edit) && !IsSecureEventInputEnabled()
     }
     var canWrite: Bool {
@@ -861,13 +866,20 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         request.run(instruction: "", localScope: scope, localDeep: deep)
     }
 
-    func openChromeWriting(_ text: String, selected: Bool, submit: @escaping (ResultWriteAction, String) -> Bool,
-                           cancel: @escaping () -> Void) {
+    func openChromeField(_ text: String, selected: Bool, localProofreading: Bool,
+                         canUseSource: @escaping () -> Bool,
+                         submit: @escaping (ResultWriteAction, String, @escaping () -> Bool) -> Bool,
+                         cancel: @escaping () -> Void) {
         resetSession()
-        chromeTarget = ChromeTarget(selected: selected, submit: submit, cancel: cancel)
+        chromeTarget = ChromeTarget(selected: selected, localProofreading: localProofreading,
+                                    canUseSource: canUseSource, submit: submit, cancel: cancel)
+        placement = Self.screenRect(for: nil)
+        if !localProofreading {
+            showMenu(for: selected ? .chrome(text) : .instruction)
+            return
+        }
         request.select(.chrome(text))
         action = SelectionQuickAction(name: "本地校对", titleKey: "Local Proofread", group: .edit, shortcut: nil, instruction: "本地校对")
-        placement = Self.screenRect(for: nil)
         present(.working, focus: true)
         request.run(instruction: "")
     }
@@ -1090,7 +1102,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func chooseAnotherTool() {
-        if let chromeTarget { chromeTarget.cancel(); return }
+        if isChromeProofreading { chromeTarget?.cancel(); return }
         guard !writing, let selection = request.selection else { return }
         request.select(selection)
         explainExpanded = false
@@ -1190,8 +1202,19 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     func performResultKey(_ intent: ResultWriteAction, isEventValid: @escaping () -> Bool = { true }) -> Bool {
         guard (intent == .insert ? canInsert : canWrite), isEventValid() else { return false }
         if let chromeTarget {
-            guard panel?.hasMarkedText != true else { return false }
-            writing = chromeTarget.submit(intent, result)
+            guard phase == .review, isEventValid(), panel?.hasMarkedText != true else { return false }
+            let session = sessionID
+            let version = resultVersion
+            let text = result
+            let isCurrent: () -> Bool = { [weak self] in
+                guard let self, self.sessionID == session, self.resultVersion == version,
+                      self.phase == .review, self.isSourceAllowed, !self.request.busy else { return false }
+                return self.result.utf16.elementsEqual(text.utf16)
+            }
+            writing = chromeTarget.submit(intent, text, isCurrent)
+            if !writing, isSourceAllowed {
+                status = L10n.text("Chrome could not use this result. You can still copy it.")
+            }
             return writing
         }
         writeResult(intent, isEventValid: isEventValid)

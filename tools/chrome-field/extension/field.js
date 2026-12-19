@@ -227,21 +227,22 @@
 
     function finishDesktop(reason, tellWorker = true) {
       if (!desktop) return;
-      const {id, timer, observer} = desktop;
+      const {id, timer, sourceMonitor, observer} = desktop;
       desktop = undefined;
       clearTimeout(timer);
+      clearInterval(sourceMonitor);
       observer.disconnect();
       if (tellWorker) port.postMessage({type: 'desktop-cancel', id});
       if (reason) showNotice(reason);
     }
 
     function desktopMatches(source) {
-      return source?.field === field && source.version === version && Date.now() < source.expires &&
+      return source?.field === field && source.version === version && performance.now() < source.expires &&
         ownsField() && boundField(field) && field.value === source.value && sameSelection(source.selection, selection(field)) &&
         source.entry === navigation.currentEntry?.id;
     }
 
-    function openDesktop() {
+    function openDesktop(workflow) {
       if (desktop || readback || !canRead(field)) return false;
       if (!ownsField()) {
         showNotice('The browser is waiting for permission to use this field.');
@@ -253,12 +254,18 @@
       }
       const selectedRange = selection(field);
       const value = field.value;
-      const excerpt = sourceText(value, selectedRange);
-      if (!excerpt) { showNotice('Choose a sentence or select up to 640 characters to open NotesCopilot.'); return true; }
+      const [start, end] = selectedRange;
+      const excerpt = workflow === 'writing' && start === end
+        ? value.length <= 12000 && validBoundary(value, start) && {start, text: '', explicit: false}
+        : sourceText(value, selectedRange);
+      if (!excerpt || workflow === 'writing' && excerpt.explicit && !excerpt.text.trim()) {
+        showNotice('Choose a cursor or a nonblank selection of up to 640 UTF-16 units.');
+        return true;
+      }
       invalidateProofread();
       lastSelection = selectedRange;
       const source = {id: requestID(), field, value, version, selection: selectedRange, ...excerpt,
-        entry: navigation.currentEntry?.id, expires: Date.now() + 90000};
+        entry: navigation.currentEntry?.id, expires: performance.now() + 90000};
       const observer = new MutationObserver((changes) => {
         if (desktop !== session) return;
         if (!desktopMatches(source) || changes.some((change) =>
@@ -267,11 +274,13 @@
         }
       });
       const session = {id: source.id, source, phase: 'open', observer, away: false,
-        timer: setTimeout(() => finishDesktop('NotesCopilot session expired'), 90000)};
+        timer: setTimeout(() => finishDesktop('NotesCopilot session expired'), 90000),
+        sourceMonitor: setInterval(() => { if (!desktopMatches(source)) invalidate(); }, 150)};
       desktop = session;
       observer.observe(document, {subtree: true, childList: true, characterData: true, attributes: true});
-      showNotice('Review local proofreading in NotesCopilot. I inserts, A appends, R replaces.');
-      port.postMessage({type: 'desktop-open', id: source.id, text: source.text, selected: source.explicit});
+      showNotice(workflow === 'writing' ? 'Choose a writing action in NotesCopilot.' :
+        'Review local proofreading in NotesCopilot. I inserts, A appends, R replaces.');
+      port.postMessage({type: 'desktop-open', id: source.id, text: source.text, selected: source.explicit, workflow});
       return true;
     }
 
@@ -530,8 +539,9 @@
           field = target;
         }
         analyze();
-        showNotice(field ? 'NotesCopilot field enabled. Ctrl+Shift+Y opens the local proofreading panel.' : 'NotesCopilot field disabled.');
-      } else if (chord && event.code === 'KeyY' && (desktop || !event.repeat && openDesktop())) {
+        showNotice(field ? 'NotesCopilot field enabled. Ctrl+Shift+U opens Writing Tools. Ctrl+Shift+Y opens local proofreading.' : 'NotesCopilot field disabled.');
+      } else if (chord && ['KeyY', 'KeyU'].includes(event.code) &&
+                 (desktop || !event.repeat && openDesktop(event.code === 'KeyU' ? 'writing' : 'proofreading'))) {
         // The focused, explicitly enabled field opened the native panel.
       } else if (!desktop && chord && !event.repeat && (event.code === 'KeyI' || event.code === 'KeyR') && field &&
                  apply(event.code === 'KeyI' ? 'insert' : 'replace', event)) {

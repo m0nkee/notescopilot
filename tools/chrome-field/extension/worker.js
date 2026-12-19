@@ -166,9 +166,15 @@ function connect(tabId, page, port) {
   });
 }
 
-function openDesktop(page, port, {id, text, selected}) {
-  if (desktop || typeof selected !== 'boolean' || typeof text !== 'string' ||
-      text.length < 1 || text.length > 640 || !text.isWellFormed() || text.includes('\0')) {
+function openDesktop(page, port, {id, text, selected, workflow = 'proofreading'}) {
+  if (desktop || !['writing', 'proofreading'].includes(workflow) || typeof selected !== 'boolean' ||
+      typeof text !== 'string' || text.length > 640 || !text.isWellFormed() || text.includes('\0')) {
+    port.postMessage({type: 'desktop-closed', id});
+    return;
+  }
+  const validSource = workflow === 'proofreading' ? text.length > 0
+    : selected ? text.trim().length > 0 : text.length === 0;
+  if (!validSource) {
     port.postMessage({type: 'desktop-closed', id});
     return;
   }
@@ -228,5 +234,5 @@ function openDesktop(page, port, {id, text, selected}) {
     void chrome.runtime.lastError;
     close();
   });
-  native.postMessage({type: 'desktop-open', id, text, selected, lease: page.lease});
+  native.postMessage({type: 'desktop-open', id, text, selected, workflow, lease: page.lease});
 }

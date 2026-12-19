@@ -354,7 +354,15 @@ struct SelectionToolsView: View {
         Group {
             if !model.isStandaloneSession {
                 excerpt
-                explainContext
+                if !model.isChromeSession { explainContext }
+            }
+            if model.isChromeSession {
+                Text(L10n.text(model.isComposingFollowUp
+                    ? "Your follow-up and this conversation use the configured writing model."
+                    : model.isStandaloneSession
+                        ? "Drafting sends your instruction to the configured writing model."
+                        : "Running a writing action sends your selection to the configured writing model."))
+                    .font(.caption).foregroundStyle(.secondary)
             }
             if model.isComposingFollowUp {
                 Text(verbatim: model.result).font(.callout).foregroundStyle(.secondary)
@@ -386,7 +394,7 @@ struct SelectionToolsView: View {
                     }
                 }
             }
-            if !model.isStandaloneSession {
+            if !model.isStandaloneSession && !model.isChromeSession {
                 HStack {
                     Button(L10n.text("Local Chinese Proofreading (Preview)")) { model.localFromSelection() }
                     if UserDefaults.standard.bool(forKey: ProofreadPreferences.review) {
@@ -484,7 +492,7 @@ struct SelectionToolsView: View {
 
     private func review(compact: Bool) -> some View {
         Group {
-            if model.explaining { explainContext }
+            if model.explaining && !model.isChromeSession { explainContext }
             if model.isChromeSession {
                 Text(L10n.text(model.hasReplacementTarget
                     ? "Chrome field · I or A appends · R replaces · Undo in Chrome"
@@ -563,13 +571,13 @@ struct SelectionToolsView: View {
 
     private func reviewActions(compact: Bool) -> some View {
         HStack(spacing: compact ? 4 : 6) {
-            if model.needsConfiguration && model.result.isEmpty {
+            if model.needsConfiguration && model.result.isEmpty && !model.isChromeSession {
                 Button(L10n.text("Model Settings…")) {
                     model.hide()
                     NotificationCenter.default.post(name: .init("nc.openSettings"), object: nil)
                 }
             }
-            shortcutButton(L10n.text(model.isChromeSession ? "Cancel" : model.isStandaloneSession ? "Edit Instruction" : "Back to Tools"),
+            shortcutButton(L10n.text(model.isChromeProofreading ? "Cancel" : model.isStandaloneSession ? "Edit Instruction" : "Back to Tools"),
                            key: SelectionReviewKey.back.rawValue, symbol: compact ? "arrow.uturn.backward" : nil,
                            action: model.chooseAnotherTool)
             if model.action != nil {
@@ -584,7 +592,8 @@ struct SelectionToolsView: View {
                                    symbol: compact ? "bubble.left" : nil, action: model.beginFollowUp)
                 }
                 if model.canInsert {
-                    shortcutButton(L10n.text("Insert"), key: SelectionReviewKey.insert.rawValue, primary: !model.canWrite,
+                    shortcutButton(L10n.text(model.canAppendInChrome ? "Append" : "Insert"),
+                                   key: SelectionReviewKey.insert.rawValue, primary: !model.canWrite,
                                    symbol: compact ? "arrow.down.to.line" : nil, action: model.insertResult)
                         .help(model.insertHint)
                 }

@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 const [chromeBin, appBin, modelDir, evidenceDir] = process.argv.slice(2).map((path) => resolve(path));
 assert(chromeBin && appBin && modelDir && evidenceDir, 'Pass Chrome binary, NotesCopilot binary, model directory and evidence directory.');
 const lane = process.argv[6] ?? 'legacy';
-assert(['legacy', 'real', 'simulated', 'wire', 'ownership', 'edge'].includes(lane));
+assert(['legacy', 'real', 'simulated', 'wire', 'ownership', 'edge', 'writing'].includes(lane));
 const profile = await mkdtemp(`${evidenceDir}/profile-`);
 const logs = await mkdtemp(`${evidenceDir}/run-`);
 const fixture = await readFile(new URL('./fixture.html', import.meta.url));
@@ -17,8 +17,30 @@ const extension = fileURLToPath(new URL('../../tools/chrome-field/extension', im
 const quote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
 
 const served = [];
-const server = createServer((request, response) => {
+const writingRequests = [];
+const server = createServer(async (request, response) => {
   served.push(request.url);
+  if (lane === 'writing' && request.method === 'POST' && request.url === '/v1/chat/completions') {
+    try {
+      assert(!request.headers.authorization);
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const body = JSON.parse(Buffer.concat(chunks));
+      assert.equal(body.model, 'deterministic-writing-fixture');
+      assert.equal(body.stream, false);
+      writingRequests.push(body.messages.slice(1));
+      const prompt = body.messages.at(-1).content;
+      if (prompt.includes('delayed fixture reply')) await delay(900);
+      const content = prompt.includes('short follow-up') ? '追问后的第二稿。'
+        : prompt.includes('standalone fixture') ? '从光标起草。\n第二行。' : '普通写作初稿。';
+      response.writeHead(200, {'Content-Type': 'application/json'}).end(JSON.stringify({
+        choices: [{message: {role: 'assistant', content}}],
+      }));
+    } catch {
+      response.writeHead(400).end();
+    }
+    return;
+  }
   if (!['/field', '/other-document'].includes(request.url)) { response.writeHead(404).end(); return; }
   response.writeHead(200, {'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store'}).end(fixture);
 });
@@ -118,6 +140,12 @@ const sentence = '审批留成需要重新确认。';
 const corrected = '审批流程需要重新确认。';
 const single = `前。${sentence}后。`;
 const multi = `前。\n${sentence}\n后。`;
+function nativeProcessRunning(pid) {
+  try {
+    const state = execFileSync('/bin/ps', ['-o', 'state=', '-p', String(pid)], {encoding: 'utf8'}).trim();
+    return !!state && !state.startsWith('Z');
+  } catch { return false; }
+}
 const nativePID = async () => Number(await readFile(`${logs}/native.pid`, 'utf8').catch(() => ''));
 const nativeTrace = async (pid) => readFile(lane === 'legacy'
   ? `${logs}/model.trace` : `${logs}/model-${pid}.trace`, 'utf8').catch(() => '');
@@ -146,6 +174,7 @@ try {
       `printf '%s %s\\n' "$$" "$PPID" >> ${quote(`${logs}/native-processes`)}\n` +
       `export NC_CHROME_FIELD_FIXTURE=${quote(logs)} NC_CHROME_FIELD_LANE=${quote(lane)}\n` +
       `export CFFIXED_USER_HOME=${quote(privateHome)} HOME=${quote(privateHome)}\n` +
+      (lane === 'writing' ? `export NC_CHROME_WRITING_TEST_ENDPOINT=${quote(origin)}\n` : '') +
       `printf '%s\\n' "$#" "$1" > ${quote(`${logs}/native.argv`)}\n` +
       `export NC_INLINE_PROOFREAD_TRACE=1 NC_INLINE_PROOFREAD_TRACE_FILE=${quote(`${logs}/model`)}${lane === 'legacy' ? '' : '-$$'}.trace\n` +
       (['wire', 'legacy'].includes(lane)
@@ -208,20 +237,22 @@ try {
   const ready = (field) => until(async () => (await status(field)).marker, `${field} real suggestion`, 12000);
   const trustedEdits = (before, after) => after.activity.slice(before.activity.length)
     .filter((event) => event.type === 'input' && event.trusted).map((event) => [event.target, event.inputType]);
-  const edited = async (field, trigger, expected, original) => {
+  const edited = async (field, trigger, expected, original, segments = 1) => {
     const before = await status(field);
     await trigger();
     const written = await status(field);
     assert.equal(written.value, expected);
     assert.equal(written.focus, field);
-    assert.deepEqual(trustedEdits(before, written), [[field, 'insertText']]);
+    const inputEvents = trustedEdits(before, written);
+    assert.equal(inputEvents.length, segments);
+    assert(inputEvents.every(([target, inputType]) => target === field && inputType === 'insertText'));
     assert.equal(written.activity.filter((event) => event.type === 'submit').length, 0);
     await undo();
     const restored = await status(field);
     assert.equal(restored.value, original);
     assert.equal(restored.focus, field);
     assert.deepEqual(trustedEdits(written, restored), [[field, 'historyUndo']]);
-    return {before: before.value, written: written.value, undo: restored.value, focus: field,
+    return {before: before.value, written: written.value, undo: restored.value, focus: field, nativeInputEvents: inputEvents.length,
       selectionBefore: [before.start, before.end], selectionAfter: [written.start, written.end],
       selectionAfterUndo: [restored.start, restored.end]};
   };
@@ -233,6 +264,7 @@ try {
     await caret('single', 2);
     await chord('E');
     if (lane !== 'legacy') await chord('Y');
+    if (lane === 'writing') await chord('U');
     await delay(250);
     assert.equal(await nativePID(), 0);
     await send('Target.activateTarget', {targetId: toolbarTarget});
@@ -245,11 +277,18 @@ try {
     await hover('single');
     if (lane !== 'legacy') {
       await chord('Y');
+      if (lane === 'writing') await chord('U');
       await delay(250);
     }
     assert.equal(await nativePID(), 0);
     assert.equal((await status('single')).value, single);
     await chord('E');
+    if (lane === 'writing') {
+      await until(() => read('globalThis.notesCopilotFieldListener?.fieldOwned', extensionContext.id), 'field ownership without model');
+      assert(await nativePID() > 0);
+      assert.equal(writingRequests.length, 0);
+      return {nativePID: await nativePID(), localWritingRequests: 0};
+    }
     try { await ready('single'); } catch (error) {
       record('suggestion diagnostics', {nativePID: await nativePID(), modelCalls: await modelCalls(),
         field: await read('({hover: document.querySelector("#single").matches(":hover"), focus: document.hasFocus(), visible: document.visibilityState})'),
@@ -413,19 +452,166 @@ try {
     });
   }
 
+  async function writingChecks() {
+    const firstDraft = '普通写作初稿。';
+    let authorized = 'single';
+    let sequence = 0;
+    const panels = async () => (await readFile(`${logs}/writing-panels.jsonl`, 'utf8').catch(() => ''))
+      .trim().split('\n').filter(Boolean).map(JSON.parse);
+    const phase = (id, stage, condition = () => true) =>
+      until(async () => (await panels()).findLast((panel) => panel.id === id && panel.phase === stage && condition(panel)),
+        `native writing ${stage}`, 15000);
+    const open = async (field, start, end = start) => {
+      await caret(field, start, end);
+      if (authorized !== field) { await chord('E'); authorized = field; }
+      await until(() => read('globalThis.notesCopilotFieldListener?.fieldOwned', extensionContext.id), 'writing field approved');
+      const history = await panels();
+      const requestsBeforeOpen = writingRequests.length;
+      await chord('U');
+      const menu = await until(async () => (await panels()).slice(history.length).find((panel) => panel.phase === 'menu'),
+        'native Writing Tools menu', 15000);
+      await delay(180);
+      assert.equal(writingRequests.length, requestsBeforeOpen, 'opening must not request inference');
+      assert.equal(menu.visible, false);
+      assert.equal(menu.standalone, start === end);
+      assert.equal(menu.original, start === end ? '' : sentence);
+      record('writing panel', menu);
+      return menu;
+    };
+    const act = async (session, details) => {
+      const number = String(++sequence);
+      const path = `${logs}/${session.id}.writing`;
+      await writeFile(path, JSON.stringify({...details, sequence: number}), {mode: 0o600});
+      return until(async () => {
+        const rows = (await readFile(`${logs}/writing-actions.log`, 'utf8').catch(() => '')).split('\n');
+        const row = rows.find((item) => item.startsWith(`${session.id} ${number} `));
+        if (row) return {handled: row.endsWith(' true')};
+      }, 'native writing action');
+    };
+    const verify = async (session, field, key, expected, original, segments = 1) => {
+      return edited(field, async () => {
+        assert.equal((await act(session, {key})).handled, true);
+        await until(async () => (await status(field)).value === expected, 'writing result reached Chrome');
+        await until(async () => (await nativeTrace(session.pid)).includes('browser-verified'), 'one bounded browser receipt');
+        await until(() => !nativeProcessRunning(session.pid), 'native writing panel closed');
+      }, expected, original, segments);
+    };
+    const checkSelectedRequest = (messages) => {
+      const user = messages.at(-1).content;
+      assert(user.includes(sentence));
+      assert(!user.includes('前。') && !user.includes('后。'));
+    };
+    await check('ordinary native quick action, edited review and exact R', async () => {
+      const menu = await open('single', 2, 2 + sentence.length);
+      assert.equal((await act(menu, {key: 'r'})).handled, true);
+      const result = await phase(menu.id, 'review', (panel) => panel.result === firstDraft);
+      assert(result.canReplace && result.canAppend);
+      checkSelectedRequest(writingRequests.at(-1));
+      assert.equal((await act(menu, {edit: '手动修订后的普通结果。'})).handled, true);
+      return verify(menu, 'single', 'r', '前。手动修订后的普通结果。后。', single);
+    }, true);
+    await check('custom selection instruction and I selected-end insertion', async () => {
+      const menu = await open('single', 2, 2 + sentence.length);
+      assert.equal((await act(menu, {instruction: 'custom selection fixture'})).handled, true);
+      await phase(menu.id, 'review', (panel) => panel.result === firstDraft);
+      checkSelectedRequest(writingRequests.at(-1));
+      assert(writingRequests.at(-1).at(-1).content.endsWith('custom selection fixture'));
+      return verify(menu, 'single', 'i', `前。${sentence}${firstDraft}后。`, single);
+    });
+    await check('follow-up includes the edited draft and A appends after the original textarea selection', async () => {
+      const menu = await open('multi', 3, 3 + sentence.length);
+      assert.equal((await act(menu, {key: 'r'})).handled, true);
+      await phase(menu.id, 'review', (panel) => panel.result === firstDraft);
+      assert.equal((await act(menu, {edit: '可供追问的手动修改稿。'})).handled, true);
+      assert.equal((await act(menu, {key: 'f'})).handled, true);
+      await phase(menu.id, 'menu', (panel) => panel.followUp);
+      assert.equal((await act(menu, {instruction: 'short follow-up'})).handled, true);
+      await phase(menu.id, 'review', (panel) => panel.result === '追问后的第二稿。');
+      const messages = writingRequests.at(-1);
+      assert.deepEqual(messages.slice(-2), [
+        {role: 'assistant', content: '可供追问的手动修改稿。'},
+        {role: 'user', content: 'short follow-up'},
+      ]);
+      assert(messages[0].content.includes(sentence));
+      return verify(menu, 'multi', 'a', `前。\n${sentence}追问后的第二稿。\n后。`, multi);
+    });
+    await check('standalone drafting sends no input field content and I inserts at the original textarea caret', async () => {
+      const menu = await open('multi', 3);
+      assert.equal((await act(menu, {instruction: 'standalone fixture'})).handled, true);
+      const result = await phase(menu.id, 'review', (panel) => panel.result === '从光标起草。\n第二行。');
+      assert(result.canInsert && !result.canReplace && !result.canAppend);
+      assert.deepEqual(writingRequests.at(-1), [{role: 'user', content: 'standalone fixture'}]);
+      assert.equal((await act(menu, {key: 'a'})).handled, false);
+      assert.equal((await status('multi')).value, multi);
+      return verify(menu, 'multi', 'i', `前。\n从光标起草。\n第二行。${sentence}\n后。`, multi, 3);
+    });
+    await check('empty input supports standalone drafting and native undo', async () => {
+      const menu = await open('draft', 0);
+      assert.equal((await act(menu, {instruction: 'empty input fixture'})).handled, true);
+      await phase(menu.id, 'review', (panel) => panel.result === firstDraft);
+      assert.deepEqual(writingRequests.at(-1), [{role: 'user', content: 'empty input fixture'}]);
+      return verify(menu, 'draft', 'i', firstDraft, '');
+    });
+    await check('reselections and revoked grants cannot submit an earlier ordinary result', async () => {
+      const original = await open('single', 2, 2 + sentence.length);
+      assert.equal((await act(original, {key: 'r'})).handled, true);
+      await phase(original.id, 'review', (panel) => panel.result === firstDraft);
+      await left();
+      await until(() => !nativeProcessRunning(original.pid), 'original selection session closed');
+      await caret('single', 2, 2 + sentence.length);
+      await writeFile(`${logs}/${original.id}.writing`, '{"key":"r","sequence":"stale"}');
+      assert.equal((await status('single')).value, single);
+
+      const revoked = await open('single', 2, 2 + sentence.length);
+      assert.equal((await act(revoked, {key: 'r'})).handled, true);
+      await phase(revoked.id, 'review', (panel) => panel.result === firstDraft);
+      const toolbar = () => send('Extensions.triggerAction', {id, targetId: toolbarTarget});
+      await toolbar();
+      await until(() => !nativeProcessRunning(revoked.pid), 'revoked document session closed');
+      await writeFile(`${logs}/${revoked.id}.writing`, '{"key":"r","sequence":"revoked"}');
+      assert.equal((await status('single')).value, single);
+      assert(!(await nativeTrace(revoked.pid)).includes('browser-verified'));
+      await toolbar();
+      await until(tabActive, 'document explicitly reauthorized');
+      authorized = undefined;
+    });
+    await check('Chrome composition does not open ordinary Writing Tools', async () => {
+      await caret('single', 2);
+      if (authorized !== 'single') { await chord('E'); authorized = 'single'; }
+      await until(() => read('globalThis.notesCopilotFieldListener?.fieldOwned', extensionContext.id), 'known field before composition');
+      const count = (await panels()).length;
+      const requests = writingRequests.length;
+      await page('Input.imeSetComposition', {text: 'x', selectionStart: 1, selectionEnd: 1});
+      await chord('U');
+      assert.equal((await panels()).length, count);
+      assert.equal(writingRequests.length, requests);
+      await page('Input.imeSetComposition', {text: '', selectionStart: 0, selectionEnd: 0});
+    });
+
+    await check('silent page change cancels a delayed ordinary result', async () => {
+      const menu = await open('single', 2, 2 + sentence.length);
+      const count = writingRequests.length;
+      assert.equal((await act(menu, {instruction: 'delayed fixture reply'})).handled, true);
+      await until(() => writingRequests.length > count, 'real request to deterministic local endpoint');
+      await read('document.querySelector("#single").value = "站点更新。"');
+      await until(async () => (await nativeTrace(menu.pid)).includes('panel-opened') &&
+        !nativeProcessRunning(menu.pid), 'cancelled native writing');
+      await writeFile(`${logs}/${menu.id}.writing`, '{"key":"r","sequence":"stale"}');
+      await delay(1000);
+      const after = await status('single');
+      assert.equal(after.value, '站点更新。');
+      assert(!(await panels()).some((panel) => panel.id === menu.id && panel.phase === 'review'));
+      assert(!(await nativeTrace(menu.pid)).includes('browser-verified'));
+    });
+  }
+
   async function desktopChecks() {
     const toolbar = () => send('Extensions.triggerAction', {id, targetId: toolbarTarget});
     const panels = async () => (await readFile(`${logs}/panels.jsonl`, 'utf8').catch(() => ''))
       .trim().split('\n').filter(Boolean).map((entry) => JSON.parse(entry));
     const trace = (panel) => nativeTrace(panel.pid);
     const action = (panel, key) => writeFile(`${logs}/${panel.id}.action`, key, {mode: 0o600});
-    const alive = (pid) => {
-      try {
-        // Chrome may keep an exited Native Messaging child as a zombie until its own shutdown.
-        const state = execFileSync('/bin/ps', ['-o', 'state=', '-p', String(pid)], {encoding: 'utf8'}).trim();
-        return state !== '' && !state.startsWith('Z');
-      } catch { return false; }
-    };
+    const alive = nativeProcessRunning;
     let authorized = 'single';
     const fieldAt = async (field, start, end) => {
       await caret(field, start, end);
@@ -1043,6 +1229,7 @@ try {
   });
 
   if (['real', 'simulated', 'wire', 'edge'].includes(lane)) await desktopChecks();
+  if (lane === 'writing') await writingChecks();
   await send('Extensions.uninstall', {id: extensionID});
   process.exitCode = cases.every(Boolean) ? 0 : 1;
 } catch (error) {
@@ -1081,5 +1268,6 @@ try {
   record('cleanup', {pageClosed, remainingTabs, browserExit: exit, nativePID: pid, nativeHostExited: liveNativePIDs.length === 0,
     processes, liveNativePIDs, served, fixtureWindows: [...pages]});
   if (!pageClosed || remainingTabs?.length !== 0 || liveNativePIDs.length) process.exitCode = 1;
+  if (lane === 'writing') await writeFile(`${logs}/local-writing-requests.json`, JSON.stringify(writingRequests, null, 2));
   await writeFile(`${logs}/report.json`, JSON.stringify(log, null, 2));
 }
