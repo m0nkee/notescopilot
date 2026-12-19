@@ -22,6 +22,7 @@ const profile = join(root, 'isolation.sb');
 const unpacked = join(root, 'unpacked-dev-fixture');
 const trace = join(root, 'model.trace');
 const nativeName = 'com.notescopilot.chrome_field';
+const ownershipFixture = process.env.NC_CHROME_OWNERSHIP_DESKTOP;
 const executable = app => join(app, 'Contents/MacOS/NotesCopilot');
 const plist = app => join(app, 'Contents/Info.plist');
 const actualLibrary = join(homedir(), 'Library');
@@ -39,6 +40,7 @@ await symlink(hosts, join(chromeProfile, 'NativeMessagingHosts'));
 await writeFile(profile, [
   '(version 1)', '(allow default)', '(deny network-outbound)',
   '(allow network-outbound (remote ip "localhost:*"))', '(allow network-bind (local ip "localhost:*"))',
+  '(deny appleevent-send)',
   '(deny file-read-data file-write* (subpath ' + JSON.stringify(actualLibrary) + '))',
   '(deny file-write* (subpath "/Library/Google/Chrome"))'
 ].join('\n') + '\n');
@@ -260,12 +262,48 @@ try {
     const otherSession = await worker(otherId);
     log('development-workers', {worker: await evalIn('chrome.runtime.id', workerSession),
       alternate: await evalIn('chrome.runtime.id', otherSession)});
-    async function native(session = workerSession, request = wireRequest) {
-      return evalIn('new Promise(resolve => {const port = chrome.runtime.connectNative(' + JSON.stringify(nativeName) + ');' +
-        'const deadline = setTimeout(() => {port.disconnect(); resolve({timeout: true});}, 8000);' +
-        'port.onDisconnect.addListener(() => {clearTimeout(deadline); resolve({error: chrome.runtime.lastError?.message});});' +
-        'port.onMessage.addListener(reply => {clearTimeout(deadline); resolve({reply}); port.disconnect();});' +
-        'port.postMessage(' + JSON.stringify(request) + ');})', session);
+    async function native(session = workerSession, request = wireRequest, hold = true) {
+      return evalIn(`new Promise(resolve => {
+        const hostName = ${JSON.stringify(nativeName)};
+        const request = ${JSON.stringify(request)};
+        const lease = crypto.randomUUID();
+        const port = chrome.runtime.connectNative(hostName);
+        let desktop;
+        let result;
+        let heartbeat;
+        function finish(value) {
+          clearTimeout(deadline);
+          clearInterval(heartbeat);
+          resolve(value);
+          desktop?.disconnect();
+          port.disconnect();
+        }
+        function yieldLease(value) {
+          result = value;
+          clearInterval(heartbeat);
+          port.postMessage({type: 'ownership-yield', id: lease});
+        }
+        const deadline = setTimeout(() => finish({timeout: true}), 12000);
+        port.onDisconnect.addListener(() => finish({error: chrome.runtime.lastError?.message}));
+        port.onMessage.addListener(reply => {
+          if (reply.type === 'ownership-held') {
+            if (!reply.granted) return finish({ownershipDenied: true});
+            if (heartbeat || result) return;
+            heartbeat = setInterval(() => port.postMessage({type: 'ownership-hold', id: lease}), 1000);
+            if (request.type === 'desktop-open') {
+              desktop = chrome.runtime.connectNative(hostName);
+              desktop.onMessage.addListener(unexpected => yieldLease({unexpected}));
+              desktop.onDisconnect.addListener(() => yieldLease({error: chrome.runtime.lastError?.message}));
+              desktop.postMessage({...request, lease});
+            } else port.postMessage(request);
+          } else if (reply.type === 'ownership-ended') {
+            finish(result);
+          } else if (${hold}) {
+            yieldLease({reply});
+          } else finish({reply});
+        });
+        port.postMessage(${hold} ? {type: 'ownership-hold', id: lease} : request);
+      })`, session);
     }
     async function noConnection() {
       const result = await native();
@@ -325,6 +363,7 @@ try {
     });
     await mkdir(dirname(model), {recursive: true});
     shell('/bin/cp', ['-cR', modelSource, model]);
+    shell('/bin/chmod', ['700', model]);
 
     await navigate(pageURL);
     const chord = async () => {
@@ -341,40 +380,72 @@ try {
     let nativePID;
     const sibling = join(hosts, 'unrelated.json');
     await writeFile(sibling, 'different host');
-    await check('real Chrome launches the bundled Mach-O only after page and field grants', async () => {
-      await focus();
-      await chord();
-      await pause(300);
-      await absent(trace);
-      assert.equal(await evalIn('activePages.size', workerSession), 0);
-      await grant();
-      await pause(300);
-      await absent(trace);
-      await chord();
-      await until(async () => (await readFile(trace, 'utf8').catch(() => '')).includes('\tchrome-field-host\treply edit=true'),
-        'browser request produced a real native edit');
-      assert.equal(await evalIn('activePages.size', workerSession), 1);
-      const row = (await readFile(trace, 'utf8')).split('\n').find(line => line.includes('\tchrome-field-host\tlaunched'));
-      nativePID = Number(row.split('\t')[1]);
-      const launched = shell('/bin/ps', ['-ww', '-p', String(nativePID), '-o', 'ppid=,command=']).trim();
-      assert.equal(launched, pid + ' ' + executable(installed) + ' ' + origin);
-      const traceText = await readFile(trace, 'utf8');
-      assert.match(traceText, /model-predict\tfinished/);
-      return {chromePID: pid, nativePID, launched, activeDocumentGrants: 1};
-    });
-    await check('disconnect closes the real open Chrome port, ends the document grant and retains other registrations', async () => {
-      disconnect();
-      await absent(registry);
-      await until(() => !pidAlive(nativePID), 'native process exits after disconnect');
-      await until(async () => await evalIn('activePages.size', workerSession) === 0, 'document grant cleared');
-      disconnect();
-      assert.equal(status(), 'off');
-      assert.equal(await readFile(sibling, 'utf8'), 'different host');
-      return noConnection();
-    });
+    const ownershipInput = join(root, 'desktop-in');
+    let desktop;
+    let desktopExit;
+    const fallback = async (allowed) => {
+      if (!desktop) return;
+      return until(async () => {
+        const state = JSON.parse(await readFile(join(root, 'desktop-out'), 'utf8').catch(() => '{}'));
+        return state.allowed === allowed && state.draft === (allowed ? '审批流程需要重新确认。' : '') && state;
+      }, 'desktop fallback allowed=' + allowed);
+    };
+    try {
+      if (ownershipFixture) {
+        await writeFile(ownershipInput, 'doc.field\t审批留成需要重新确认。\tallow');
+        desktop = spawn(sandbox, ['-f', profile, ownershipFixture, '--ownership-desktop', String(pid), root, model],
+          {env: {...env, NC_INLINE_PROOFREAD_TRACE_FILE: join(root, 'desktop-model.trace')}, stdio: 'ignore'});
+        desktopExit = new Promise(resolve => desktop.once('exit', (code, signal) => resolve({code, signal})));
+        await check('installed extension without field opt-in keeps the isolated desktop fallback', () => fallback(true));
+      }
+      await check('real Chrome launches the bundled Mach-O only after page and field grants', async () => {
+        await focus();
+        await chord();
+        await pause(300);
+        await absent(trace);
+        assert.equal(await evalIn('activePages.size', workerSession), 0);
+        await grant();
+        await until(() => evalIn('[...activePages.values()].some(page => !!page.port)', workerSession), 'document action port');
+        await absent(trace);
+        await chord();
+        await until(async () => (await readFile(trace, 'utf8').catch(() => '')).includes('\tchrome-field-host\treply edit=true'),
+          'browser request produced a real native edit');
+        assert.equal(await evalIn('activePages.size', workerSession), 1);
+        const row = (await readFile(trace, 'utf8')).split('\n').find(line => line.includes('\tchrome-field-host\tlaunched'));
+        nativePID = Number(row.split('\t')[1]);
+        const launched = shell('/bin/ps', ['-ww', '-p', String(nativePID), '-o', 'ppid=,command=']).trim();
+        assert.equal(launched, pid + ' ' + executable(installed) + ' ' + origin);
+        const traceText = await readFile(trace, 'utf8');
+        assert.match(traceText, /model-predict\tfinished/);
+        return {chromePID: pid, nativePID, launched, activeDocumentGrants: 1, desktopYield: await fallback(false)};
+      });
+      await check('disconnect closes the real open Chrome port, ends the document grant and retains other registrations', async () => {
+        disconnect();
+        await absent(registry);
+        await until(() => !pidAlive(nativePID), 'native process exits after disconnect');
+        await until(async () => await evalIn('activePages.size', workerSession) === 0, 'document grant cleared');
+        disconnect();
+        assert.equal(status(), 'off');
+        assert.equal(await readFile(sibling, 'utf8'), 'different host');
+        return {connection: await noConnection(), desktopResumed: await fallback(true)};
+      });
+    } finally {
+      if (desktop) {
+        await writeFile(ownershipInput, 'stop');
+        const force = setTimeout(() => desktop.kill('SIGKILL'), 5000);
+        const exit = await desktopExit;
+        clearTimeout(force);
+        log('desktop-cleanup', {pid: desktop.pid, exit});
+        assert.equal(exit.code, 0);
+      }
+    }
     await check('re-enable reuses the separately installed model', async () => {
       assert.equal(command('enable'), 'connected');
+      const withoutLease = await native(workerSession, wireRequest, false);
+      assert.equal(withoutLease.reply.id, wireRequest.id);
+      assert.equal(withoutLease.reply.edit, undefined);
       assert.equal((await native()).reply.edit.replacement, '流程');
+      return {withoutLease: 'no edit', withLease: '流程'};
     });
 
     const firstPath = installed;
