@@ -80,7 +80,8 @@ private func release(_ tag: String = "v2.7.0", draft: Bool = false, prerelease: 
     let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
     let asset = #"{"name":"NotesCopilot-\#(version)-arm64.dmg","size":13,"browser_download_url":"https://github.com/m0nkee/notescopilot/releases/download/\#(tag)/NotesCopilot-\#(version)-arm64.dmg","digest":"\#(digest)"}"#
     let checksumAsset = #"{"name":"NotesCopilot-\#(version)-arm64.dmg.sha256","size":96,"browser_download_url":"https://github.com/m0nkee/notescopilot/releases/download/\#(tag)/NotesCopilot-\#(version)-arm64.dmg.sha256"}"#
-    return #"{"tag_name":"\#(tag)","draft":\#(draft),"prerelease":\#(prerelease),"body":"\#(notes)","assets":[\#(asset),\#(checksumAsset)]}"#
+    let modelAsset = #"{"name":"NotesCopilot-ProofreadModel-macbert-csc-domain-context-v3.tar","size":436346880,"browser_download_url":"https://github.com/m0nkee/notescopilot/releases/download/proofread-model-v1/NotesCopilot-ProofreadModel-macbert-csc-domain-context-v3.tar"}"#
+    return #"{"tag_name":"\#(tag)","draft":\#(draft),"prerelease":\#(prerelease),"body":"\#(notes)","assets":[\#(modelAsset),\#(asset),\#(checksumAsset)]}"#
 }
 
 @MainActor
@@ -138,6 +139,9 @@ private func runTests() async {
           "更新请求有超时并使用 GitHub JSON 接口")
     check(updater.availableRelease?.notes == "测试发布说明", "更新信息包含发布说明")
     check(updater.availableRelease?.asset?.digest?.hasPrefix("sha256:") == true, "更新元数据包含 SHA-256 摘要")
+    check(updater.availableRelease?.asset?.name == "NotesCopilot-2.7.0-arm64.dmg"
+          && updater.availableRelease?.checksumAsset?.name == "NotesCopilot-2.7.0-arm64.dmg.sha256",
+          "应用更新按正式 DMG 和校验文件名选择资产")
     check(updater.availableRelease?.pageURL.absoluteString == "https://github.com/m0nkee/notescopilot/releases/tag/v2.7.0",
           "下载入口指向对应正式发布页")
     check(updater.availableRelease?.downloadURL.absoluteString == "https://github.com/m0nkee/notescopilot/releases/download/v2.7.0/NotesCopilot-2.7.0-arm64.dmg",

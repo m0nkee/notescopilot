@@ -77,7 +77,7 @@ enum ProofreadFailure: LocalizedError {
     case unavailable, mismatch, tooLong, reviewUnavailable, memoryPressure
     var errorDescription: String? {
         switch self {
-        case .unavailable: return "未安装本地快检模型。请使用已校验的校对模型构建。"
+        case .unavailable: return L10n.text("The local proofreading model is missing.")
         case .mismatch: return "模型或词表的版本、摘要或输出不匹配。"
         case .tooLong: return "每次本地校对支持 1 至 160 个字符，请缩短选区。"
         case .reviewUnavailable: return "本机离线复核未就绪或超时。"
@@ -209,7 +209,7 @@ enum ProofreadDigest {
 }
 
 actor LocalProofreader {
-    static let shared = LocalProofreader()
+    static let shared = LocalProofreader(usesDelivery: true)
     static let baseRevision = "615e6e09ef9a69ec487bc7c641ec3a311e2c11b9"
     static let revision = "macbert-csc-domain-context-v3"
     struct Manifest: Codable { let revision: String; let files: [String: String] }
@@ -221,6 +221,7 @@ actor LocalProofreader {
         let maskedFiles: [String: String]
     }
     private struct Pack {
+        let directory: URL
         let model: MLModel
         let tokenizer: ProofreadTokenizer
         let context: Context?
@@ -231,10 +232,13 @@ actor LocalProofreader {
     private var pressureSequence = 0
     private let pack: URL?
     private let digest: String?
+    private let usesDelivery: Bool
     init(pack: URL? = Bundle.main.resourceURL?.appendingPathComponent("ProofreadModel"),
-         digest: String? = Bundle.main.object(forInfoDictionaryKey: "NCProofreadManifestSHA256") as? String) {
+         digest: String? = Bundle.main.object(forInfoDictionaryKey: "NCProofreadManifestSHA256") as? String,
+         usesDelivery: Bool = false) {
         self.pack = pack
         self.digest = digest
+        self.usesDelivery = usesDelivery
     }
 
     private func loadModel(_ url: URL) throws -> MLModel {
@@ -246,21 +250,37 @@ actor LocalProofreader {
     private func verify(_ files: [String: String], in pack: URL) throws {
         for (path, hash) in files {
             try Task.checkCancellation()
-            guard !path.contains(".."), !path.hasPrefix("/"), try ProofreadDigest.sha256(pack.appendingPathComponent(path)) == hash else {
+            guard try ProofreadModelFile.digest(ProofreadModelFile.openRead(path, in: pack)) == hash else {
                 throw ProofreadFailure.mismatch
             }
         }
     }
 
-    // Actor-isolated and synchronous: a request queued during warm-up shares its
-    // verified pack as soon as the load returns, before any pressure transition.
-    private func load() throws -> Pack {
+    private func resolve() async throws -> Pack {
         if let loaded { return loaded }
-        guard let pack, let digest else { throw ProofreadFailure.unavailable }
+        if !usesDelivery {
+            guard let pack, let digest else { throw ProofreadFailure.unavailable }
+            return try load(pack, digest: digest)
+        }
+        let delivery = await ProofreadModelDelivery.shared
+        let location = try await delivery.requireModel()
+        try Task.checkCancellation()
+        guard pressure != .critical else { throw ProofreadFailure.memoryPressure }
+        if let loaded { return loaded }
+        do { return try load(location.directory, digest: location.manifestSHA256) }
+        catch is CancellationError { throw CancellationError() }
+        catch {
+            await delivery.invalidate(location.directory)
+            throw error
+        }
+    }
+
+    private func load(_ pack: URL, digest: String) throws -> Pack {
         ProofreadTrace.record("model-load", "verification-started")
-        let url = pack.appendingPathComponent("manifest.json")
-        guard try ProofreadDigest.sha256(url) == digest else { throw ProofreadFailure.mismatch }
-        let manifest = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: url))
+        let source = try ProofreadModelFile.openRead("manifest.json", in: pack)
+        guard try ProofreadModelFile.digest(source) == digest else { throw ProofreadFailure.mismatch }
+        try source.seek(toOffset: 0)
+        let manifest = try JSONDecoder().decode(Manifest.self, from: source.readToEnd() ?? Data())
         let contextual = manifest.revision == Self.revision
         guard contextual || manifest.revision == Self.baseRevision,
               manifest.files["vocab.txt"] == "45bbac6b341c319adc98a532532882e91a9cefc0329aa57bac9ae761c27b291c" else { throw ProofreadFailure.mismatch }
@@ -284,14 +304,14 @@ actor LocalProofreader {
                                   maskedFiles: manifest.files.filter { $0.key.hasPrefix("ContextMLM.mlmodelc/") })
             ProofreadTrace.record("model-load", "context-finished")
         } else { context = nil }
-        let verified = Pack(model: model, tokenizer: tokenizer, context: context)
+        let verified = Pack(directory: pack, model: model, tokenizer: tokenizer, context: context)
         loaded = verified
         ProofreadTrace.record("model-cache", "pack-ready mode=\(pressure)")
         return verified
     }
 
-    private func masked(for context: Context, reverify: Bool) throws -> MLModel? {
-        guard !context.maskedFiles.isEmpty, let pack else { return nil }
+    private func masked(for context: Context, in pack: URL, reverify: Bool) throws -> MLModel? {
+        guard !context.maskedFiles.isEmpty else { return nil }
         if let maskedModel { return maskedModel }
         // A previously released model reopens files. Reuse only the in-memory
         // data and verify the reopened files against the retained manifest hashes.
@@ -307,7 +327,7 @@ actor LocalProofreader {
         return model
     }
 
-    func warm() throws { _ = try candidates("预热。") }
+    func warm() async throws { _ = try await candidates("预热。") }
 
     func unload(reason: String) {
         ProofreadTrace.record("model-cache", "unload reason=\(reason) pack=\(loaded != nil) masked=\(maskedModel != nil)")
@@ -330,19 +350,19 @@ actor LocalProofreader {
         }
     }
 
-    func candidates(_ sentence: String) throws -> [ProofreadEdit] {
+    func candidates(_ sentence: String) async throws -> [ProofreadEdit] {
         guard pressure != .critical else { throw ProofreadFailure.memoryPressure }
         guard (1...160).contains(sentence.count), sentence.utf16.count <= 640 else { throw ProofreadFailure.tooLong }
         try Task.checkCancellation()
         let previouslyLoaded = loaded != nil
         ProofreadTrace.record("model-request", "started cached=\(previouslyLoaded) mode=\(pressure) length=\(sentence.utf16.count)")
-        let pack = try load()
+        let pack = try await resolve()
         try Task.checkCancellation()
         let preliminary: [ProofreadEdit]
         if let context = pack.context {
             let direct = pressure == .warning ? context.directRanker : nil
             let ranker = direct ?? context.ranker
-            let model = try direct == nil ? masked(for: context, reverify: previouslyLoaded) : nil
+            let model = try direct == nil ? masked(for: context, in: pack.directory, reverify: previouslyLoaded) : nil
             ProofreadTrace.record("model-predict", "started ranker=\(direct != nil ? "direct" : "context") masked=\(model != nil)")
             let evidence = try context.data.evidence(model: pack.model, maskedModel: model, tokenizer: pack.tokenizer,
                                                      sentence: sentence, masked: ranker.masked, sparse: ranker.sparse == true)

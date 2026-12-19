@@ -106,7 +106,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         recordStartupState("启动完成")
-        if startBackgroundServices { UpdateInstaller.acknowledgeStartup() }
+        if startBackgroundServices {
+            UpdateInstaller.acknowledgeStartup()
+            ProofreadModelDelivery.shared.probe()
+        }
         // Status-bar window geometry settles after the launch callback returns.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
             self?.recordStartupState("启动界面就绪")
@@ -648,7 +651,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 // MARK: - 入口
 
 #if NC_APP && !NC_APP_TEST
-if let result = UpdateInstaller.handleHelperInvocation() { exit(result) }
+if let result = UpdateInstaller.handleHelperInvocation(preservePreviousModel: ProofreadModelDelivery.preserveUpdateCopy) {
+    exit(result)
+}
 let app = NSApplication.shared
 let delegate = MainActor.assumeIsolated { AppDelegate() }
 app.delegate = delegate

@@ -37,6 +37,7 @@ enum ProofreadManual {
 
 struct ProofreadSettingsView: View {
     @ObservedObject private var live = LiveProofreadController.shared
+    @ObservedObject private var modelDelivery = ProofreadModelDelivery.shared
     @AppStorage(ProofreadPreferences.enabled) private var enabled = false
     @AppStorage(ProofreadPreferences.review) private var review = false
     @State private var hosts = ProofreadPreferences.apps()
@@ -49,6 +50,7 @@ struct ProofreadSettingsView: View {
     @State private var original = ""
     @State private var target = ""
     @State private var message = ""
+    @State private var modelImportMessage = ""
     @State private var currentThreshold = ProofreadFeedbackStore.initialThreshold
     private var store: ProofreadFeedbackStore? { ProofreadFeedbackStore.standard }
 
@@ -57,6 +59,18 @@ struct ProofreadSettingsView: View {
             Toggle(L10n.text("Enable Live Proofreading"), isOn: $enabled).toggleStyle(.switch)
             Text(L10n.text("Checks committed Chinese text on this Mac. Suggestions can be incorrect or missing. For a manual check, select text and choose Proofread Selected Text Locally (Preview) from the status menu."))
                 .font(.caption).foregroundStyle(.secondary)
+            Text(modelDelivery.phase.message).font(.caption).textSelection(.enabled)
+            HStack {
+                if case .failed = modelDelivery.phase, ProofreadPreferences.isEffective(), AXIsProcessTrusted() {
+                    Button(L10n.text("Retry Model Download")) { live.retryModel() }
+                }
+                switch modelDelivery.phase {
+                case .idle, .missing, .failed:
+                    Button(L10n.text("Import Local Model…")) { importModel() }
+                default: EmptyView()
+                }
+            }
+            if !modelImportMessage.isEmpty { Text(modelImportMessage).font(.caption).textSelection(.enabled) }
             if enabled {
                 Text(L10n.text("Hover over an underline to review the suggestion. In TextEdit, press Tab to apply it only if the card shows Tab. In Chrome and Safari, click Apply (接受) when offered. Tab still moves focus as usual in those browsers. Use the proofreading button beside the editor to see all suggestions."))
                     .font(.caption).foregroundStyle(.secondary)
@@ -121,6 +135,21 @@ struct ProofreadSettingsView: View {
         }.alert("清空词表、反馈和回放例句？", isPresented: $clearAlert) {
             Button("取消", role: .cancel) {}
             Button("清空", role: .destructive) { perform { try store?.clear() } }
+        }
+    }
+
+    private func importModel() {
+        let panel = NSOpenPanel()
+        panel.title = L10n.text("Import Local Model…")
+        panel.message = L10n.text("Choose a proofreading model archive, a verified older NotesCopilot installer, or a ProofreadModel folder.")
+        panel.canChooseDirectories = true
+        panel.treatsFilePackagesAsDirectories = false
+        if panel.runModal() == .OK, let url = panel.url {
+            modelImportMessage = ""
+            Task {
+                do { try await modelDelivery.importLocal(url) }
+                catch { modelImportMessage = error.localizedDescription }
+            }
         }
     }
     private func refresh() {

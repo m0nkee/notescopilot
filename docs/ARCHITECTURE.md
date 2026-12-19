@@ -117,3 +117,9 @@ API Key 按用户指定恢复为随 Profile 保存在本机偏好设置；应用
 状态栏及设置侧栏的“打开 AI 面板”使用幂等 `showPanel`，全局热键保留 `togglePanel`。设置侧栏同时提供笔记库入口，避免仅依赖状态栏。诊断将状态栏窗口坐标与 `NSScreen.auxiliaryTopLeftArea/auxiliaryTopRightArea` 之间的刘海区域比对，记录 `statusItemObscuredByNotch`。
 
 `scripts/check-startup.sh` 编译真实 AppDelegate，通过 `startBackgroundServices: false` 禁用 Notes 索引、监听器、权限请求与热键注册，使用隔离配置验证窗口生命周期；需要可连接 WindowServer 的图形会话。
+
+### 本地校对资源
+
+`ProofreadModelDelivery` 将模型准备任务合并，并向设置页发布 `ProofreadModelPhase`。`LocalProofreader.shared` 的 `warm()` 和 `candidates(_:)` 在实际推断前等待已验证的模型路径。资源不可用时抛出错误，校对调用方可以据此区分资源未准备、推断失败与校对完成。`.available` 表示本机模型已通过文件校验。
+
+`ProofreadModelStore` 在按模型版本与摘要命名的私有目录中持久化资源。它以应用固定摘要校验的小型索引作为信任根，检查本机及旧版来源，并按需获取缺失文件的字节范围。下载、验证与原子发布使用独立的暂存目录和跨进程锁。旧客户端通过 `.notescopilot-update-*` 交易目录完成替换时，新应用在确认启动前保存 `Replacement.app` 中的旧模型。独立的 Ollama 复核沿用本机权重。校对输入和反馈不参与模型分发。

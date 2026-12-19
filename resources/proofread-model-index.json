@@ -1,0 +1,131 @@
+{
+  "format": 1,
+  "revision": "macbert-csc-domain-context-v3",
+  "releaseTag": "proofread-model-v1",
+  "archive": "NotesCopilot-ProofreadModel-macbert-csc-domain-context-v3.tar",
+  "size": 436346880,
+  "sha256": "152512678b0e28847480f3a4e0ee34cca06459565b13567b996a0117dea0dbf6",
+  "modelManifestSHA256": "9553b3cea5096e02793fa32dbfe1df8bfba39f67dba504685a2f280c01ce91ec",
+  "entries": [
+    {
+      "path": "ProofreadLicenses/Apache-2.0.txt",
+      "offset": 512,
+      "size": 11358,
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    {
+      "path": "ProofreadLicenses/ECSpell-MIT.txt",
+      "offset": 12800,
+      "size": 1067,
+      "sha256": "54f1270ad97833e9af7c918aae2a96f8aad972d297d3f128c1d80021b8e41fea"
+    },
+    {
+      "path": "ProofreadLicenses/Jieba-MIT.txt",
+      "offset": 14848,
+      "size": 1075,
+      "sha256": "18ba0984839f85853b29fadaf992f7dba8fd0ca0fbeae34de2b8735222dc7a37"
+    },
+    {
+      "path": "ProofreadLicenses/NOTICES.txt",
+      "offset": 16896,
+      "size": 1947,
+      "sha256": "e273e244018e90fc9aec7e0a6b9538adeb206f34a1095a80786a545cd59ec181"
+    },
+    {
+      "path": "ProofreadModel/ContextMLM.mlmodelc/analytics/coremldata.bin",
+      "offset": 19456,
+      "size": 243,
+      "sha256": "ea982bbb423269c09d062772b7d06fa55e25739b8be56f4bd26420430202183e"
+    },
+    {
+      "path": "ProofreadModel/ContextMLM.mlmodelc/coremldata.bin",
+      "offset": 20480,
+      "size": 354,
+      "sha256": "f6aeb752c1ff53415717d7d755f3b9eb17e80be7cdfaac34992456067865bab8"
+    },
+    {
+      "path": "ProofreadModel/ContextMLM.mlmodelc/metadata.json",
+      "offset": 21504,
+      "size": 2460,
+      "sha256": "0d0a6bfe105f5f16cbe40cca676cc9394f9c2135c3bd0f64ac3f1e7b0545645d"
+    },
+    {
+      "path": "ProofreadModel/ContextMLM.mlmodelc/model.mil",
+      "offset": 24576,
+      "size": 165961,
+      "sha256": "a1a26cfa6ad8c1b13ef2923556002b39b281a0bc18ea12b2467f226d20a1f4fd"
+    },
+    {
+      "path": "ProofreadModel/ContextMLM.mlmodelc/weights/weight.bin",
+      "offset": 191488,
+      "size": 204000720,
+      "sha256": "5d154612b853683094f768a08862e4e53bfe1fbe00e3c2f1c1715fabc5b68119"
+    },
+    {
+      "path": "ProofreadModel/MacBERT.mlmodelc/analytics/coremldata.bin",
+      "offset": 204192768,
+      "size": 243,
+      "sha256": "6e86e59e4f2d5b879451225edb150e61dc4a034bc93df72f810e65589cbfad5d"
+    },
+    {
+      "path": "ProofreadModel/MacBERT.mlmodelc/coremldata.bin",
+      "offset": 204193792,
+      "size": 354,
+      "sha256": "f6aeb752c1ff53415717d7d755f3b9eb17e80be7cdfaac34992456067865bab8"
+    },
+    {
+      "path": "ProofreadModel/MacBERT.mlmodelc/metadata.json",
+      "offset": 204194816,
+      "size": 2460,
+      "sha256": "637157e9bccfbed16f8b9a195ce0da4b4eb4939f94329f140ebea459183afe2f"
+    },
+    {
+      "path": "ProofreadModel/MacBERT.mlmodelc/model.mil",
+      "offset": 204197888,
+      "size": 165961,
+      "sha256": "a1a26cfa6ad8c1b13ef2923556002b39b281a0bc18ea12b2467f226d20a1f4fd"
+    },
+    {
+      "path": "ProofreadModel/MacBERT.mlmodelc/weights/weight.bin",
+      "offset": 204364800,
+      "size": 204000720,
+      "sha256": "442cf9fc819b293e26e8b6a7a6dc10fa6b267e686826981fabc6e790330a3968"
+    },
+    {
+      "path": "ProofreadModel/context.json",
+      "offset": 408366080,
+      "size": 1500735,
+      "sha256": "ebfb752c5f2f6b8aa279ab19cae87a52db9298e0540a1982f27d183c3cbc0996"
+    },
+    {
+      "path": "ProofreadModel/direct-ranker.json",
+      "offset": 409867776,
+      "size": 90396,
+      "sha256": "0c7cbbb06f2977dedb069d574eaffb293c994797b3f0a35304b5c2e38e8393be"
+    },
+    {
+      "path": "ProofreadModel/manifest.json",
+      "offset": 409958912,
+      "size": 1652,
+      "sha256": "9553b3cea5096e02793fa32dbfe1df8bfba39f67dba504685a2f280c01ce91ec"
+    },
+    {
+      "path": "ProofreadModel/ngrams.bin",
+      "offset": 409961472,
+      "size": 26181072,
+      "sha256": "7d83889efceaf5252ab66f5fcbab99cf4730811fb907fe2813d3ecfeacb493c6"
+    },
+    {
+      "path": "ProofreadModel/ranker.json",
+      "offset": 436143104,
+      "size": 89645,
+      "sha256": "e06af5c63099ebcabedee63531a3da8a8c2937dd1b09533605206d938e14b43c"
+    },
+    {
+      "path": "ProofreadModel/vocab.txt",
+      "offset": 436233728,
+      "size": 109540,
+      "sha256": "45bbac6b341c319adc98a532532882e91a9cefc0329aa57bac9ae761c27b291c"
+    }
+  ]
+}

@@ -11,6 +11,9 @@ enum ProofreadPreferences {
         defaults.bool(forKey: enabled) && apps(defaults).contains(id) && !SelectionScope.isPaused(in: defaults)
             && SelectionScope.passesAppList(id, in: defaults)
     }
+    static func isEffective(in defaults: UserDefaults = .standard) -> Bool {
+        apps(defaults).contains { allows($0, in: defaults) }
+    }
 }
 
 private final class ProofreadPanel: NSPanel {
@@ -136,25 +139,8 @@ final class LiveProofreadController: ObservableObject {
             Task { await engine.unload(reason: "disabled") }
             return
         }
-        modelStatus = "正在预热 MacBERT"
-        // Begin loading on the model actor while the main thread attaches AX.
-        let preparation = Task.detached(priority: .userInitiated) { [engine] in
-            try Task.checkCancellation()
-            ProofreadTrace.record("warm", "started")
-            try await engine.warm()
-            ProofreadTrace.record("warm", "ready")
-        }
-        warm = Task {
-            do {
-                try await withTaskCancellationHandler { try await preparation.value } onCancel: { preparation.cancel() }
-                if token == warmID, !criticalPressure {
-                    modelStatus = pressureLimited ? "MacBERT · 节省内存模式" : "MacBERT · 离线就绪"
-                }
-            } catch {
-                ProofreadTrace.record("warm", "failed cancelled=\(Task.isCancelled)")
-                if token == warmID { modelStatus = error.localizedDescription }
-            }
-        }
+        if ProofreadPreferences.isEffective(in: defaults), AXIsProcessTrusted() { warmModel(token: token) }
+        else { modelStatus = L10n.text("Live proofreading is waiting for an allowed editor and Accessibility access.") }
         #if NC_APP
         KeywordListener.shared.startIfNeeded()
         #endif
@@ -205,6 +191,31 @@ final class LiveProofreadController: ObservableObject {
         memory.resume()
         pressure = memory
         attach()
+    }
+
+    func retryModel() {
+        guard ProofreadPreferences.isEffective(in: defaults), AXIsProcessTrusted(), !criticalPressure else { return }
+        ProofreadModelDelivery.shared.allowRetry()
+        warmID += 1
+        warm?.cancel()
+        warmModel(token: warmID)
+    }
+
+    private func warmModel(token: Int) {
+        modelStatus = L10n.text("Preparing the local proofreading model…")
+        warm = Task {
+            do {
+                ProofreadTrace.record("warm", "started")
+                try await engine.warm()
+                ProofreadTrace.record("warm", "ready")
+                if token == warmID, !criticalPressure {
+                    modelStatus = pressureLimited ? "MacBERT · 节省内存模式" : "MacBERT · 离线就绪"
+                }
+            } catch {
+                ProofreadTrace.record("warm", "failed cancelled=\(Task.isCancelled)")
+                if token == warmID, !Task.isCancelled { modelStatus = error.localizedDescription }
+            }
+        }
     }
     private func clearMonitors() {
         if let notification { NSWorkspace.shared.notificationCenter.removeObserver(notification) }

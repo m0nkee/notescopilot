@@ -674,3 +674,24 @@
 "Checks committed Chinese text on this Mac. Suggestions can be incorrect or missing. For a manual check, select text and choose Proofread Selected Text Locally (Preview) from the status menu." = "汉字上屏后在本机检查，建议可能误报或遗漏。手动校对时，选中文字后在菜单栏选择「所选文字本地校对（预览）」。";
 
 "Hover over an underline to review the suggestion. In TextEdit, press Tab to apply it only if the card shows Tab. In Chrome and Safari, click Apply (接受) when offered. Tab still moves focus as usual in those browsers. Use the proofreading button beside the editor to see all suggestions." = "将指针悬停在下划线上可查看建议。在文本编辑中，仅当建议卡显示 Tab 时才可按 Tab 接受。在 Chrome 和 Safari 中，建议卡显示「接受」时请点击该按钮，Tab 仍照常切换焦点。点击编辑框边缘的校对按钮可查看全部建议。";
+
+/* Independent local proofreading model delivery */
+"The local proofreading model is missing." = "本机缺少校对模型。";
+"The proofreading model failed version or integrity verification." = "校对模型的版本或完整性校验未通过。";
+"The local proofreading model folder could not be used safely." = "无法安全使用本地校对模型目录。";
+"There isn’t enough disk space for the local proofreading model." = "磁盘空间不足，无法准备本地校对模型。";
+"The local proofreading model could not be downloaded. Check your connection and retry, or import a local copy." = "无法下载本地校对模型。请检查网络后重试，或导入本地副本。";
+"The proofreading model download returned an unexpected response. Retry or import a local copy." = "下载校对模型时收到异常响应。请重试或导入本地副本。";
+"The proofreading model download was interrupted. Retry to continue." = "校对模型下载中断。重试后可继续下载。";
+"Local proofreading model has not been checked." = "尚未检查本机校对模型。";
+"Checking for a verified local proofreading model…" = "正在查找并校验本机校对模型…";
+"Local proofreading model is missing. Enable live proofreading or run a manual check to download it." = "本机缺少校对模型。启用实时校对或主动运行一次本地校对即可下载。";
+"Importing a local proofreading model…" = "正在导入本机校对模型…";
+"Downloading local proofreading model… %lld%%" = "正在下载本地校对模型… %lld%%";
+"Verifying the local proofreading model…" = "正在校验本地校对模型…";
+"Local proofreading model verified and available offline." = "本地校对模型已通过校验，可离线使用。";
+"Live proofreading is waiting for an allowed editor and Accessibility access." = "实时校对需要允许的编辑器和辅助功能权限。";
+"Preparing the local proofreading model…" = "正在准备本地校对模型…";
+"Retry Model Download" = "重试模型下载";
+"Import Local Model…" = "导入本地模型…";
+"Choose a proofreading model archive, a verified older NotesCopilot installer, or a ProofreadModel folder." = "请选择校对模型归档、可核验的旧版 NotesCopilot 安装镜像或 ProofreadModel 文件夹。";

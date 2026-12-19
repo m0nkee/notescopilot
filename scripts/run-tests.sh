@@ -27,14 +27,15 @@ run_suite() {
   "$OUT/$name" -nc.interface.language zh-Hans | tee "$OUT/$name-test.log"
 }
 
+MODEL_SOURCES=(src/ProofreadModel{Store,Sources,Transfer,Delivery}.swift)
 SUITES=(proofread-inline-tests proofread-tests selai-tests slashgroup-tests template-tests urltitle-tests writeback-tests template-runner-tests chat-tests library-tests product-tests update-tests)
 if [ "$#" -gt 0 ]; then SUITES=("$@"); fi
 for suite in "${SUITES[@]}"; do
   case "$suite" in
     proofread-inline-tests)
-      run_suite "$suite" tests/proofread-inline-tests/main.swift src/ProofreadInline.swift src/ProofreadSentence.swift src/ProofreadEngine.swift src/ProofreadContext.swift ;;
+      run_suite "$suite" tests/proofread-inline-tests/main.swift src/ProofreadInline.swift src/ProofreadSentence.swift src/ProofreadEngine.swift src/ProofreadContext.swift "${MODEL_SOURCES[@]}" ;;
     proofread-tests)
-      run_suite "$suite" tests/proofread-tests/main.swift src/ProofreadEngine.swift src/ProofreadContext.swift src/ProofreadFeedback.swift ;;
+      run_suite "$suite" tests/proofread-tests/main.swift src/ProofreadEngine.swift src/ProofreadContext.swift src/ProofreadFeedback.swift "${MODEL_SOURCES[@]}" ;;
     update-tests)
       run_suite "$suite" tests/update-tests/main.swift src/AppUpdater.swift src/UpdateInstaller.swift ;;
     selai-tests|writeback-tests)
