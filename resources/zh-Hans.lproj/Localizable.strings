@@ -875,3 +875,8 @@
 "Insert at Draft Caret" = "插入到草稿光标处";
 "Append after Draft Selection" = "追加到草稿选区末尾";
 "Replace in Draft" = "替换草稿文字";
+
+"Chrome field · I or A appends · R replaces · Undo in Chrome" = "Chrome 字段 · I / A 追加 · R 替换 · 在 Chrome 撤销";
+"Chrome field · I inserts at the original cursor · Undo in Chrome" = "Chrome 字段 · I 在原光标处插入 · 在 Chrome 撤销";
+"Insert after the original selection in Chrome." = "在 Chrome 原选区末尾追加。";
+"Insert at the original cursor in Chrome." = "在 Chrome 原光标处插入。";

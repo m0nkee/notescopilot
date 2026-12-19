@@ -45,13 +45,14 @@ enum WritingSelection {
     case input(InputFieldSelection)
     case readOnlyNotes(String)
     case service(String)
+    case chrome(String)
     case instruction
 
     var text: String {
         switch self {
         case .notes(let snapshot): return snapshot.text
         case .input(let snapshot): return snapshot.text
-        case .service(let text), .readOnlyNotes(let text): return text
+        case .service(let text), .readOnlyNotes(let text), .chrome(let text): return text
         case .instruction: return ""
         }
     }
@@ -509,6 +510,13 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     private var placement = NSRect.zero
     private var returnApplication: NSRunningApplication?
     private var instructionSource: NSRunningApplication?
+    private struct ChromeTarget {
+        let selected: Bool
+        let submit: (ResultWriteAction, String) -> Bool
+        let cancel: () -> Void
+    }
+
+    private var chromeTarget: ChromeTarget?
     private var insertionTarget: InstructionInsertionTarget?
     private var manualTarget = false
     private var resultVersion = UUID()
@@ -583,6 +591,9 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         if case .instruction = request.selection { return true }
         return false
     }
+    var isChromeSession: Bool { chromeTarget != nil }
+    var canAppendInChrome: Bool { chromeTarget?.selected == true && canInsert }
+
     var isSourceAllowed: Bool {
         if let instructionSource { return allowsHost(instructionSource) }
         if case .input(let host) = anchor?.source { return allowsHost(host.application) }
@@ -600,6 +611,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         case .notes, .readOnlyNotes: return "Notes"
         case .input(let field): return field.host.application.localizedName ?? L10n.text("Text Field")
         case .service: return L10n.text("Services Selection")
+        case .chrome: return "Chrome"
         case .instruction, nil: return nil
         }
     }
@@ -644,9 +656,10 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     var needsConfiguration: Bool { request.needsConfiguration }
     var hasNotesTarget: Bool { request.snapshot != nil }
     var hasReplacementTarget: Bool {
-        insertionTarget?.canReplace == true || (notes.hasInjectedWriteback && hasNotesTarget)
+        chromeTarget?.selected == true || insertionTarget?.canReplace == true || (notes.hasInjectedWriteback && hasNotesTarget)
     }
     private var permitsWriteTarget: Bool {
+        if isChromeSession { return true }
         if let target = insertionTarget {
             return SelectionScope.allowsResultWrite(in: target.application, defaults: defaults,
                                                     requiresGlobalScope: !manualTarget)
@@ -848,8 +861,20 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         request.run(instruction: "", localScope: scope, localDeep: deep)
     }
 
+    func openChromeWriting(_ text: String, selected: Bool, submit: @escaping (ResultWriteAction, String) -> Bool,
+                           cancel: @escaping () -> Void) {
+        resetSession()
+        chromeTarget = ChromeTarget(selected: selected, submit: submit, cancel: cancel)
+        request.select(.chrome(text))
+        action = SelectionQuickAction(name: "本地校对", titleKey: "Local Proofread", group: .edit, shortcut: nil, instruction: "本地校对")
+        placement = Self.screenRect(for: nil)
+        present(.working, focus: true)
+        request.run(instruction: "")
+    }
+
     private func resetSession() {
         draftProofreading.invalidate()
+        chromeTarget = nil
         userSize = nil
         userMoved = false
         if let hostInputMonitor { NSEvent.removeMonitor(hostInputMonitor) }
@@ -950,6 +975,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     // Closing a tool leaves the source selection intact. Wait for the next
     // gesture before offering it again; retain no excerpt while dismissed.
     func dismiss() {
+        if let chromeTarget { chromeTarget.cancel(); return }
         var source: (pid_t, AXUIElement?, UInt64)?
         if let anchor {
             switch anchor.source {
@@ -977,7 +1003,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
 
     func hide() {
         dismissedSource = nil
-        let restore = panelIsKey ? returnApplication : nil
+        let restore = panelIsKey && !isChromeSession ? returnApplication : nil
         resetSession()
         panel?.orderOut(nil)
         panel?.contentView = nil
@@ -1030,7 +1056,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         run(.init(name: "自定义", titleKey: "Custom Prompt", group: .edit, shortcut: nil, instruction: .text(instruction)))
     }
 
-    private func performToolKey(_ key: String) -> Bool {
+    func performToolKey(_ key: String) -> Bool {
         switch phase {
         case .menu:
             if key == SelectionKeyPanel.instructionKey { return panel?.focusInstruction() == true }
@@ -1048,7 +1074,10 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
             case .followUp:
                 guard canFollowUp else { return false }
                 beginFollowUp()
-            case .insert, .append:
+            case .insert:
+                return performResultKey(.insert)
+            case .append:
+                if isChromeSession && !canAppendInChrome { return false }
                 return performResultKey(.insert)
             case .copy:
                 guard !result.isEmpty else { return false }
@@ -1061,6 +1090,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func chooseAnotherTool() {
+        if let chromeTarget { chromeTarget.cancel(); return }
         guard !writing, let selection = request.selection else { return }
         request.select(selection)
         explainExpanded = false
@@ -1130,11 +1160,14 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         request.regenerate(reference: referenceForSubmission)
     }
 
-    var hasInsertionTarget: Bool { insertionTarget != nil || (notes.hasInjectedWriteback && hasNotesTarget) }
+    var hasInsertionTarget: Bool { isChromeSession || insertionTarget != nil || (notes.hasInjectedWriteback && hasNotesTarget) }
     var showsWriteControls: Bool {
-        (insertionTarget != nil && InputFieldBridge.hasHostBoundWriteTransaction) || (notes.hasInjectedWriteback && hasNotesTarget)
+        isChromeSession || (insertionTarget != nil && InputFieldBridge.hasHostBoundWriteTransaction) || (notes.hasInjectedWriteback && hasNotesTarget)
     }
     var insertHint: String {
+        if let chromeTarget {
+            return L10n.text(chromeTarget.selected ? "Insert after the original selection in Chrome." : "Insert at the original cursor in Chrome.")
+        }
         return insertionTarget?.originallySelected == true
             ? L10n.format(ResultWriteAction.selectionEndHelp, ResultWriteAction.insert.hint)
             : ResultWriteAction.insert.labeledHint
@@ -1156,6 +1189,11 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     @discardableResult
     func performResultKey(_ intent: ResultWriteAction, isEventValid: @escaping () -> Bool = { true }) -> Bool {
         guard (intent == .insert ? canInsert : canWrite), isEventValid() else { return false }
+        if let chromeTarget {
+            guard panel?.hasMarkedText != true else { return false }
+            writing = chromeTarget.submit(intent, result)
+            return writing
+        }
         writeResult(intent, isEventValid: isEventValid)
         return true
     }
@@ -1283,7 +1321,8 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         if let panel {
             window = panel
         } else {
-            window = SelectionKeyPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+            let style: NSWindow.StyleMask = isChromeSession ? [.borderless, .resizable] : [.borderless, .nonactivatingPanel]
+            window = SelectionKeyPanel(contentRect: .zero, styleMask: style,
                                        backing: .buffered, defer: false)
             window.backgroundColor = .clear
             window.isOpaque = false
@@ -1346,7 +1385,8 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         let keepPosition = userMoved || userSize != nil
         let screen = (keepPosition ? window.screen : anchorScreen) ?? NSScreen.main
         let isTool = phase != .launcher
-        let style: NSWindow.StyleMask = isTool ? [.borderless, .nonactivatingPanel, .resizable] : [.borderless, .nonactivatingPanel]
+        var style: NSWindow.StyleMask = isChromeSession ? [.borderless] : [.borderless, .nonactivatingPanel]
+        if isTool { style.insert(.resizable) }
         if window.styleMask != style { window.styleMask = style }
         window.isMovableByWindowBackground = isTool
         updateSizeLimits(window, on: screen)
@@ -1418,6 +1458,10 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
 
     func windowWillMove(_ notification: Notification) {
         if phase != .launcher { userMoved = true }
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        if !writing { chromeTarget?.cancel() }
     }
 
     func windowDidEndLiveResize(_ notification: Notification) {

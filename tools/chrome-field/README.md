@@ -1,41 +1,52 @@
 # NotesCopilot Chrome 网页字段适配
 
-Chrome MV3 扩展在普通网页的顶层 `<input type="text">` 和 `<textarea>` 内执行原生编辑。`ProofreadEngine.swift` 现有的 `LocalProofreader` 生成中文校对建议和对应修正稿。原应用和网页间通过 Chrome Native Messaging 的标准输入输出通信，只向本机进程传当前用户启用的短句或单行选区。
+Chrome MV3 扩展将 NotesCopilot 桌面写作面板接到获准的顶层网页 `<input type="text">` 和 `<textarea>`。Chrome 按需启动 NotesCopilot 可执行文件中的 AppKit 面板，使用已安装的离线 Core ML 模型生成中文修正稿。用户可在原生面板预览、编辑并确认写回。
 
 ## 用户操作
 
-1. 在需要校对的普通网页点击扩展工具栏按钮，授权当前文档。再次点击可关闭。
-2. 在拟编辑字段内按 Control–Shift–E，明确开启此字段。一个文档一次只启用一个字段。再次在该字段按同样快捷键可关闭。
-3. 将光标移到待校对句子，或选中一段单行文字。悬停字段可看到找到的修改和可用按键。
+1. 用 Chrome 的工具栏图标启用当前文档。
+2. 聚焦普通输入框，按 Control–Shift–E 启用此字段。再次按同一组合键可关闭。再次点击工具栏图标可撤销当前文档的授权。
+3. 在一句短文本内放置光标，或选中至多 640 个 UTF-16 单元，按 Control–Shift–Y 打开桌面写作面板。
+4. 面板显示结果、原文和操作提示。预览中按 **I** 在原光标处插入，或追加到原选区末尾。已有选区时也可按 **A** 追加、**R** 替换原选区。按钮支持同样的写入操作。编辑结果时可按 Esc 回到预览，再用字母命令确认。
+5. Chrome 回到原字段，验证实际值和最终光标，并给出状态提示。成功写入可用一次 Chrome 原生撤销恢复。
 
-| 操作 | 网页内快捷键 | 条件 |
-| --- | --- | --- |
-| 插入修正稿 | Control–Shift–I | 已有修正稿时，在光标处插入，或在所选原文末尾追加。 |
-| 用修正稿替换 | Control–Shift–R | 已有修正稿且原选区仍存在时，替换该选区。 |
-| 应用一条校对建议 | Tab | 字段仍有焦点、选区为光标、鼠标悬停字段且建议可见时，替换建议对应的原文。 |
-| 撤销 | Chrome 原生撤销 | Chrome 原生编辑历史保存每次成功操作。 |
+网页校对仍可单独使用。需要鼠标主动悬停在字段上并看到建议，光标状态下的 Tab 才会应用当前建议。布局把建议移到静止指针下时，普通 Tab 继续导航。网页 Control–Shift–I、Control–Shift–R 仍可写入**网页校对**生成的修正稿。桌面面板内的 Tab 保留 AppKit 导航。
 
-Chrome 的普通 Tab 导航适用于没有当前可见建议、已有选区、正在组词或使用修饰键的情况。应用后的建议立即失效。继续输入或明确更改字段选区会重新分析。
+## 用户侧最小设置
 
-## 隔离接入
-
-- 扩展入口为 `tools/chrome-field/extension/manifest.json`。目前最低 Chrome 主版本为 159。它申请 `activeTab`、`scripting` 和 `nativeMessaging`，通过显式工具栏动作拿到当前文档的临时授权。无主机权限、静态内容脚本或网络连接能力，无 iframe 注入。选中的字段仍需第二次显式授权。
-- `src/main.swift` 在创建 AppKit 应用前调用 `ChromeFieldNativeHost.runIfRequested`。Native Messaging host 名为 `com.notescopilot.chrome_field`。用 Chrome 专用数据目录时，注册文件放在该目录内的 `NativeMessagingHosts/com.notescopilot.chrome_field.json`。`type` 为 `stdio`，`allowed_origins` 仅允许获准扩展的 ID，`path` 指向可执行启动脚本的绝对路径。
-- Chrome 把调用扩展的 origin 作为启动脚本的第一个参数。启动脚本以 `exec` 调用构建好的 `NotesCopilot --chrome-field-host <固定的扩展 origin> --installed-model "$@"`，其中 `<固定的扩展 origin>` 包含末尾 `/`。本地验证可将 `--installed-model` 换成已准备的模型包绝对路径。host 检查传入 origin 与固定 origin 一致，以随构建发布的模型目录索引校验模型清单及文件。未准备好模型时无候选。运行校对无需启动桌面应用、新增 macOS 权限或联网下载。
-- `field.js` 管理用户授权、当前字段、文档、可见性、焦点、选区、版本和原文。结果与请求绑定，在最终 `insertText` 调用前再次核对范围和原文。写入是同一页面任务内的同步浏览器编辑调用。`insertText` 属于 Chrome 保留的旧式编辑 API，能够进入该控件的撤销栈。同一控件的选择区间暂时移动并复原，将这次编辑和相邻打字划为不同撤销步骤。Chrome 升级时须复验这一行为。
-- 敏感字段按控件类型、自动填充属性、可编辑性、标签和部分表单上下文筛除。网页可自行命名字段，显式逐字段授权仍是必要边界。host 使用白名单中文修改、本地模型和默认置信度，不加载个人反馈、词库或离线审阅。
-- 此提交的 I/R 输入是从获准浏览器字段生成的本地修正稿。桌面 AI 结果接入时可在 `SelectionAI.swift` 的 `writeResult(_:isEventValid:)` 与 `Chat.swift` 的 `performResultKey(_:isEventValid:)` 读取稿件和结果版本，为该结果增加浏览器侧先行建立的请求和版本绑定，再走 `field.js` 的同一同步执行路径。桌面结果面板快捷键和生成稿件协议留待接入，现有快捷键树可单独合入此提交。
-
-Chrome 公开接口参考 [activeTab](https://developer.chrome.com/docs/extensions/develop/concepts/activeTab)、[Chrome Native Messaging](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging)、[Chromium 数据目录解析](https://chromium.googlesource.com/chromium/src/+/refs/heads/main/chrome/common/chrome_paths.cc) 和 [Chromium 原生撤销记录中的 insertText](https://issues.chromium.org/issues/40626763)。
-
-## 复验
-
-构建隔离的 NotesCopilot app，再运行夹具。参数分别是 Chrome 可执行文件、构建产物中的 NotesCopilot 可执行文件、已取得的校对模型包目录和现有证据目录。测试脚本新建 Chrome 数据目录，在该目录注册 host，用开发者协议启动工具栏动作和键盘。模拟页面由回环服务器提供，编辑由扩展执行。每次测试保留浏览器目录、测试证据、模型阶段日志和测试对象的退出记录。
+- 准备此源码构建的 NotesCopilot app 和独立取得、已安装的校对模型包。app 本身不包含模型。
+- 在 Chrome 159 或更新版本的专用数据目录打开 `chrome://extensions`，启用开发者模式并加载 `tools/chrome-field/extension`，记录扩展 ID。若使用普通 Google Chrome macOS 应用，可用 `open -na "Google Chrome" --args --user-data-dir=/absolute/path/to/dedicated-profile` 单独启动该配置。
+- 在专用数据目录创建 `NativeMessagingHosts/com.notescopilot.chrome_field.json`。清单的 `name` 是 `com.notescopilot.chrome_field`，`type` 是 `stdio`，`description` 可写 NotesCopilot Chrome fields，`allowed_origins` 仅包含 `chrome-extension://<id>/`。将 `path` 指向当前用户所有的本机可执行启动脚本。启动脚本把下方占位符替换成绝对路径和该扩展 origin，并保留原样转交 Chrome 提供的参数。
 
 ```sh
-node tests/chrome-field/run.mjs \
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' \
-  build/NotesCopilot.app/Contents/MacOS/NotesCopilot \
-  /absolute/path/to/ProofreadModel \
-  /absolute/path/to/evidence-directory
+#!/bin/sh
+exec '/absolute/path/NotesCopilot.app/Contents/MacOS/NotesCopilot' \
+  --chrome-field-host 'chrome-extension://<id>/' --installed-model "$@"
 ```
+
+本地开发可把 `--installed-model` 换成隔离模型包的绝对路径。常规部署仍需要提供受信的扩展分发与 host 注册方式。Chrome 企业策略、未满足最低版本、缺少模型及扩展 origin 不匹配均可能阻止使用。测试经由专用配置完成。源码交付未发布扩展或安装 host。前台 Chrome 与 macOS 的焦点交接需在允许使用实际前台窗口的环境中验收。
+
+## 通信与写入边界
+
+扩展仅申请 `activeTab`、`scripting` 和 `nativeMessaging`。没有主机权限、静态内容脚本、iframe 注入或网络连接权限。只有当前文档和字段的两次明确授权以及可信的页面快捷键能创建桌面会话。桌面会话使用单独的 Chrome Native Messaging 连接，Chrome 直接启动同一个 NotesCopilot 可执行文件的辅助进程。进程有自己的原生面板，只有当前连接的标准输入输出。Chrome 传入的 origin 必须与启动脚本中的固定 origin 一致。正常运行要求原 Chrome 进程是这个辅助进程的父进程，并在接管前处于前台。模型加载走本地清单校验，不触发模型交付，不读取个人反馈或调用远程 AI。
+
+当前选区或光标所在短句只在开始时送出。字段完整值、选区方向、版本和文档标识留在浏览器内。面板接管、提交准备、返回和最终提交都使用同一个限时请求 ID。窗口、标签或文档变化、授权关闭、活动字段变化、字段内容或选区变化、组词及保护属性变化都可使请求失效。预期的 Chrome → 原生面板 → 同一 Chrome 进程返回由会话阶段授权。真实切出原生面板会终止会话。网页再次检查浏览器焦点、原文、原范围和目标长度后，消费唯一一次提交并同步调用浏览器原生编辑。宿主收到的是验收状态，无字段回读文本。
+
+写回使用 Chromium 的 `document.execCommand('insertText')`，用同一控件的选区移动隔开相邻的键入撤销分组。该命令和撤销分组需要随 Chrome 升级复验。Chrome 地址栏、iframe、影子 DOM、自定义富文本编辑器、密码表单、只读及敏感字段不适用。
+
+## 证据与复验
+
+旧 `legacy` 路径保留独立的 17 项真实 Chrome 检查。`wire` 向 Chrome 直接发送固定夹具载荷，验证回读、撤销及边界拒绝。`simulated` 以确定性函数替代推理。`real` 通过 Native Messaging 运行同一 AppKit 面板、真实离线模型和网页执行器，以隔离夹具提供操作意图与焦点结果。后两条路径的面板均离屏，使用真实结果路由和 Chrome 的原生输入、撤销事件。测试报告分别记录应用和 Chrome 对象以及退出回执。
+
+```sh
+bash tests/chrome-field/build-fixture.sh /absolute/path/to/evidence/ChromeFixture.app
+
+node tests/chrome-field/run.mjs /path/to/chrome /path/to/NotesCopilot \
+  /path/to/local-model /absolute/path/to/evidence legacy
+
+node tests/chrome-field/run.mjs /path/to/chrome \
+  /absolute/path/to/evidence/ChromeFixture.app/Contents/MacOS/NotesCopilot \
+  /path/to/local-model /absolute/path/to/evidence real
+```
+
+将最后参数换成 `simulated` 可复验推理替身路径。将其换成 `wire` 并使用正常 app 可复验协议夹具。

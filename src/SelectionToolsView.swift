@@ -17,6 +17,7 @@ final class SelectionKeyPanel: NSPanel {
     private var consumedKey: UInt16?
     private weak var resultUndoEditor: NSTextView?
     private weak var resultUndoManager: UndoManager?
+    var hasMarkedText: Bool { (firstResponder as? NSTextView)?.hasMarkedText() == true }
 
     deinit { NotificationCenter.default.removeObserver(self) }
 
@@ -484,6 +485,12 @@ struct SelectionToolsView: View {
     private func review(compact: Bool) -> some View {
         Group {
             if model.explaining { explainContext }
+            if model.isChromeSession {
+                Text(L10n.text(model.hasReplacementTarget
+                    ? "Chrome field · I or A appends · R replaces · Undo in Chrome"
+                    : "Chrome field · I inserts at the original cursor · Undo in Chrome"))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             if !model.reviewModes.isEmpty {
                 Picker(L10n.text("View Text"), selection: Binding(
                     get: { model.reviewMode }, set: { model.selectReviewMode($0) }
@@ -562,7 +569,7 @@ struct SelectionToolsView: View {
                     NotificationCenter.default.post(name: .init("nc.openSettings"), object: nil)
                 }
             }
-            shortcutButton(L10n.text(model.isStandaloneSession ? "Edit Instruction" : "Back to Tools"),
+            shortcutButton(L10n.text(model.isChromeSession ? "Cancel" : model.isStandaloneSession ? "Edit Instruction" : "Back to Tools"),
                            key: SelectionReviewKey.back.rawValue, symbol: compact ? "arrow.uturn.backward" : nil,
                            action: model.chooseAnotherTool)
             if model.action != nil {

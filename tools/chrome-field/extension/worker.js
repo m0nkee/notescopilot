@@ -1,6 +1,8 @@
 const activePages = new Map();
 const hostName = 'com.notescopilot.chrome_field';
 const portName = 'notes-copilot-field';
+let desktop;
+const validID = (id) => typeof id === 'string' && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(id);
 
 chrome.action.onClicked.addListener(async (tab) => {
   if (tab.id === undefined) return;
@@ -37,9 +39,14 @@ chrome.tabs.onActivated.addListener(({tabId, windowId}) => {
     const tabActive = id === tabId;
     if (page.windowId === windowId && page.tabActive !== tabActive) {
       page.tabActive = tabActive;
+      if (!tabActive && desktop?.page === page) desktop.close();
       page.port?.postMessage({type: 'tab-active', tabActive});
     }
   }
+});
+
+chrome.windows.onFocusChanged.addListener((windowId) => {
+  if (desktop && windowId !== chrome.windows.WINDOW_ID_NONE && windowId !== desktop.page.windowId) desktop.close();
 });
 
 chrome.tabs.onDetached.addListener((tabId) => {
@@ -58,6 +65,7 @@ function connect(tabId, page, port) {
     closed = true;
     if (activePages.get(tabId) === page) activePages.delete(tabId);
     clearTimeout(timer);
+    if (desktop?.page === page) desktop.close(false);
     native?.disconnect();
     port.disconnect();
   };
@@ -91,12 +99,79 @@ function connect(tabId, page, port) {
   }
 
   port.onMessage.addListener((message) => {
-    if (activePages.get(tabId) !== page || !page.tabActive || typeof message?.id !== 'string' ||
-        !/^[\da-f-]{36}$/i.test(message.id) || typeof message.live !== 'boolean' ||
+    if (activePages.get(tabId) !== page || !page.tabActive || !validID(message?.id)) return;
+    if (message.type?.startsWith('desktop-')) {
+      if (message.type === 'desktop-open') openDesktop(page, port, message);
+      else if (desktop?.page === page && desktop.id === message.id) desktop.receive(message);
+      return;
+    }
+    if (typeof message.live !== 'boolean' ||
         typeof message.text !== 'string' || message.text.length < 1 || message.text.length > 640 ||
         /[\u0000\r\n]/.test(message.text)) return;
     const request = {id: message.id, text: message.text, live: message.live};
     if (pending) queued = request;
     else dispatch(request);
   });
+}
+
+function openDesktop(page, port, {id, text, selected}) {
+  if (desktop || typeof selected !== 'boolean' || typeof text !== 'string' ||
+      text.length < 1 || text.length > 640 || !text.isWellFormed() || text.includes('\0')) {
+    port.postMessage({type: 'desktop-closed', id});
+    return;
+  }
+  const native = chrome.runtime.connectNative(hostName);
+  let phase = 'open';
+  const timer = setTimeout(() => session.close(), 90000);
+  const session = {page, id, close, receive};
+  desktop = session;
+
+  function close(notify = true) {
+    if (desktop !== session) return;
+    desktop = undefined;
+    clearTimeout(timer);
+    native.disconnect();
+    if (notify) port.postMessage({type: 'desktop-closed', id});
+  }
+
+  function receive(message) {
+    if (message.type === 'desktop-cancel') { close(false); return; }
+    const next = {
+      'desktop-handoff': ['offer', 'working'],
+      'desktop-prepared': ['prepare', 'prepared'],
+      'desktop-returning': ['return', 'returning'],
+      'desktop-receipt': ['commit', 'done'],
+    }[message.type];
+    if (!next || next[0] !== phase) return;
+    phase = next[1];
+    const status = phase === 'done' ? message.status === 'verified' ? 'verified' : 'refused' : undefined;
+    native.postMessage({type: message.type, id, status});
+  }
+
+  native.onMessage.addListener((message) => {
+    if (desktop !== session || message?.id !== id) return;
+    if (message.type === 'desktop-closed') { close(); return; }
+    const next = {
+      'desktop-offer': ['open', 'offer'],
+      'desktop-prepare': ['working', 'prepare'],
+      'desktop-return': ['prepared', 'return'],
+      'desktop-commit': ['returning', 'commit'],
+    }[message.type];
+    if (!next || next[0] !== phase || !page.tabActive) { close(); return; }
+    const data = {type: message.type, id};
+    if (message.type === 'desktop-prepare') {
+      if (!['i', 'r'].includes(message.mode) || (message.mode === 'r' && !selected) ||
+          typeof message.text !== 'string' || message.text.length < 1 || message.text.length > 4096 ||
+          !message.text.isWellFormed() || /[\u0000\r]/.test(message.text)) { close(); return; }
+      data.mode = message.mode;
+      data.text = message.text;
+    }
+    phase = next[1];
+    port.postMessage(data);
+  });
+  native.onDisconnect.addListener(() => {
+    void chrome.runtime.lastError;
+    close();
+  });
+  native.postMessage({type: 'desktop-open', id, text, selected});
 }

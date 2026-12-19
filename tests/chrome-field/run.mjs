@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, unlink, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const [chromeBin, appBin, modelDir, evidenceDir] = process.argv.slice(2).map((path) => resolve(path));
 assert(chromeBin && appBin && modelDir && evidenceDir, 'Pass Chrome binary, NotesCopilot binary, model directory and evidence directory.');
+const lane = process.argv[6] ?? 'legacy';
+assert(['legacy', 'real', 'simulated', 'wire'].includes(lane));
 const profile = await mkdtemp(`${evidenceDir}/profile-`);
 const logs = await mkdtemp(`${evidenceDir}/run-`);
 const fixture = await readFile(new URL('./fixture.html', import.meta.url));
@@ -117,23 +119,29 @@ const corrected = '审批流程需要重新确认。';
 const single = `前。${sentence}后。`;
 const multi = `前。\n${sentence}\n后。`;
 const nativePID = async () => Number(await readFile(`${logs}/native.pid`, 'utf8').catch(() => ''));
-const modelCalls = async () => (await readFile(`${logs}/model.trace`, 'utf8').catch(() => '')).split('\n')
+const nativeTrace = async (pid) => readFile(lane === 'legacy'
+  ? `${logs}/model.trace` : `${logs}/model-${pid}.trace`, 'utf8').catch(() => '');
+const modelCalls = async () => (await nativeTrace(await nativePID())).split('\n')
   .filter((line) => line.includes('\tmodel-predict\tfinished count=')).length;
 let pausedNative;
 let pageClosed;
+let remainingTabs;
 
 try {
   const browser = await send('Browser.getVersion');
-  record('browser', {product: browser.product, pid: chrome.pid, profile, logs});
+  record('browser', {product: browser.product, pid: chrome.pid, profile, logs, lane});
   const {id} = await send('Extensions.loadUnpacked', {path: extension});
   const extensionOrigin = `chrome-extension://${id}/`;
   await mkdir(`${profile}/NativeMessagingHosts`, {mode: 0o700, recursive: true});
   const host = `${logs}/native-host`;
   await writeFile(host,
     `#!/bin/sh\nprintf '%s' "$$" > ${quote(`${logs}/native.pid`)}\n` +
+    `printf '%s %s\\n' "$$" "$PPID" >> ${quote(`${logs}/native-processes`)}\n` +
+    `export NC_CHROME_FIELD_FIXTURE=${quote(logs)} NC_CHROME_FIELD_LANE=${quote(lane)}\n` +
     `printf '%s\\n' "$#" "$1" > ${quote(`${logs}/native.argv`)}\n` +
-    `export NC_INLINE_PROOFREAD_TRACE=1 NC_INLINE_PROOFREAD_TRACE_FILE=${quote(`${logs}/model.trace`)}\n` +
-    `exec ${quote(appBin)} --chrome-field-host ${quote(extensionOrigin)} ${quote(modelDir)} "$@"\n`, {mode: 0o700});
+    `export NC_INLINE_PROOFREAD_TRACE=1 NC_INLINE_PROOFREAD_TRACE_FILE=${quote(`${logs}/model`)}${lane === 'legacy' ? '' : '-$$'}.trace\n` +
+    (lane === 'wire' ? `exec ${quote(process.execPath)} ${quote(fileURLToPath(new URL('./WireFixture.mjs', import.meta.url)))} ` : 'exec ') +
+    `${quote(appBin)} --chrome-field-host ${quote(extensionOrigin)} ${quote(modelDir)} "$@"\n`, {mode: 0o700});
   await writeFile(`${profile}/NativeMessagingHosts/com.notescopilot.chrome_field.json`, JSON.stringify({
     name: 'com.notescopilot.chrome_field', description: 'NotesCopilot isolated test bridge',
     path: host, type: 'stdio', allowed_origins: [extensionOrigin],
@@ -211,6 +219,7 @@ try {
   await check('page and individual field require distinct user opt-ins', async () => {
     await caret('single', 2);
     await chord('E');
+    if (lane !== 'legacy') await chord('Y');
     await delay(250);
     assert.equal(await nativePID(), 0);
     await send('Target.activateTarget', {targetId: toolbarTarget});
@@ -221,6 +230,10 @@ try {
       return extensionContext && await tabActive();
     }, 'page authorization handshake', 18000);
     await hover('single');
+    if (lane !== 'legacy') {
+      await chord('Y');
+      await delay(250);
+    }
     assert.equal(await nativePID(), 0);
     assert.equal((await status('single')).value, single);
     await chord('E');
@@ -234,43 +247,306 @@ try {
     return {nativePID: await nativePID(), verifiedModelCalls: await modelCalls()};
   }, true);
 
-  await check('input caret insert and one native undo', async () => {
+  async function desktopChecks() {
+    const toolbar = () => send('Extensions.triggerAction', {id, targetId: toolbarTarget});
+    const panels = async () => (await readFile(`${logs}/panels.jsonl`, 'utf8').catch(() => ''))
+      .trim().split('\n').filter(Boolean).map((entry) => JSON.parse(entry));
+    const trace = (panel) => nativeTrace(panel.pid);
+    const action = (panel, key) => writeFile(`${logs}/${panel.id}.action`, key, {mode: 0o600});
+    const alive = (pid) => {
+      try {
+        // Chrome may keep an exited Native Messaging child as a zombie until its own shutdown.
+        const state = execFileSync('/bin/ps', ['-o', 'state=', '-p', String(pid)], {encoding: 'utf8'}).trim();
+        return state !== '' && !state.startsWith('Z');
+      } catch { return false; }
+    };
+    let authorized = 'single';
+    const fieldAt = async (field, start, end) => {
+      await caret(field, start, end);
+      if (authorized !== field) { await chord('E'); authorized = field; }
+    };
+    const open = async (field, start, end) => {
+      await fieldAt(field, start, end);
+      const seen = (await panels()).length;
+      await chord('Y');
+      const panel = await until(async () => (await panels())[seen], 'offscreen native review', 16000);
+      assert.equal(panel.visible, false);
+      assert.equal(panel.mode, lane);
+      assert.equal(panel.canInsert, true, panel.status);
+      assert.equal(panel.canReplace, start !== end);
+      assert.equal(panel.original, sentence);
+      assert.equal(panel.result, corrected);
+      record('native panel', panel);
+      return panel;
+    };
+    const expectNoEdit = async (field, before) => {
+      const after = await status(field);
+      assert.equal(after.value, before.value);
+      assert.deepEqual(trustedEdits(before, after), []);
+      return after;
+    };
+
+    if (lane === 'wire') {
+      await check('direct wire payload is distinct from a desktop result and may commit once', async () => {
+        await fieldAt('single', 2, 2 + sentence.length);
+        return edited('single', async () => {
+          await chord('Y');
+          await until(async () => (await status('single')).value === '前。fixture payload后。', 'direct fixture write');
+          await delay(200);
+        }, '前。fixture payload后。', single);
+      });
+      await check('direct wire payload exceeds the field limit and never commits', async () => {
+        await fieldAt('limited', 2);
+        const before = await status('limited');
+        await chord('Y');
+        await until(async () => (await readFile(`${logs}/wire.log`, 'utf8').catch(() => '')).includes('overlength payload sent'), 'fixture attempt');
+        await until(async () => !alive(await nativePID()), 'out-of-bounds session closed');
+        await expectNoEdit('limited', before);
+      });
+      return;
+    }
+
+    if (lane === 'real') {
+      await check('a suggestion rearranged under a stationary pointer leaves plain Tab alone', async () => {
+        await caret('single', 2);
+        await ready('single');
+        await hover('other');
+        const before = await status('single');
+        assert.equal(before.marker, false);
+        await read(`(() => {
+          const other = document.querySelector('#other').getBoundingClientRect();
+          document.querySelector('#single').style.cssText = 'position:fixed;z-index:1;left:' + other.left + 'px;top:' + other.top + 'px';
+        })()`);
+        try {
+          await until(() => read('document.querySelector("#single").matches(":hover")'), 'layout put the field under the pointer');
+          await delay(250);
+          assert.equal((await status('single')).marker, false);
+          await tab();
+          const after = await expectNoEdit('single', before);
+          assert.equal(after.focus, 'multi');
+        } finally {
+          await read('document.querySelector("#single").removeAttribute("style")');
+        }
+      });
+    }
+
+    const writes = [
+      ['native I at caret', 'single', 2, 2, 'i', `前。${corrected}${sentence}后。`, single],
+      ['native A after selected text', 'multi', 3, 3 + sentence.length, 'a', `前。\n${sentence}${corrected}\n后。`, multi],
+      ['native R replaces exactly the original selection', 'single', 2, 2 + sentence.length, 'r', `前。${corrected}后。`, single],
+      ['native I after selected text', 'single', 2, 2 + sentence.length, 'i', `前。${sentence}${corrected}后。`, single],
+    ];
+    for (const [name, field, start, end, key, expected, original] of lane === 'real' ? writes : writes.slice(0, 1)) {
+      await check(name, async () => {
+        const panel = await open(field, start, end);
+        const result = await edited(field, async () => {
+          await action(panel, key);
+          await until(async () => (await status(field)).value === expected, 'native panel commit');
+          await until(async () => !alive(panel.pid), 'native panel exited');
+        }, expected, original);
+        const actions = await readFile(`${logs}/actions.log`, 'utf8');
+        assert(actions.includes(`${panel.id} ${key} true`) && actions.includes(`${panel.id} repeat false`));
+        const phases = (await trace(panel)).split('\n').filter((line) => line.split('\t')[1] === String(panel.pid));
+        assert(phases.some((line) => line.includes('browser-verified')));
+        assert.equal(phases.some((line) => line.includes('model-predict\tfinished')), lane === 'real');
+        return {...result, panelPID: panel.pid, nativeReadback: true};
+      });
+    }
+
+    if (lane === 'simulated') {
+      await check('browser lease expiry discards an open native result', async () => {
+        const panel = await open('single', 2, 2 + sentence.length);
+        const before = await status('single');
+        await page('Emulation.setVirtualTimePolicy', {policy: 'advance', budget: 91000});
+        await until(() => !alive(panel.pid), 'expired desktop connection closed');
+        await action(panel, 'r');
+        await expectNoEdit('single', before);
+        assert(!(await trace(panel)).includes('result-submitted'));
+      });
+      return;
+    }
+
+    await check('native Tab remains available and cannot write the draft', async () => {
+      const panel = await open('single', 2, 2);
+      const before = await status('single');
+      await action(panel, '\t');
+      await until(async () => (await readFile(`${logs}/actions.log`, 'utf8')).includes(`${panel.id} \t false`), 'native Tab declined');
+      await expectNoEdit('single', before);
+      await tab();
+      await until(() => !alive(panel.pid), 'browser navigation cancelled desktop session');
+      assert.equal((await status('single')).focus, 'multi');
+    });
+
+    const invalidations = [
+      ['reselecting the identical range', async () => { await left(); await caret('single', 2, 2 + sentence.length); }],
+      ['typing and restoring the identical original value', async () => { await right(); await type('x'); await undo(); }],
+      ['focusing a different field', () => hover('other', true)],
+      ['composing in Chrome', () => page('Input.imeSetComposition', {text: '你好', selectionStart: 0, selectionEnd: 2})],
+      ['revoking field permission', async () => { await chord('E'); authorized = undefined; }],
+      ['protecting the original field', () => read('document.querySelector("#single").readOnly = true')],
+      ['replacing the original control with an identical one', () => read(`(() => { const field = document.querySelector('#single'); field.replaceWith(field.cloneNode()); })()`)],
+    ];
+    for (const [name, invalidate] of invalidations) {
+      await check(`${name} closes the desktop session`, async () => {
+        const composing = name === 'composing in Chrome';
+        const panel = await open('single', 2, composing ? 2 : 2 + sentence.length);
+        try {
+          await invalidate();
+          await until(() => !alive(panel.pid), 'stale AppKit session closed');
+          const before = await status('single');
+          await action(panel, 'r');
+          await delay(200);
+          await expectNoEdit('single', before);
+          const own = (await trace(panel)).split('\n').filter((line) => line.split('\t')[1] === String(panel.pid));
+          assert(!own.some((line) => line.includes('result-submitted') || line.includes('browser-verified')));
+        } finally {
+          if (composing) {
+            await page('Input.imeSetComposition', {text: '', selectionStart: 0, selectionEnd: 0});
+            assert.equal((await status('single')).value, single);
+          }
+          if (name === 'protecting the original field') await read('document.querySelector("#single").readOnly = false');
+          if (name === 'replacing the original control with an identical one') authorized = undefined;
+        }
+      });
+    }
+
+    await check('a native focus loss cannot prepare a write', async () => {
+      const panel = await open('single', 2, 2 + sentence.length);
+      const before = await status('single');
+      const lost = `${logs}/lost-native-focus`;
+      await writeFile(lost, '');
+      try {
+        await action(panel, 'r');
+        await until(async () => (await readFile(`${logs}/actions.log`, 'utf8')).includes(`${panel.id} r false`), 'native focus rejection');
+        await expectNoEdit('single', before);
+        await hover('other', true);
+        await until(() => !alive(panel.pid), 'closed rejected panel');
+      } finally { await unlink(lost); }
+    });
+
+    await check('an unsuccessful native return to Chrome cannot commit', async () => {
+      const panel = await open('single', 2, 2 + sentence.length);
+      const before = await status('single');
+      const deny = `${logs}/no-browser-return`;
+      await writeFile(deny, '');
+      try {
+        await action(panel, 'r');
+        await until(() => !alive(panel.pid), 'failed focus return closed the session');
+        await expectNoEdit('single', before);
+        assert(!(await trace(panel)).split('\n').some((line) => line.split('\t')[1] === String(panel.pid) && line.includes('browser-verified')));
+      } finally { await unlink(deny); }
+    });
+
+    await check('desktop insertion respects maxlength without changing the selection', async () => {
+      const panel = await open('limited', 2, 2 + sentence.length);
+      const before = await status('limited');
+      await action(panel, 'a');
+      await until(() => !alive(panel.pid), 'maxlength refused');
+      const after = await expectNoEdit('limited', before);
+      assert.deepEqual([after.start, after.end], [before.start, before.end]);
+    });
+
+    await check('protected fields cannot open a desktop session', async () => {
+      const count = (await panels()).length;
+      for (const field of ['read-only', 'blocked', 'account']) {
+        await hover(field, true);
+        await chord('E');
+        await chord('Y');
+      }
+      await delay(400);
+      assert.equal((await panels()).length, count);
+    });
+
+    await check('switching tabs cancels the original result without replay', async () => {
+      const panel = await open('single', 2, 2 + sentence.length);
+      const before = await status('single');
+      const {targetId: otherID} = await send('Target.createTarget', {url: 'about:blank'});
+      await attach(otherID, '/other-document');
+      await send('Target.activateTarget', {targetId: otherID});
+      await until(() => !alive(panel.pid), 'tab change closed native panel');
+      await send('Target.closeTarget', {targetId: otherID});
+      await until(tabActive, 'Chrome reactivated original tab');
+      await action(panel, 'r');
+      await expectNoEdit('single', before);
+    });
+
+    await check('switching Chrome windows cancels the original result', async () => {
+      const panel = await open('single', 2, 2 + sentence.length);
+      const before = await status('single');
+      const {targetId: windowTarget} = await send('Target.createTarget', {url: 'about:blank', newWindow: true});
+      await attach(windowTarget, '/other-document');
+      assert.notEqual(pages.get(windowTarget).windowId, pages.get(targetId).windowId);
+      await send('Target.activateTarget', {targetId: windowTarget});
+      await until(() => !alive(panel.pid), 'other Chrome window closed the pending session');
+      await send('Target.closeTarget', {targetId: windowTarget});
+      await action(panel, 'r');
+      await expectNoEdit('single', before);
+    });
+
+    await check('the temporary page grant can be revoked while a result is open', async () => {
+      const panel = await open('single', 2, 2 + sentence.length);
+      const before = await status('single');
+      await toolbar();
+      await until(() => !alive(panel.pid), 'toolbar revocation closed native panel');
+      await expectNoEdit('single', before);
+      await toolbar();
+      authorized = undefined;
+      await until(tabActive, 'page enabled again');
+    });
+
+    await check('same-origin navigation cannot redirect a desktop result', async () => {
+      const panel = await open('single', 2, 2 + sentence.length);
+      await page('Page.navigate', {url: `${origin}/other-document`});
+      await until(() => !alive(panel.pid), 'old document disconnected');
+      await until(() => read('document.title === "NotesCopilot Chrome Field Fixture"'), 'new document ready');
+      record('document navigation', {targetId, windowId: pages.get(targetId).windowId, url: `${origin}/other-document`});
+      await action(panel, 'r');
+      await caret('single', 2);
+      await chord('E');
+      await chord('Y');
+      assert.equal((await status('single')).value, single);
+      assert.deepEqual((await status('single')).activity, []);
+    });
+  }
+
+  const checkLegacy = lane === 'legacy' ? check : () => {};
+  await checkLegacy('input caret insert and one native undo', async () => {
     await ready('single');
     return edited('single', () => chord('I'), `前。${corrected}${sentence}后。`, single);
   });
 
-  await check('input selected-end append and one native undo', async () => {
+  await checkLegacy('input selected-end append and one native undo', async () => {
     await caret('single', 2, 2 + sentence.length);
     await ready('single');
     return edited('single', () => chord('I'), `前。${sentence}${corrected}后。`, single);
   });
 
-  await check('input exact selection replacement and one native undo', async () => {
+  await checkLegacy('input exact selection replacement and one native undo', async () => {
     await caret('single', 2, 2 + sentence.length);
     await ready('single');
     return edited('single', () => chord('R'), `前。${corrected}后。`, single);
   });
 
-  await check('textarea caret insert with surrounding lines and one native undo', async () => {
+  await checkLegacy('textarea caret insert with surrounding lines and one native undo', async () => {
     await caret('multi', 3);
     await chord('E');
     await ready('multi');
     return edited('multi', () => chord('I'), `前。\n${corrected}${sentence}\n后。`, multi);
   });
 
-  await check('textarea selected-end append and one native undo', async () => {
+  await checkLegacy('textarea selected-end append and one native undo', async () => {
     await caret('multi', 3, 3 + sentence.length);
     await ready('multi');
     return edited('multi', () => chord('I'), `前。\n${sentence}${corrected}\n后。`, multi);
   });
 
-  await check('textarea exact selection replacement and one native undo', async () => {
+  await checkLegacy('textarea exact selection replacement and one native undo', async () => {
     await caret('multi', 3, 3 + sentence.length);
     await ready('multi');
     return edited('multi', () => chord('R'), `前。\n${corrected}\n后。`, multi);
   });
 
-  await check('hovered suggestion Tab is one edit, next Tab navigates', async () => {
+  await checkLegacy('hovered suggestion Tab is one edit, next Tab navigates', async () => {
     await caret('single', 3);
     await chord('E');
     await ready('single');
@@ -290,7 +566,7 @@ try {
     assert.equal((await status('single')).value, single);
   });
 
-  await check('textarea Tab native undo preserves prior typing and supports continued typing', async () => {
+  await checkLegacy('textarea Tab native undo preserves prior typing and supports continued typing', async () => {
     await caret('multi', 3);
     await chord('E');
     await type('x');
@@ -304,7 +580,7 @@ try {
     return outcome;
   });
 
-  await check('typing directly after a correction gets its own native undo step', async () => {
+  await checkLegacy('typing directly after a correction gets its own native undo step', async () => {
     await caret('single', 2);
     await chord('E');
     await ready('single');
@@ -320,14 +596,14 @@ try {
     assert.equal((await status('single')).value, single);
   });
 
-  await check('UTF-16 spans preserve emoji and surrounding text', async () => {
+  await checkLegacy('UTF-16 spans preserve emoji and surrounding text', async () => {
     await caret('emoji', 2);
     await chord('E');
     await ready('emoji');
     return edited('emoji', tab, '前。👩🏽‍💻今天心情很好。后。', '前。👩🏽‍💻今天新情很好。后。');
   });
 
-  await check('absent suggestion and protected fields leave native navigation and model untouched', async () => {
+  await checkLegacy('absent suggestion and protected fields leave native navigation and model untouched', async () => {
     await caret('clean', 0);
     await chord('E');
     const before = await status('clean');
@@ -349,7 +625,7 @@ try {
     assert.equal(await modelCalls(), calls);
   });
 
-  await check('under maxlength insertion refusal keeps value and selection', async () => {
+  await checkLegacy('under maxlength insertion refusal keeps value and selection', async () => {
     await caret('limited', 2, 2 + sentence.length);
     await chord('E');
     await ready('limited');
@@ -359,7 +635,7 @@ try {
     assert.deepEqual(after, {...before, marker: false});
   });
 
-  await check('Chrome composition permits Tab and discards earlier suggestion', async () => {
+  await checkLegacy('Chrome composition permits Tab and discards earlier suggestion', async () => {
     await caret('single', 2);
     await chord('E');
     await ready('single');
@@ -374,7 +650,7 @@ try {
     return {focus: after.focus, inputDuringTab: trustedEdits(before, after)};
   });
 
-  await check('real pending model reply after field change is discarded', async () => {
+  await checkLegacy('real pending model reply after field change is discarded', async () => {
     await caret('emoji', 2);
     const pid = await nativePID();
     assert(pid > 0);
@@ -397,7 +673,7 @@ try {
     assert.equal((await status('emoji')).marker, false);
   });
 
-  await check('user reselection invalidates a real pending replacement even after restoring the same range', async () => {
+  await checkLegacy('user reselection invalidates a real pending replacement even after restoring the same range', async () => {
     await caret('limited', 2, 2 + sentence.length);
     const pid = await nativePID();
     assert(pid > 0);
@@ -427,7 +703,7 @@ try {
     return {modelRequestsCompleted: await modelCalls() - calls, restoredSelection: [after.start, after.end]};
   });
 
-  await check('another tab and another document require their own activation', async () => {
+  await checkLegacy('another tab and another document require their own activation', async () => {
     await caret('emoji', 2);
     await chord('E');
     await ready('emoji');
@@ -457,6 +733,7 @@ try {
     assert.deepEqual((await status('single')).activity, []);
   });
 
+  if (lane !== 'legacy') await desktopChecks();
   await send('Extensions.uninstall', {id});
   process.exitCode = cases.every(Boolean) ? 0 : 1;
 } catch (error) {
@@ -469,6 +746,8 @@ try {
     for (const {targetId} of open) await send('Target.closeTarget', {targetId});
     await until(async () => !(await send('Target.getTargets')).targetInfos.some((t) => t.type === 'page'), 'all fixture targets closed', 2500);
     pageClosed = true;
+    const {targetInfos} = await send('Target.getTargets', {filter: [{type: 'tab'}, {exclude: true}]});
+    remainingTabs = targetInfos.map((target) => target.targetId);
   } catch (error) {
     record('target close error', {error: error.message});
   }
@@ -478,10 +757,14 @@ try {
   clearTimeout(force);
   server.close();
   await writeFile(`${logs}/chrome.stderr`, stderr);
-  let hostAlive = false;
   const pid = await nativePID();
-  if (pid) { try { process.kill(pid, 0); hostAlive = true; } catch {} }
-  record('cleanup', {pageClosed, browserExit: exit, nativePID: pid, nativeHostExited: !hostAlive, served, fixtureWindows: [...pages]});
-  if (!pageClosed || hostAlive) process.exitCode = 1;
+  const processes = (await readFile(`${logs}/native-processes`, 'utf8').catch(() => '')).trim().split('\n')
+    .filter(Boolean).map((line) => line.split(' ').map(Number));
+  const liveNativePIDs = processes.map(([host]) => host).filter((host) => {
+    try { process.kill(host, 0); return true; } catch { return false; }
+  });
+  record('cleanup', {pageClosed, remainingTabs, browserExit: exit, nativePID: pid, nativeHostExited: liveNativePIDs.length === 0,
+    processes, liveNativePIDs, served, fixtureWindows: [...pages]});
+  if (!pageClosed || remainingTabs?.length !== 0 || liveNativePIDs.length) process.exitCode = 1;
   await writeFile(`${logs}/report.json`, JSON.stringify(log, null, 2));
 }
