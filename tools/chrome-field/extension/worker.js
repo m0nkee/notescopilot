@@ -59,6 +59,7 @@ function connect(tabId, page, port) {
   let pending;
   let queued;
   let timer;
+  let leaseTimer;
   let closingLease;
   let closed = false;
 
@@ -67,6 +68,7 @@ function connect(tabId, page, port) {
     closed = true;
     if (activePages.get(tabId) === page) activePages.delete(tabId);
     clearTimeout(timer);
+    clearTimeout(leaseTimer);
     if (desktop?.page === page) desktop.close(false);
     if (revoke && native && page.lastLease) {
       // The content port can close immediately, but give the host time to
@@ -101,6 +103,7 @@ function connect(tabId, page, port) {
       }
       if (closed) return;
       if (reply?.type === 'ownership-held' && leaseId === page.lease) {
+        clearTimeout(leaseTimer);
         page.leaseGranted = reply.granted === true;
         if (!page.leaseGranted && desktop?.page === page) desktop.close();
         port.postMessage({type: reply.type, id: leaseId, granted: page.leaseGranted});
@@ -128,6 +131,7 @@ function connect(tabId, page, port) {
     if (message.type === 'ownership-yield' || message.type === 'ownership-revoke') {
       if (page.lease !== message.id && !(message.type === 'ownership-revoke' && page.lastLease === message.id)) return;
       native.postMessage({type: message.type, id: message.id});
+      clearTimeout(leaseTimer);
       page.lease = undefined;
       page.leaseGranted = false;
       if (message.type === 'ownership-revoke') page.lastLease = undefined;
@@ -141,6 +145,8 @@ function connect(tabId, page, port) {
       if (page.lease !== message.id) page.leaseGranted = false;
       page.lease = message.id;
       page.lastLease = message.id;
+      clearTimeout(leaseTimer);
+      leaseTimer = setTimeout(page.close, 4000);
       native.postMessage({type: message.type, id: message.id});
       return;
     }
@@ -186,11 +192,14 @@ function openDesktop(page, port, {id, text, selected}) {
       'desktop-handoff': ['offer', 'working'],
       'desktop-prepared': ['prepare', 'prepared'],
       'desktop-returning': ['return', 'returning'],
-      'desktop-receipt': ['commit', 'done'],
+      'desktop-observed': ['commit', 'observed'],
+      'desktop-receipt': [phase === 'observed' ? 'observed' : 'commit', 'done'],
     }[message.type];
     if (!next || next[0] !== phase) return;
     phase = next[1];
-    const status = phase === 'done' ? message.status === 'verified' ? 'verified' : 'refused' : undefined;
+    const status = phase === 'done'
+      ? ['verified', 'interrupted', 'changed'].includes(message.status) ? message.status : 'refused'
+      : undefined;
     native.postMessage({type: message.type, id, status});
   }
 

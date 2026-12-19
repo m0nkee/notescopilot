@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 const [chromeBin, appBin, modelDir, evidenceDir] = process.argv.slice(2).map((path) => resolve(path));
 assert(chromeBin && appBin && modelDir && evidenceDir, 'Pass Chrome binary, NotesCopilot binary, model directory and evidence directory.');
 const lane = process.argv[6] ?? 'legacy';
-assert(['legacy', 'real', 'simulated', 'wire', 'ownership'].includes(lane));
+assert(['legacy', 'real', 'simulated', 'wire', 'ownership', 'edge'].includes(lane));
 const profile = await mkdtemp(`${evidenceDir}/profile-`);
 const logs = await mkdtemp(`${evidenceDir}/run-`);
 const fixture = await readFile(new URL('./fixture.html', import.meta.url));
@@ -280,6 +280,13 @@ try {
       record('desktop process', {pid: fallbackProcess.pid, focusProvider: 'synthetic AX identity'});
     };
     launchDesktop();
+    const nudge = async () => {
+      const [x, y] = await read(`(() => {
+        const r = document.querySelector('#single').getBoundingClientRect();
+        return [r.left + 18, r.top + 10];
+      })()`);
+      await page('Input.dispatchMouseEvent', {type: 'mouseMoved', x, y});
+    };
     const activate = async () => {
       await send('Target.activateTarget', {targetId: toolbarTarget});
       await send('Extensions.triggerAction', {id: extensionID, targetId: toolbarTarget});
@@ -301,6 +308,8 @@ try {
     await check('installed extension without field opt-in leaves desktop suggestions available', async () => {
       ({id: extensionID} = await send('Extensions.loadUnpacked', {path: extension}));
       await register();
+      await page('Page.navigate', {url: `${origin}/other-document`});
+      await until(() => read('location.pathname === "/other-document"'), 'first document after extension load');
       await caret('single', 2);
       await delay(350);
       await activate();
@@ -310,6 +319,7 @@ try {
     }, true);
     await check('field opt-in hands ownership to the real browser host before showing its suggestion', async () => {
       await chord('E');
+      await nudge();
       await ready('single');
       const state = await waitFocus('doc1.single', false, '');
       assert.equal(state.extension, true);
@@ -341,6 +351,7 @@ try {
     });
     await check('host failure expires ownership and does not replay its candidate', async () => {
       await chord('E');
+      await nudge();
       await ready('single');
       await waitFocus('doc1.single', false, '');
       const pid = await nativePID();
@@ -351,6 +362,40 @@ try {
       assert.equal((await status('single')).value, single);
       return after;
     });
+    await check('an unresponsive host loses authorization and cannot reuse its candidate after restart', async () => {
+      await caret('single', 2);
+      await activate();
+      await until(currentlyActive, 'reauthorized document');
+      await chord('E');
+      await nudge();
+      await ready('single');
+      const oldPID = await nativePID();
+      await waitFocus('doc1.single', false, '');
+      process.kill(oldPID, 'SIGSTOP');
+      try {
+        await until(async () => !(await status('single')).marker, 'expired browser candidate removed');
+        await until(async () => !await currentlyActive(), 'unanswered ownership heartbeat disconnected');
+        await tab();
+        assert.equal((await status('single')).value, single);
+        assert.equal((await status('single')).focus, 'multi');
+      } finally {
+        try { process.kill(oldPID, 'SIGCONT'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+      }
+      await setFocus('doc1.multi', sentence);
+      await waitFocus('doc1.multi', true, corrected);
+      await caret('single', 2);
+      await setFocus('doc1.single', sentence);
+      await activate();
+      await until(currentlyActive, 'explicitly reauthorized after timeout');
+      await chord('E');
+      await nudge();
+      await ready('single');
+      const newPID = await nativePID();
+      assert.notEqual(oldPID, newPID);
+      await waitFocus('doc1.single', false, '');
+      return {oldPID, newPID};
+    });
+
     await check('scope or privacy denial cannot plan a fallback check', async () => {
       const before = (await readFocus()).checks;
       await setFocus('doc1.password', sentence, 'deny');
@@ -358,8 +403,8 @@ try {
       assert.equal(state.checks, before);
     });
     await check('a new document receives no old approval or Chrome candidate', async () => {
-      await page('Page.navigate', {url: `${origin}/other-document`});
-      await until(() => read('location.pathname === "/other-document"'), 'second fixture document');
+      await page('Page.navigate', {url: `${origin}/field`});
+      await until(() => read('location.pathname === "/field"'), 'second fixture document');
       await caret('single', 2);
       await setFocus('doc2.single', sentence);
       const state = await waitFocus('doc2.single', true, corrected);
@@ -408,6 +453,115 @@ try {
       assert.deepEqual(trustedEdits(before, after), []);
       return after;
     };
+
+    if (lane === 'edge') {
+      let documentNumber = 0;
+      async function newFixture() {
+        const suffix = documentNumber++ % 2 === 0 ? '/other-document' : '/field';
+        await page('Page.navigate', {url: origin + suffix});
+        await until(() => read('location.pathname === ' + JSON.stringify(suffix) + ' && typeof activity !== "undefined"'),
+          'isolated desktop edge fixture');
+        record('document navigation', {targetId, windowId: pages.get(targetId).windowId, url: origin + suffix});
+        await toolbar();
+        await until(async () => {
+          for (const item of [...notifications].reverse()) {
+            const context = item.params?.context;
+            if (item.sessionId !== sessionId || item.method !== 'Runtime.executionContextCreated' ||
+                context.origin !== extensionOrigin.slice(0, -1)) continue;
+            if (await read('globalThis.notesCopilotFieldListener?.active', context.id).catch(() => false)) return true;
+          }
+          return false;
+        }, 'desktop edge toolbar authorization');
+        extensionContext = notifications.findLast((item) => item.sessionId === sessionId &&
+          item.method === 'Runtime.executionContextCreated' &&
+          item.params.context.origin === extensionOrigin.slice(0, -1))?.params.context;
+        authorized = undefined;
+      }
+
+      for (const policy of ['ordinary', 'sync', 'microtask', 'task', 'focus', 'mutate']) {
+        await check('EDGE desktop production state machine ' + policy, async () => {
+          await newFixture();
+          const panel = await open('single', 2, 2 + sentence.length);
+          const before = await status('single');
+          await read('globalThis.edgePolicy = ' + JSON.stringify(policy));
+          await action(panel, 'r');
+          await until(() => !alive(panel.pid), 'desktop edge host exit');
+          const afterReceipt = await status('single');
+          if (['sync', 'microtask', 'task'].includes(policy)) {
+            await until(async () => (await status('single')).activity.some(event => event.type === 'edge-restore'),
+              'site restoration');
+          }
+          const after = await status('single');
+          const phases = (await trace(panel)).split('\n').filter(line => line.split('\t')[1] === String(panel.pid));
+          const receipts = phases.filter(line => /browser-(?:refused|verified)/.test(line));
+          const editing = trustedEdits(before, after);
+          await read('globalThis.edgePolicy = undefined');
+          if (after.focus !== 'single') await hover('single', true);
+          const beforeUndo = await status('single');
+          await undo();
+          const priorUndo = await status('single');
+          await type('z');
+          const continued = await status('single');
+          await undo();
+          const continuedUndo = await status('single');
+          const result = {policy, panelPID: panel.pid, before, afterReceipt, after, receipts, editing,
+            beforeUndo, priorUndo, continued, continuedUndo};
+          record('desktop edge observations', result);
+          assert.equal(continuedUndo.value, priorUndo.value);
+          assert.deepEqual(trustedEdits(continued, continuedUndo), [['single', 'historyUndo']]);
+          assert.equal(receipts.length, 1);
+          if (policy === 'ordinary') {
+            assert(receipts[0].includes('browser-verified'));
+            assert.deepEqual(editing, [['single', 'insertText']]);
+            assert.equal(after.value, '前。' + corrected + '后。');
+            assert.equal(after.focus, 'single');
+            assert.deepEqual([after.start, after.end], [2 + corrected.length, 2 + corrected.length]);
+            assert.equal(priorUndo.value, before.value);
+            assert.deepEqual([priorUndo.start, priorUndo.end], [before.start, before.end]);
+            assert.deepEqual(trustedEdits(beforeUndo, priorUndo), [['single', 'historyUndo']]);
+            assert.equal(continued.value, before.value.slice(0, before.start) + 'z' + before.value.slice(before.end));
+            return result;
+          }
+          assert(receipts[0].includes('browser-refused'), 'host recorded success despite site-owning final state');
+          if (policy === 'focus' || policy === 'mutate') {
+            assert.deepEqual(editing, []);
+            assert.equal(after.value, policy === 'mutate' ? '站点改写。' + before.value : before.value);
+            assert.equal(after.focus, policy === 'focus' ? 'multi' : 'single');
+          } else {
+            assert.deepEqual(editing, [['single', 'insertText']]);
+            assert.equal(after.value, before.value);
+            assert.deepEqual([after.start, after.end], [before.start, before.end]);
+          }
+          return result;
+        });
+      }
+      for (const interaction of ['type', 'focus', 'late']) {
+        await check('EDGE desktop bounded readback with ' + interaction, async () => {
+          await newFixture();
+          const panel = await open('single', 2, 2 + sentence.length);
+          if (interaction === 'late') await read('globalThis.edgePolicy = "late"');
+          const before = await status('single');
+          await action(panel, 'r');
+          await until(async () => (await status('single')).value !== before.value, 'initial trusted edit');
+          if (interaction === 'type') await type('z');
+          if (interaction === 'focus') await hover('multi', true);
+          await until(() => !alive(panel.pid), 'native panel exits after observation');
+          const recorded = await trace(panel);
+          assert(recorded.includes('browser-edit-observed'));
+          if (interaction === 'late') {
+            assert(recorded.includes('browser-verified'));
+            await until(async () => (await status('single')).value === before.value, 'later site restore');
+          } else {
+            assert(recorded.includes('browser-interrupted'));
+            const after = await status('single');
+            if (interaction === 'focus') assert.equal(after.focus, 'multi');
+            else assert(after.value.includes('z'));
+          }
+          return {after: await status('single'), phases: recorded.split('\n').filter((line) => line.includes('browser-'))};
+        });
+      }
+      return;
+    }
 
     if (lane === 'wire') {
       await check('direct wire payload is distinct from a desktop result and may commit once', async () => {
@@ -888,7 +1042,7 @@ try {
     assert.deepEqual((await status('single')).activity, []);
   });
 
-  if (['real', 'simulated', 'wire'].includes(lane)) await desktopChecks();
+  if (['real', 'simulated', 'wire', 'edge'].includes(lane)) await desktopChecks();
   await send('Extensions.uninstall', {id: extensionID});
   process.exitCode = cases.every(Boolean) ? 0 : 1;
 } catch (error) {

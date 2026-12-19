@@ -28,6 +28,7 @@
     let version = 0;
     let composing = false;
     let writing = false;
+    let trustedEdit = false;
     let lastSelection;
     let pointer;
     let hover;
@@ -38,6 +39,7 @@
     let noticeTimer;
     let ownership;
     let previousOwnership;
+    let readback;
     const incompatible = new WeakSet();
 
     function listen(target, event, handler) {
@@ -240,7 +242,7 @@
     }
 
     function openDesktop() {
-      if (desktop || !canRead(field)) return false;
+      if (desktop || readback || !canRead(field)) return false;
       if (!ownsField()) {
         showNotice('The browser is waiting for permission to use this field.');
         return true;
@@ -268,7 +270,7 @@
         timer: setTimeout(() => finishDesktop('NotesCopilot session expired'), 90000)};
       desktop = session;
       observer.observe(document, {subtree: true, childList: true, characterData: true, attributes: true});
-      showNotice('Review the result in NotesCopilot. I inserts, A appends, R replaces.');
+      showNotice('Review local proofreading in NotesCopilot. I inserts, A appends, R replaces.');
       port.postMessage({type: 'desktop-open', id: source.id, text: source.text, selected: source.explicit});
       return true;
     }
@@ -313,9 +315,15 @@
       const {id, source, edit} = session;
       const current = desktopMatches(source);
       finishDesktop(null, false);
-      const verified = current && applyEdit(source, edit);
-      showNotice(verified ? 'NotesCopilot wrote the result. Use Chrome Undo to revert.' : 'Chrome could not verify the NotesCopilot write.');
-      port.postMessage({type: 'desktop-receipt', id, status: verified ? 'verified' : 'refused'});
+      const receipt = (status) => {
+        if (status === 'verified') showNotice('NotesCopilot checked the result after writing. Use Chrome Undo to revert.');
+        else if (status === 'interrupted') showNotice('The edit reached Chrome. The field changed before NotesCopilot could finish checking it.');
+        else if (status === 'refused') showNotice('Chrome could not verify the NotesCopilot write.');
+        port.postMessage({type: 'desktop-receipt', id, status});
+      };
+      if (!current) receipt('refused');
+      else if (applyEdit(source, edit, {receipt})) port.postMessage({type: 'desktop-observed', id});
+      else receipt('refused');
     }
 
     function editIsValid(edit, text) {
@@ -382,7 +390,7 @@
       element.setSelectionRange(start, end, direction);
     }
 
-    function apply(mode) {
+    function apply(mode, event) {
       const candidate = ready;
       if (!matches(candidate?.source)) {
         lastSelection = canRead(field) ? selection(field) : undefined;
@@ -406,7 +414,7 @@
         original = '';
       } else if (!source.explicit) return false;
 
-      return applyEdit(source, {start, end, original, replacement});
+      return applyEdit(source, {start, end, original, replacement}, {event});
     }
 
     function expectedValue(source, start, end, original, replacement) {
@@ -417,7 +425,45 @@
       if (expected !== value && (element.maxLength < 0 || expected.length <= element.maxLength)) return expected;
     }
 
-    function applyEdit(source, {start, end, original, replacement}) {
+    function finishReadback(status, notify = true) {
+      if (!readback) return;
+      const settled = readback;
+      readback = undefined;
+      clearTimeout(settled.timer);
+      if (notify) settled.receipt?.(status);
+    }
+
+    function watchReadback(element, source, expectedText, caret, {event, receipt}) {
+      const token = {receipt, deadline: performance.now() + 160};
+      readback = token;
+      function check(first = false) {
+        if (readback !== token) return;
+        if (!canRead(element) || field !== element || !ownsField()) {
+          finishReadback('interrupted');
+          return;
+        }
+        if (element.value !== expectedText) {
+          incompatible.add(element);
+          if (element.value === source.value) element.setSelectionRange(...source.selection);
+          showNotice('The page changed the NotesCopilot edit. Automatic writeback is disabled for this field.');
+          finishReadback('changed');
+          return;
+        }
+        if (element.selectionStart !== caret || element.selectionEnd !== caret) {
+          finishReadback('interrupted');
+          return;
+        }
+        // The trusted key's microtask checkpoint can still prevent its default
+        // action on Chrome. A later timer cannot alter that past key event.
+        if (first) event?.preventDefault();
+        const remaining = token.deadline - performance.now();
+        if (remaining <= 0) finishReadback('verified');
+        else token.timer = setTimeout(check, Math.min(20, remaining));
+      }
+      queueMicrotask(() => check(true));
+    }
+
+    function applyEdit(source, {start, end, original, replacement}, readbackOptions) {
       const element = field;
       const {value} = source;
       const expected = expectedValue(source, start, end, original, replacement);
@@ -435,6 +481,7 @@
             expectedValue(source, start, end, original, replacement) !== expected) return false;
 
         writing = true;
+        trustedEdit = false;
         // Moving within this same control closes Chrome's adjacent typing group.
         endTypingBatch(element, value.length);
         if (!matches(source)) return false;
@@ -449,13 +496,18 @@
           return false;
         }
         const caret = start + replacement.length;
-        const verified = applied && element.value === expected &&
+        const verified = applied && trustedEdit && element.value === expected &&
           element.selectionStart === caret && element.selectionEnd === caret;
-        if (verified) endTypingBatch(element, expected.length);
-        else {
+        if (verified) {
+          endTypingBatch(element, expected.length);
+          watchReadback(element, source, expected, caret, readbackOptions);
+        } else {
           if (element.value === value) element.setSelectionRange(...source.selection);
           // A page that rewrites the result retains control. Never retry or synthesize undo.
-          if (applied) incompatible.add(element);
+          if (applied) {
+            incompatible.add(element);
+            showNotice('The page changed the NotesCopilot edit. Automatic writeback is disabled for this field.');
+          }
         }
         return verified;
       } finally {
@@ -478,15 +530,15 @@
           field = target;
         }
         analyze();
-        showNotice(field ? 'NotesCopilot field enabled. Ctrl+Shift+Y opens the desktop writing panel.' : 'NotesCopilot field disabled.');
+        showNotice(field ? 'NotesCopilot field enabled. Ctrl+Shift+Y opens the local proofreading panel.' : 'NotesCopilot field disabled.');
       } else if (chord && event.code === 'KeyY' && (desktop || !event.repeat && openDesktop())) {
         // The focused, explicitly enabled field opened the native panel.
       } else if (!desktop && chord && !event.repeat && (event.code === 'KeyI' || event.code === 'KeyR') && field &&
-                 apply(event.code === 'KeyI' ? 'insert' : 'replace')) {
-        // An available result consumes the shortcut for this field only.
+                 apply(event.code === 'KeyI' ? 'insert' : 'replace', event)) {
+        return;
       } else if (!desktop && event.key === 'Tab' && !event.repeat && !event.ctrlKey && !event.shiftKey && !event.metaKey && !event.altKey &&
-                 field && apply('suggestion')) {
-        // The visible suggestion used this Tab.
+                 field && apply('suggestion', event)) {
+        return;
       } else {
         if (desktop || target === field && (/^(Arrow|Home|End|Page)/.test(event.key) ||
             event.code === 'KeyA' && (event.ctrlKey || event.metaKey))) invalidate();
@@ -496,7 +548,9 @@
     }
 
     listen(window, 'keydown', (event) => {
-      if (!event.isTrusted || event.defaultPrevented) return;
+      if (!event.isTrusted) return;
+      finishReadback('interrupted');
+      if (event.defaultPrevented) return;
       // Join this event's window bubble phase after the existing page listeners,
       // including listeners a single-page app registered after authorization.
       const afterPage = (observed) => {
@@ -509,11 +563,21 @@
       window.addEventListener('keydown', afterPage, {signal: listeners.signal});
     });
 
-    listen(document, 'input', (event) => { if (!writing && event.target === field) analyze(); });
+    listen(document, 'input', (event) => {
+      if (event.target !== field) return;
+      if (writing) {
+        trustedEdit ||= event.isTrusted && event.inputType === 'insertText';
+        return;
+      }
+      if (event.isTrusted) finishReadback('interrupted');
+      analyze();
+    });
     listen(document, 'selectionchange', () => {
       if (!writing && boundField(field) && !sameSelection(lastSelection, selection(field))) analyze();
     });
-    listen(document, 'pointerdown', (event) => { if (event.isTrusted && field) invalidate(); });
+    listen(document, 'pointerdown', (event) => {
+      if (event.isTrusted) { finishReadback('interrupted'); if (field) invalidate(); }
+    });
     listen(document, 'pointerup', (event) => { if (event.isTrusted && event.target === field) analyze(); });
     listen(document, 'pointermove', (event) => {
       if (!event.isTrusted || event.pointerType !== 'mouse' ||
@@ -539,6 +603,7 @@
     listen(document, 'focusin', (event) => { if (event.target === field && !desktop) analyze(); });
     listen(document, 'focusout', (event) => {
       if (event.target === hover?.element) clearHover();
+      finishReadback('interrupted');
       composing = false;
       if (!desktop || event.relatedTarget) {
         invalidate();
@@ -547,6 +612,7 @@
     });
     listen(window, 'blur', (event) => {
       if (event.target !== window) return;
+      finishReadback('interrupted');
       clearHover();
       composing = false;
       if (!desktop || desktop.phase !== 'working' || desktop.away) {
@@ -560,10 +626,11 @@
       else if (desktop && !['open', 'returning'].includes(desktop.phase)) invalidate();
       else if (!desktop && field) analyze();
     });
-    listen(document, 'visibilitychange', () => { clearHover(); invalidate(); refreshOwnership(); });
-    listen(navigation, 'currententrychange', () => { invalidate(); endOwnership(); field = undefined; });
+    listen(document, 'visibilitychange', () => { finishReadback('interrupted'); clearHover(); invalidate(); refreshOwnership(); });
+    listen(navigation, 'currententrychange', () => { finishReadback('interrupted'); invalidate(); endOwnership(); field = undefined; });
     function stop() {
       finishDesktop(null, false);
+      finishReadback('interrupted', false);
       if (ownership) { clearInterval(ownership.heartbeat); clearTimeout(ownership.expiry); ownership = undefined; }
       showNotice();
       clearHover();

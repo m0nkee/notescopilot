@@ -36,4 +36,28 @@
       inputType: event.inputType ?? null, trusted: event.isTrusted, prevented: event.defaultPrevented}), true);
   }
 </script>
+<script>
+  document.addEventListener('beforeinput', (event) => {
+    if (event.isTrusted || event.target.id !== 'single') return;
+    const policy = window.edgePolicy;
+    if (policy === 'focus') document.querySelector('#multi').focus();
+    if (policy === 'mutate') {
+      event.target.value = '站点改写。' + event.target.value;
+      event.target.setSelectionRange(0, 0);
+    }
+  }, true);
+  document.addEventListener('input', (event) => {
+    if (!event.isTrusted || event.target.id !== 'single' || event.inputType !== 'insertText') return;
+    const policy = window.edgePolicy;
+    const restore = () => {
+      event.target.value = event.target.defaultValue;
+      activity.push({type: 'edge-restore', policy, target: 'single', trusted: false});
+    };
+    if (policy === 'sync') restore();
+    if (policy === 'microtask') queueMicrotask(restore);
+    if (policy === 'task') setTimeout(restore, 95);
+    if (policy === 'late') setTimeout(restore, 340);
+  });
+</script>
+
 </html>

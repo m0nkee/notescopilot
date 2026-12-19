@@ -92,7 +92,7 @@ final class ChromeFieldDesktopSession {
 
     private func receive(_ message: ChromeFieldDesktopMessage) {
         guard phase != .finished else { return }
-        guard open.id == message.id, ownsLease() else { finish(); return }
+        guard open.id == message.id, phase == .committed || ownsLease() else { finish(); return }
         switch (phase, message.type) {
         case (.offer, "desktop-handoff"):
             guard (harness?.canOpen() ?? sourceIsFront), !IsSecureEventInputEnabled(),
@@ -118,9 +118,16 @@ final class ChromeFieldDesktopSession {
             guard panelOwnsFocus, committedInput else { finish(); return }
             phase = .restoring
             Task { await restoreAndCommit() }
+        case (.committed, "desktop-observed"):
+            ProofreadTrace.record("chrome-field-desktop", "browser-edit-observed")
         case (.committed, "desktop-receipt"):
-            let verified = message.status == "verified"
-            ProofreadTrace.record("chrome-field-desktop", verified ? "browser-verified" : "browser-refused")
+            if message.status == "changed" { ProofreadTrace.record("chrome-field-desktop", "browser-page-change") }
+            let status = switch message.status {
+            case "verified": "browser-verified"
+            case "interrupted": "browser-interrupted"
+            default: "browser-refused"
+            }
+            ProofreadTrace.record("chrome-field-desktop", status)
             finish()
         default:
             finish()
