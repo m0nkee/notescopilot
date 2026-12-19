@@ -202,28 +202,33 @@ actor ChromeFieldBrowserLease {
 @MainActor
 final class ChromeFieldFallback<Focus> {
     private let matches: (Focus, Focus) -> Bool
+    private let makeOwnership: (pid_t) -> ChromeFieldOwnership?
     private var ownership: ChromeFieldOwnership?
     private var desktopLock: ChromeFieldOwnership.Lock?
     private var observed: (id: UUID, focus: Focus)?
     private var revoked: [Focus] = []
 
-    init(matches: @escaping (Focus, Focus) -> Bool) { self.matches = matches }
+    init(matches: @escaping (Focus, Focus) -> Bool,
+         makeOwnership: @escaping (pid_t) -> ChromeFieldOwnership? = { ChromeFieldOwnership(pid: $0) }) {
+        self.matches = matches
+        self.makeOwnership = makeOwnership
+    }
 
     func release() { desktopLock = nil }
 
     var mustYield: Bool { desktopLock != nil && ownership?.browserRequestsControl == true }
 
-    func claim(pid: pid_t, focus: Focus) -> Bool {
+    func claim(pid: pid_t, focus: Focus, rememberExtensionOptOut: Bool = true) -> Bool {
         if ownership?.pid != pid {
             release()
-            ownership = ChromeFieldOwnership(pid: pid)
+            ownership = makeOwnership(pid)
             observed = nil
             revoked.removeAll()
         }
         // The extension cannot acquire a lease when the shared directory is unavailable.
         guard let ownership else { return true }
         let record = ownership.record
-        if let record, record.revoked, let prior = observed, prior.id == record.id {
+        if rememberExtensionOptOut, let record, record.revoked, let prior = observed, prior.id == record.id {
             if !revoked.contains(where: { matches($0, prior.focus) }) {
                 revoked.append(prior.focus)
                 if revoked.count > 32 { revoked.removeFirst() }
@@ -232,7 +237,7 @@ final class ChromeFieldFallback<Focus> {
         }
         let live = record.map { $0.expires > ChromeFieldOwnership.now } == true
         if ownership.browserRequestsControl || live {
-            if let record, !record.revoked, live || record.expires == 0 {
+            if rememberExtensionOptOut, let record, !record.revoked, live || record.expires == 0 {
                 if observed?.id != record.id { observed = (record.id, focus) }
                 if live, let observed, observed.id == record.id {
                     revoked.removeAll { matches($0, observed.focus) }
@@ -240,9 +245,20 @@ final class ChromeFieldFallback<Focus> {
             }
             return false
         }
-        if revoked.contains(where: { matches($0, focus) }) { return false }
+        if rememberExtensionOptOut, revoked.contains(where: { matches($0, focus) }) { return false }
         if desktopLock == nil { desktopLock = ownership.edit() }
         return desktopLock != nil && !ownership.browserRequestsControl
+    }
+
+    func browserReservesEditor(pid: pid_t) -> Bool {
+        guard let ownership, ownership.pid == pid else { return false }
+        return ownership.browserRequestsControl || (ownership.record?.expires ?? 0) > ChromeFieldOwnership.now
+    }
+
+    func activeLease(pid: pid_t) -> UUID? {
+        guard let ownership, ownership.pid == pid, let id = ownership.record?.id,
+              ownership.current(id) else { return nil }
+        return id
     }
 
     func mayContinue(pid: pid_t) -> Bool {

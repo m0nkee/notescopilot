@@ -907,7 +907,8 @@
 "Notes did not identify the current document for automatic checking" = "备忘录未提供可核实的当前文稿，无法自动检查";
 "This Notes change could not be verified as a local edit" = "无法确认备忘录中的这次变化来自本机编辑";
 
-"Safari page proofreading settings apply to this field." = "此字段遵循 Safari 网页上的校对设置。";
+"The Safari extension handles proofreading for this field." = "此字段由 Safari 扩展负责校对。";
+"Waiting for Safari proofreading to release the editor." = "正在等待 Safari 网页校对释放编辑器。";
 "Safari field · I or A appends · R replaces · Undo in Safari" = "Safari 字段 · I 或 A 追加 · R 替换 · 在 Safari 中撤销";
 "Safari field · I inserts at the original cursor · Undo in Safari" = "Safari 字段 · I 在原光标处插入 · 在 Safari 中撤销";
 "Safari could not use this result. You can still copy it." = "Safari 无法写入此结果。仍可复制。";

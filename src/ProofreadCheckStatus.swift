@@ -30,7 +30,7 @@ enum ProofreadCheckPhase: Equatable {
     case waiting, settling, composing, compositionUnknown, checking, checked, ignored
     case merged, superseded, unverified, noEligibleSentence
     case disabled, outsideScope, privacy, paused, permissions, secureInput, protectedField, unreadable, unlocated, chromeFieldAdapter, safariFieldAdapter
-    case editorTimedOut, notesReadOnly, notesDocumentUnverified, notesEditUnverified
+    case safariFieldHandoff, editorTimedOut, notesReadOnly, notesDocumentUnverified, notesEditUnverified
     case preparing, downloading, verifyingModel, loadingModel, modelUnavailable, memoryPressure, feedbackUnavailable, failed, timedOut
 
     var title: String {
@@ -52,7 +52,8 @@ enum ProofreadCheckPhase: Equatable {
         case .paused: return L10n.text("Live proofreading is paused")
         case .permissions: return L10n.text("Accessibility access is required")
         case .secureInput: return L10n.text("Secure input is active")
-        case .safariFieldAdapter: return L10n.text("Safari page proofreading settings apply to this field.")
+        case .safariFieldAdapter: return L10n.text("The Safari extension handles proofreading for this field.")
+        case .safariFieldHandoff: return L10n.text("Waiting for Safari proofreading to release the editor.")
         case .chromeFieldAdapter: return L10n.text("Chrome page proofreading settings apply to this field.")
         case .protectedField: return L10n.text("Live proofreading skips secure, sensitive, search, and address fields.")
         case .unreadable: return L10n.text("Unable to verify the editor or read the current sentence")
@@ -285,6 +286,7 @@ extension ProofreadCheckPhase {
         case .accessibilityUnavailable: self = .permissions
         case .privateField: self = .protectedField
         case .safariFieldAdapter: self = .safariFieldAdapter
+        case .safariFieldHandoff: self = .safariFieldHandoff
         case .chromeFieldAdapter: self = .chromeFieldAdapter
         case .compositionActive: self = .composing
         case .compositionUnverifiable: self = .compositionUnknown

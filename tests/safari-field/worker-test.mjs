@@ -17,7 +17,7 @@ function event() {
 
 function background({result, handler} = {}) {
   const action = {onClicked: event()};
-  const tabs = {onActivated: event(), onRemoved: event(), onDetached: event()};
+  const tabs = {onActivated: event(), onRemoved: event(), onDetached: event(), onUpdated: event()};
   const windows = {onFocusChanged: event()};
   let focusing = 8;
   let injectionDenied = false;
@@ -53,6 +53,7 @@ function background({result, handler} = {}) {
     click: (id = 17) => action.onClicked.fire({active: true, id, windowId: 8}),
     fromField: (message) => fromField.fire(message),
     deactivate: () => tabs.onActivated.fire({tabId: 18, windowId: 8}),
+    navigate: () => tabs.onUpdated.fire(17, {status: 'loading'}),
     switchWindow: (id) => { focusing = id; windows.onFocusChanged.fire(id); },
     denyInjection: () => { injectionDenied = true; },
     removePermission: () => permissions.onRemoved.fire(),
@@ -202,4 +203,33 @@ test('polls only the current document and lease without sending text again', asy
   assert.equal(poll.document, pageNonce);
   assert.equal(poll.text, undefined);
   assert.equal(fixture.commands.at(-1).edit.replacement, '流程');
+});
+
+test('field attribution goes only to the native lease, and navigation ends the old document', async () => {
+  const fixture = background();
+  await fixture.click();
+  await fixture.fromField({...hold, fieldID: 'draft', pageURL: 'https://untrusted.invalid'});
+  const field = fixture.native[0].field;
+  assert.equal(field.pageURL, pageURL);
+  assert.equal(field.id, 'draft');
+  fixture.navigate();
+  assert.equal(fixture.native.at(-1).kind, 'yield');
+  assert.equal(fixture.native.at(-1).document, pageNonce);
+  await fixture.fromField(check);
+  assert.equal(fixture.native.filter(({kind}) => kind === 'check').length, 0);
+});
+
+test('an in-flight hold reply after revocation cannot grant browser control again', async () => {
+  let release;
+  const fixture = background({handler(message) {
+    if (message.kind === 'hold') return new Promise((resolve) => { release = resolve; });
+    return {};
+  }});
+  await fixture.click();
+  const pending = fixture.fromField(hold);
+  fixture.removePermission();
+  release({granted: true});
+  await pending;
+  assert.equal(fixture.native.at(-1).kind, 'revoke');
+  assert(!fixture.commands.some(({type}) => type === 'ownership-held'));
 });

@@ -20,6 +20,22 @@ expect(ProofreadFieldPolicy.usesChromeFieldAdapter(bundleID: "com.google.Chrome"
        "only supported Chrome web areas have extension-owned live proofreading")
 expect(ProofreadCheckPhase(pause: .chromeFieldAdapter) == .chromeFieldAdapter,
        "Chrome ownership reports the extension setup instead of a missing editor")
+expect(ProofreadFieldPolicy.usesSafariFieldAdapter(bundleID: "com.apple.Safari", webArea: true, configured: true) &&
+       !ProofreadFieldPolicy.usesSafariFieldAdapter(bundleID: "com.apple.Safari", webArea: true, configured: false) &&
+       !ProofreadFieldPolicy.usesSafariFieldAdapter(bundleID: "com.apple.Safari", webArea: false, configured: true),
+       "Safari fallback only participates in configured web views")
+expect(ProofreadFieldPolicy.matchesSafariField(pageURL: "https://fixture.invalid/test", fieldID: "draft",
+                                              axURL: "https://fixture.invalid/test", axID: "draft") &&
+       !ProofreadFieldPolicy.matchesSafariField(pageURL: "https://fixture.invalid/test", fieldID: "draft",
+                                               axURL: "https://fixture.invalid/other", axID: "draft") &&
+       !ProofreadFieldPolicy.matchesSafariField(pageURL: "https://fixture.invalid/test", fieldID: "draft",
+                                               axURL: "https://fixture.invalid/test", axID: nil),
+       "exact Safari source requires both current URL and AX DOM identity")
+expect(ProofreadCheckPhase(pause: .safariFieldAdapter)?.title ==
+       L10n.text("The Safari extension handles proofreading for this field.") &&
+       ProofreadCheckPhase(pause: .safariFieldHandoff)?.title ==
+       L10n.text("Waiting for Safari proofreading to release the editor."),
+       "Safari handoff and verified source have distinct user-facing titles")
 
 let editor = ProofreadCheckBinding(process: 42)
 let secondNote = ProofreadCheckBinding(process: 42)

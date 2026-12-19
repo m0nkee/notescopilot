@@ -178,6 +178,15 @@ final class LiveProofreadController: ObservableObject {
                 }
             }
         } else {
+            if let app, let phase = checkStatus.interruption, [.safariFieldAdapter, .safariFieldHandoff].contains(phase) {
+                // The cached pause outlives the host cleared during handoff.
+                // Re-read structural identity before attributing it to this field.
+                let pid = app.processIdentifier
+                guard chromeOwnership.browserReservesEditor(pid: pid),
+                      let focused = ProofreadHost.focused(app, canRead: { mayInspect(app) }),
+                      usesSafariFieldOwnership(focused) else { return ProofreadCheckReport(phase: .waiting) }
+                return ProofreadCheckReport(phase: ProofreadCheckPhase(pause: safariOwnershipPause(focused)) ?? .waiting)
+            }
             return ProofreadCheckReport(phase: checkStatus.interruption ?? .unreadable)
         }
         let record = checkStatus.current
@@ -1162,8 +1171,9 @@ final class LiveProofreadController: ObservableObject {
             return
         }
         if usesBrowserFieldOwnership(host) {
-            guard chromeOwnership.claim(pid: app.processIdentifier, focus: host) else {
-                rejectFocusedEditor(host.scope == "com.apple.Safari" ? .safariFieldAdapter : .chromeFieldAdapter)
+            let safari = usesSafariFieldOwnership(host)
+            guard chromeOwnership.claim(pid: app.processIdentifier, focus: host, rememberExtensionOptOut: !safari) else {
+                rejectFocusedEditor(safari ? safariOwnershipPause(host) : .chromeFieldAdapter)
                 return
             }
         } else { chromeOwnership.release() }
@@ -1515,10 +1525,18 @@ final class LiveProofreadController: ObservableObject {
         deferReconciliation(by: 0)
     }
 
+    private func usesSafariFieldOwnership(_ host: ProofreadHost) -> Bool {
+        ProofreadFieldPolicy.usesSafariFieldAdapter(bundleID: host.scope, webArea: host.page != nil,
+            configured: Bundle.main.object(forInfoDictionaryKey: "NCSafariFieldAppGroup") != nil)
+    }
+
+    private func safariOwnershipPause(_ host: ProofreadHost) -> ProofreadInputPause {
+        ProofreadSafariOwnership.shared.pause(lease: chromeOwnership.activeLease(pid: host.app.processIdentifier), host: host)
+    }
+
     private func usesBrowserFieldOwnership(_ host: ProofreadHost) -> Bool {
         ProofreadFieldPolicy.usesChromeFieldAdapter(bundleID: host.scope, webArea: host.page != nil) ||
-            (host.scope == "com.apple.Safari" && host.page != nil &&
-             Bundle.main.object(forInfoDictionaryKey: "NCSafariFieldAppGroup") != nil)
+            usesSafariFieldOwnership(host)
     }
 
     private func allowed(_ host: ProofreadHost) -> Bool {

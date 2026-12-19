@@ -112,6 +112,9 @@
       if (ownership?.field === field) return;
       endOwnership();
       const lease = {id: randomID(), field, expires: 0};
+      if (safari && field.id && field.id.length <= 128 && document.querySelectorAll('#' + CSS.escape(field.id)).length === 1) {
+        lease.fieldID = field.id;
+      }
       ownership = lease;
       const request = () => {
         if (ownership !== lease) return;
@@ -122,7 +125,7 @@
         }
         if (lease.requested !== undefined) return;
         lease.requested = performance.now();
-        port.postMessage({type: 'ownership-hold', id: lease.id});
+        port.postMessage({type: 'ownership-hold', id: lease.id, ...(lease.fieldID && {fieldID: lease.fieldID})});
       };
       lease.heartbeat = setInterval(request, 800);
       request();
@@ -564,7 +567,8 @@
         analyze();
         const keys = safari ? 'Ctrl+Shift+U opens Writing Tools. Hover for local proofreading with Tab.' :
           'Ctrl+Shift+U opens Writing Tools. Ctrl+Shift+Y opens local proofreading.';
-        showNotice(field ? 'NotesCopilot field enabled. ' + keys : 'NotesCopilot field disabled.');
+        showNotice(field ? 'NotesCopilot field enabled. ' + keys :
+          (safari ? 'NotesCopilot Safari extension disabled for this field.' : 'NotesCopilot field disabled.'));
       } else if (chord && (event.code === 'KeyU' || !safari && event.code === 'KeyY') &&
                  (desktop || !event.repeat && openDesktop(event.code === 'KeyU' ? 'writing' : 'proofreading'))) {
         // The focused, explicitly enabled field opened the native panel.

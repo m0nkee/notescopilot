@@ -50,6 +50,11 @@ enum SafariFieldWire {
 
     enum Kind: String, Codable { case hold, yield, revoke, check, poll, desktop }
 
+    struct Field: Codable {
+        let pageURL: String
+        let id: String
+    }
+
     struct Request: Codable {
         let kind: Kind
         let id: UUID
@@ -59,6 +64,7 @@ enum SafariFieldWire {
         var text: String? = nil
         var profile: UUID? = nil
         var command: ChromeFieldDesktopMessage? = nil
+        var field: Field? = nil
     }
 
     struct Edit: Codable {

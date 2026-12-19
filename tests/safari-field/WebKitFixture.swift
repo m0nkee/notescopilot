@@ -179,15 +179,43 @@ extension FixtureMain {
                                                       live: text.map { _ in live }, text: text, profile: browserProfile)
                 return await Task.detached { SafariFieldWire.exchange(request, at: socket) }.value
             }
+            let pid = getpid()
+            let fallback = ChromeFieldFallback<String>(matches: ==,
+                makeOwnership: { ChromeFieldOwnership(pid: $0, directory: ownership) })
+            let ax = NSRunningApplication.current
+            let node = AXUIElementCreateApplication(pid)
+            let window = AXUIElementCreateSystemWide()
+            let url = "https://fixture.invalid/first"
+            let host = ProofreadHost(app: ax, field: node, window: window, page: window, document: url, scope: "com.apple.Safari")
+            let otherHost = ProofreadHost(app: ax, field: node, window: window, page: window,
+                                          document: "https://fixture.invalid/second", scope: "com.apple.Safari")
+            var identifier = "draft"
+            let source = ProofreadSafariOwnership(identifier: { _ in identifier })
+            let scope = { fallback.activeLease(pid: pid) }
+            record("no Safari extension leaves the existing desktop editor eligible",
+                   fallback.claim(pid: pid, focus: "first", rememberExtensionOptOut: false))
+            fallback.release()
             let sentence = "审批留成需要重新确认。"
             var reply = await query(.check, leaseIdentifier: lease, text: sentence)
-            record("no lease does not analyze", reply.edit == nil)
+            record("an unauthorized page does not analyze and desktop remains eligible",
+                   reply.edit == nil && fallback.claim(pid: pid, focus: "first", rememberExtensionOptOut: false))
+            fallback.release()
             reply = await query(.hold, id: lease, text: sentence)
             record("malformed hold with text refused", !reply.granted)
             reply = await query(.hold, id: lease)
             record("verified field lease granted", reply.granted)
             let exclusive = ChromeFieldOwnership(pid: getpid(), directory: ownership)?.edit() == nil
             record("desktop editor excluded while browser holds the lease", exclusive)
+            record("unverified Safari attribution is a handoff, not an active-field label",
+                   source.pause(lease: scope(), host: host) == .safariFieldHandoff)
+            source.bind(lease: lease, host: host, pageURL: url, fieldID: "draft")
+            record("live Safari owner reports the exact AX field", source.pause(lease: scope(), host: host) == .safariFieldAdapter)
+            record("current document changes cannot inherit the old field status",
+                   source.pause(lease: scope(), host: otherHost) == .safariFieldHandoff)
+            identifier = "otherDraft"
+            record("AX identifier changes invalidate Safari attribution",
+                   source.pause(lease: scope(), host: host) == .safariFieldHandoff)
+            identifier = "draft"
             let heartbeat = Task { @MainActor in
                 while !Task.isCancelled {
                     _ = await query(.hold, id: lease)
@@ -219,18 +247,38 @@ extension FixtureMain {
             foreground = getpid()
             _ = await query(.yield, id: lease)
             record("yield makes desktop editor eligible again",
-                   ChromeFieldOwnership(pid: getpid(), directory: ownership)?.edit() != nil)
-            _ = await query(.revoke, id: lease)
-            record("revoke after yield marks matching AX observation",
-                   ChromeFieldOwnership(pid: getpid(), directory: ownership)?.record?.revoked == true)
+                   fallback.claim(pid: pid, focus: "second", rememberExtensionOptOut: false))
+            fallback.release()
+            record("old Safari status disappears after yield", source.pause(lease: scope(), host: host) != .safariFieldAdapter)
+            let revoked = UUID()
+            reply = await query(.hold, id: revoked)
+            record("new browser lease can acquire the released editor", reply.granted)
+            _ = await query(.revoke, id: revoked)
+            record("revoking Safari field authorization returns to separately authorized desktop proofreading",
+                   fallback.claim(pid: pid, focus: "second", rememberExtensionOptOut: false))
+            fallback.release()
             reply = await query(.check, leaseIdentifier: lease, text: sentence)
             record("revoked lease cannot analyze", reply.edit == nil)
+            let outOfOrder = UUID()
+            _ = await query(.revoke, id: outOfOrder)
+            let reordered = await query(.hold, id: outOfOrder)
+            record("a late hold after revoke cannot reserve the editor again",
+                   !reordered.granted && !fallback.browserReservesEditor(pid: pid))
             let renewed = UUID()
             reply = await query(.hold, id: renewed)
             record("fresh authorization can proceed", reply.granted)
+            let pending = UUID()
+            reply = await query(.check, id: pending, leaseIdentifier: renewed, text: sentence)
+            record("second analysis starts under the fresh lease", reply.pending)
             try? await Task.sleep(for: .seconds(5.25))
             reply = await query(.check, leaseIdentifier: renewed, text: sentence)
             record("expired lease cannot analyze", reply.edit == nil)
+            record("loss of extension heartbeats returns the editor to desktop",
+                   fallback.claim(pid: pid, focus: "second", rememberExtensionOptOut: false))
+            fallback.release()
+            let resumed = await query(.hold, id: renewed)
+            let stale = await query(.poll, id: pending, leaseIdentifier: renewed)
+            record("a heartbeat after expiry cannot reuse a prior analysis", resumed.granted && !stale.pending && stale.edit == nil)
             bridge.stop()
             let report: [String: Any] = ["driver": "native-wire", "pid": getpid(), "cases": results]
             do {

@@ -7,7 +7,7 @@ browser.action.onClicked.addListener(async (tab) => {
   if (!Number.isInteger(tab.id) || !tab.active) return;
   const previous = pages.get(tab.id);
   previous?.close(true);
-  const page = {windowId: tab.windowId, active: true, close() {
+  const page = {windowId: tab.windowId, active: true, focused: true, close() {
     if (pages.get(tab.id) === page) pages.delete(tab.id);
   }};
   pages.set(tab.id, page);
@@ -37,13 +37,17 @@ browser.tabs.onActivated.addListener(({tabId, windowId}) => {
     if (page.windowId !== windowId || page.active === (id === tabId)) continue;
     page.active = id === tabId;
     if (!page.active) page.cancelDesktop?.();
-    page.port?.postMessage({type: 'tab-active', tabActive: page.active});
+    page.port?.postMessage({type: 'tab-active', tabActive: page.active && page.focused});
   }
 });
 browser.windows?.onFocusChanged?.addListener((windowId) => {
   if (windowId < 0) return; // The native panel can take focus outside Safari.
   for (const page of pages.values()) {
-    if (page.windowId !== windowId) page.cancelDesktop?.();
+    const focused = page.windowId === windowId;
+    if (page.focused === focused) continue;
+    page.focused = focused;
+    if (!focused) page.cancelDesktop?.();
+    page.port?.postMessage({type: 'tab-active', tabActive: page.active && focused});
   }
 });
 browser.tabs.onUpdated?.addListener((id, change) => {
@@ -89,7 +93,7 @@ function connect(tabId, page, port) {
   }
 
   async function pump(session) {
-    const current = () => !closed && granted && page.active && desktop === session && lease === session.lease;
+    const current = () => !closed && granted && page.active && page.focused && desktop === session && lease === session.lease;
     while (current() && Date.now() < session.until) {
       const command = session.queue.shift();
       if (command?.type === 'desktop-open' && !(await focusedSource())) break;
@@ -159,15 +163,17 @@ function connect(tabId, page, port) {
       await native({kind: revoke ? 'revoke' : 'yield', id: message.id, document: page.nonce}).catch(() => {});
       return;
     }
-    if (!page.active) return;
+    if (!page.active || !page.focused) return;
     if (message.type === 'ownership-hold') {
       if (lease && lease !== message.id) {
         native({kind: 'yield', id: lease, document: page.nonce}).catch(() => {});
       }
       if (lease !== message.id) { cancelDesktop(); granted = false; }
       lease = lastLease = message.id;
-      const response = await native({kind: 'hold', id: lease, document: page.nonce}).catch(() => null);
-      if (closed || lease !== message.id) return;
+      const field = typeof message.fieldID === 'string' && message.fieldID.length > 0 && message.fieldID.length <= 128 &&
+        page.url.length <= 2048 ? {pageURL: page.url, id: message.fieldID} : undefined;
+      const response = await native({kind: 'hold', id: lease, document: page.nonce, ...(field && {field})}).catch(() => null);
+      if (closed || !page.active || !page.focused || lease !== message.id) return;
       granted = response?.granted === true;
       if (!granted) cancelDesktop();
       port.postMessage({type: 'ownership-held', id: message.id, granted});
@@ -181,7 +187,7 @@ function connect(tabId, page, port) {
         message.text.length < 1 || message.text.length > 640 || /[\u0000\r\n]/.test(message.text)) return;
     const expectedLease = lease;
     checking = message.id;
-    const current = () => !closed && page.active && granted && lease === expectedLease && checking === message.id;
+    const current = () => !closed && page.active && page.focused && granted && lease === expectedLease && checking === message.id;
     let result = await native({
       kind: 'check', id: message.id, document: page.nonce, lease, live: message.live, text: message.text,
     }).catch(() => null);

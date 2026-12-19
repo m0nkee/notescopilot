@@ -14,7 +14,7 @@ enum ProofreadInputPause: String, Equatable {
     case disabled, paused, privacyExcluded, outsideScope, accessibilityUnavailable
     case focusUnavailable, privateField, noEditableField, compositionActive, compositionUnverifiable
     case textUnavailable, geometryUnavailable, writingPanel, memoryPressure, chromeFieldAdapter, safariFieldAdapter
-    case editorTimedOut, notesReadOnly
+    case safariFieldHandoff, editorTimedOut, notesReadOnly
 }
 
 enum ProofreadInputEvent: Equatable {
@@ -25,6 +25,18 @@ enum ProofreadInputEvent: Equatable {
 enum ProofreadFieldPolicy {
     static func usesChromeFieldAdapter(bundleID: String, webArea: Bool) -> Bool {
         webArea && ["com.google.Chrome", "com.google.Chrome.forTesting"].contains(bundleID)
+    }
+
+    static func usesSafariFieldAdapter(bundleID: String, webArea: Bool, configured: Bool) -> Bool {
+        configured && webArea && bundleID == "com.apple.Safari"
+    }
+
+    static func matchesSafariField(pageURL: String, fieldID: String, axURL: String?, axID: String?) -> Bool {
+        guard !fieldID.isEmpty, fieldID.utf16.count <= 128, axID == fieldID,
+              pageURL.utf16.count <= 2048, let page = URL(string: pageURL),
+              ["https", "http"].contains(page.scheme?.lowercased() ?? ""),
+              let axURL, let current = URL(string: axURL) else { return false }
+        return page.absoluteString == current.absoluteString
     }
 
     static func isPrivate(role: String?, subrole: String?, identifier: String?,

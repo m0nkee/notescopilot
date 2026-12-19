@@ -36,7 +36,7 @@ final class SafariFieldBridge {
         deinit { close(socket); unlink(path); close(lock) }
     }
 
-    private struct Binding: Equatable {
+    private struct Binding: Hashable {
         let id: UUID
         let document: UUID
         let profile: UUID?
@@ -76,7 +76,9 @@ final class SafariFieldBridge {
     private var browserOwnership: ChromeFieldOwnership?
     private var desktop: Desktop?
     private var binding: Binding?
-    private var yielded: Binding?
+    private var retired: [Binding: TimeInterval] = [:]
+    private var renewing = false
+    private let fieldOwnership = ProofreadSafariOwnership.shared
     private var analysis: Analysis?
     private let slots = DispatchSemaphore(value: 8)
 
@@ -151,22 +153,30 @@ final class SafariFieldBridge {
 
     private func respond(to request: SafariFieldWire.Request) async -> SafariFieldWire.Reply {
         let target = Binding(id: request.lease ?? request.id, document: request.document, profile: request.profile)
-        guard request.kind == .desktop || request.command == nil else { return .init() }
+        guard request.kind == .desktop || request.command == nil,
+              request.kind == .hold || request.field == nil else { return .init() }
         switch request.kind {
         case .hold:
+            let now = ChromeFieldOwnership.now
+            retired = retired.filter { $0.value > now }
+            guard !renewing, retired[target] == nil else { return .init() }
             guard request.lease == nil, request.text == nil, request.live == nil,
                   let pid = frontPID() ?? browserPID, acceptsFocus(for: target, pid: pid) else { return .init() }
+            renewing = true
+            defer { renewing = false }
             if browserPID != pid {
                 let previousLease = lease
                 let previous = binding
                 cancelDesktop()
                 browserPID = pid
                 binding = nil
-                yielded = nil
                 analysis = nil
                 browserOwnership = ChromeFieldOwnership(pid: pid, directory: ownershipDirectory)
                 lease = browserOwnership.map(ChromeFieldBrowserLease.init)
-                if let previous { await previousLease?.end(previous.id) }
+                if let previous {
+                    fieldOwnership.clear(lease: previous.id)
+                    await previousLease?.end(previous.id)
+                }
             }
             guard let lease, browserPID == pid, acceptsFocus(for: target, pid: pid) else { return .init() }
             if let binding, binding != target {
@@ -174,24 +184,48 @@ final class SafariFieldBridge {
                       browserPID == pid, frontPID() == pid else { return .init() }
                 cancelDesktop()
                 analysis = nil
+                fieldOwnership.clear(lease: binding.id)
+            } else if binding == target, await lease.activeID() == nil {
+                // A resumed heartbeat begins a new observation. A result
+                // retained from before the deadline can no longer be polled.
+                guard retired[target] == nil, frontPID() == pid else { return .init() }
+                binding = nil
+                cancelDesktop()
+                analysis = nil
+                fieldOwnership.clear(lease: target.id)
+            }
+            guard retired[target] == nil else { return .init() }
+            let newBinding = binding != target
+            if newBinding, let field = request.field,
+               field.pageURL.utf16.count <= 2048, field.id.utf16.count <= 128, !field.id.isEmpty,
+               let app = NSRunningApplication(processIdentifier: pid), app.bundleIdentifier == "com.apple.Safari",
+               ProofreadPreferences.allows("com.apple.Safari", in: .standard),
+               let host = ProofreadHost.focused(app, applicationTimeout: 0.04, canRead: { self.frontPID() == pid }) {
+                fieldOwnership.bind(lease: target.id, host: host, pageURL: field.pageURL, fieldID: field.id)
             }
             binding = target
             let granted = await lease.renew(target.id)
-            return .init(granted: granted && binding == target && acceptsFocus(for: target, pid: pid))
+            guard granted, binding == target, retired[target] == nil, acceptsFocus(for: target, pid: pid) else {
+                fieldOwnership.clear(lease: target.id)
+                if binding == target { binding = nil; cancelDesktop(); analysis = nil }
+                await lease.end(target.id)
+                return .init()
+            }
+            return .init(granted: true)
         case .yield, .revoke:
-            let revoked = request.kind == .revoke
             guard request.lease == nil, request.text == nil, request.live == nil else { return .init() }
+            // A disconnect or revocation can arrive ahead of an in-flight
+            // hold over a different native message connection.
+            retired[target] = ChromeFieldOwnership.now + 8
             if binding == target {
                 cancelDesktop()
                 binding = nil
                 analysis = nil
-                yielded = revoked ? nil : target
-            } else if revoked && yielded == target {
-                yielded = nil
-            } else {
-                return .init()
+                fieldOwnership.clear(lease: target.id)
+                if !renewing { await lease?.end(target.id) }
             }
-            await lease?.end(target.id, revoked: revoked)
+            // Safari authorization is separate from desktop AX preferences.
+            // Resuming desktop proofread creates a fresh observation.
             return .init()
         case .desktop:
             guard request.lease != nil, request.text == nil, request.live == nil, binding == target,
