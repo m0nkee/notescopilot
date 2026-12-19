@@ -58,7 +58,7 @@ enum WritingToolsInspection {
         AXUIElementSetMessagingTimeout(application, 0.15)
         guard let window = AXText.element(application, kAXFocusedWindowAttribute) else { return unknown }
         if HostShortcutInputSource.current == .chineseIME,
-           SelectionAIPanel.chineseCandidateWindowIsAbsent(in: application) == false {
+           AXText.chineseCandidateWindowIsAbsent(in: application) == false {
             return L10n.text("Finish composing or choosing a candidate, then press M twice.")
         }
         let field = InputFieldBridge.focusedElement(in: app, application: application)

@@ -356,7 +356,7 @@ final class NotesBridge {
               AXText.attribute(editor, kAXEnabledAttribute) as? Bool != false,
               AXText.attribute(editor, "AXEditable") as? Bool != false,
               (AXText.attribute(editor, kAXSelectedTextRangesAttribute) as? [Any])?.count ?? 0 <= 1,
-              !AXText.isPrivateForWriting(editor), AXText.hasCommittedWritingInput(editor) else { return false }
+              !AXText.isPrivateForWriting(editor), AXText.hasCommittedWritingInput(editor, in: application) else { return false }
         // Notes can expose an editor that accepts Paste without exposing a value setter.
         return AXText.isSettable(editor, kAXSelectedTextRangeAttribute)
     }

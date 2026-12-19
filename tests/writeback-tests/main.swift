@@ -51,6 +51,30 @@ DispatchQueue.global().asyncAfter(deadline: .now() + 20) {
 }
 
 Task { @MainActor in
+    let hostChord = ResultWriteAction.cgModifiers
+    func hostCommand(_ key: Int, _ flags: CGEventFlags, repeatKey: Bool = false, down: Bool = true) -> HostWriteShortcut? {
+        let event = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(key), keyDown: down)!
+        event.flags = flags
+        event.setIntegerValueField(.keyboardEventAutorepeat, value: repeatKey ? 1 : 0)
+        return HostWriteShortcut.command(for: event) { code in
+            [kVK_ANSI_P: "p", kVK_ANSI_I: "i", kVK_ANSI_R: "r"][Int(code)]
+        }
+    }
+    check(hostCommand(kVK_ANSI_P, hostChord) == .showSuggestions, "the explicit list chord works without a mouse or plain Tab")
+    for (row, key) in [kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3].enumerated() {
+        check(hostCommand(key, hostChord) == .selectSuggestion(row) && hostCommand(key, []) == nil,
+              "only the modified number row key selects live suggestion \(row + 1)")
+    }
+    check(hostCommand(kVK_ANSI_I, hostChord) == .write(.insert) && hostCommand(kVK_ANSI_R, hostChord) == .write(.replace),
+          "keyboard selection shares the standard insert and replace chords")
+    check([kVK_Tab, kVK_UpArrow, kVK_DownArrow, kVK_ANSI_Keypad2, kVK_ANSI_4].allSatisfy {
+        hostCommand($0, []) == nil && hostCommand($0, hostChord) == nil
+    }, "Tab, arrows and other digits stay outside explicit list selection")
+    check(hostCommand(kVK_ANSI_P, hostChord.union(.maskAlternate)) == nil &&
+          hostCommand(kVK_ANSI_2, hostChord, repeatKey: true) == nil &&
+          hostCommand(kVK_ANSI_2, hostChord, down: false) == nil,
+          "extra modifiers, repeats and key-up cannot open or select a live suggestion")
+
     let hostText = "左😀原右"
     let selectedText = CFRange(location: 1, length: 3)
     func edit(_ action: ResultWriteAction, origin: CFRange, anchor: CFRange? = nil) -> String? {
@@ -79,12 +103,36 @@ Task { @MainActor in
           shortcut("r", chord.union(.option)) == nil, "native reload and inspector shortcuts keep their modifiers")
     check(shortcut("i", chord, repeated: true) == nil && shortcut("r", chord, composing: true) == nil,
           "autorepeat and marked text never generate a write intent")
+    check(!AXText.permitsWriting(input: .chineseIME, hasNoMarkedText: true, candidateWindowIsAbsent: false),
+          "a visible Chinese candidate window overrides a zero-length marked range at shortcut routing")
+    check(!AXText.permitsWriting(input: .chineseIME, hasNoMarkedText: true, candidateWindowIsAbsent: nil) &&
+          AXText.permitsWriting(input: .chineseIME, hasNoMarkedText: true, candidateWindowIsAbsent: true),
+          "an empty marked range authorizes writing only with confirmed Chinese candidate-window absence")
+    check(!AXText.permitsWriting(input: .chineseIME, hasNoMarkedText: false, candidateWindowIsAbsent: true) &&
+          AXText.permitsWriting(input: .layout, hasNoMarkedText: true, candidateWindowIsAbsent: nil),
+          "marked text still blocks and normal keyboard layouts need no Chinese candidate proof")
     check(ResultWriteClaim.begin() && !ResultWriteClaim.begin(), "overlapping result writes cannot acquire two claims")
     ResultWriteClaim.end()
     check(ResultWriteClaim.begin(), "completion releases the result write claim")
     ResultWriteClaim.end()
 
     let localBoard = NSPasteboard(name: .init("local.notescopilot.verified-writeback." + UUID().uuidString))
+    localBoard.setString("existing clipboard", forType: .string)
+    var candidateWindowIsAbsent = true
+    var imeDispatches = 0
+    let interruptedPaste = await InputFieldBridge.pasteText("draft", on: localBoard, isReady: {
+        AXText.permitsWriting(input: .chineseIME, hasNoMarkedText: true,
+                              candidateWindowIsAbsent: candidateWindowIsAbsent)
+    }, willDispatch: {}, canDispatch: {
+        candidateWindowIsAbsent = false
+        return true
+    }, dispatch: {
+        imeDispatches += 1
+        return true
+    }, verify: { nil })
+    check(interruptedPaste != nil && imeDispatches == 0 && localBoard.string(forType: .string) == "existing clipboard",
+          "a Chinese candidate window appearing during paste preparation prevents dispatch and restores the clipboard")
+    localBoard.clearContents()
     let savedItem = NSPasteboardItem()
     savedItem.setString("old", forType: .string)
     savedItem.setData(Data([0x16, 0x21]), forType: .init("local.notescopilot.fixture"))

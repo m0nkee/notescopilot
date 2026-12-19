@@ -1,3 +1,4 @@
+import ApplicationServices
 import SwiftUI
 
 /// The launcher stays passive. Once opened, the panel owns its command keys
@@ -49,9 +50,16 @@ final class SelectionKeyPanel: NSPanel {
         if editor?.hasMarkedText() == true { super.sendEvent(event); return }
         let modifiers = event.modifierFlags.intersection(ResultWriteAction.relevantModifiers)
         let key = event.charactersIgnoringModifiers?.lowercased()
-        if let action = ResultWriteAction.shortcut(key, modifiers: modifiers, repeatKey: event.isARepeat,
-                                                   hasMarkedText: editor?.hasMarkedText() == true),
-           performResultKey?(action) == true {
+        let action = ResultWriteAction.shortcut(key, modifiers: modifiers, repeatKey: false, hasMarkedText: false)
+        let commandMayWrite = modifiers.isEmpty && editor?.isEditable != true &&
+            (key == "a" || key.flatMap(ResultWriteAction.init(rawValue:)) != nil)
+        if action != nil || commandMayWrite {
+            let application = AXUIElementCreateApplication(ProcessInfo.processInfo.processIdentifier)
+            guard AXText.permitsWriting(input: .current, hasNoMarkedText: true,
+                                        candidateWindowIsAbsent: AXText.chineseCandidateWindowIsAbsent(in: application))
+            else { super.sendEvent(event); return }
+        }
+        if let action, performResultKey?(action) == true {
             markHandled(event.keyCode)
             return
         }

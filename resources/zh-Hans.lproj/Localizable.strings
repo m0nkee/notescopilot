@@ -832,3 +832,7 @@
 "Another write is in progress." = "另一项写入正在进行。";
 "Review the AI result before writing" = "请先预览 AI 结果，再写入";
 "Press M twice to open tools. I inserts after the selection, R replaces it, and A also inserts." = "双按 M 打开工具。I 插入选区末尾，R 替换选区，A 也可插入。";
+"Press ⌃⇧⌘P to show live suggestions. With several suggestions, press ⌃⇧⌘ and the row’s number key to select it. Then press ⌃⇧⌘I to insert or ⌃⇧⌘R to replace. In TextEdit, a hover card that shows Tab also accepts Tab to replace." = "按 ⌃⇧⌘P 打开实时校对建议。出现多条建议时，按 ⌃⇧⌘ 加该行对应的主键区数字键选定一条。然后按 ⌃⇧⌘I 插入，或按 ⌃⇧⌘R 替换。在「文本编辑」中，悬停卡片显示 Tab 时也可按 Tab 替换。";
+"Selected · %@" = "已选 · %@";
+"Replace marked text" = "替换标记原文";
+"%@ · Tab" = "%@ · Tab";

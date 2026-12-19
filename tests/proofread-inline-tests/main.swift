@@ -379,23 +379,6 @@ check(pending.matching(batchAtStart)?.sentences.map(\.text) == ["审批留成。
       "pending commits coalesce across revisions without including unrelated sentences or dropping on a caret move")
 pending.clear()
 
-for mode in ["Pinyin candidate click", "other IME commit", "paste", "dictation commit", "text expansion", "programmatic insertion"] {
-    var tracker = ProofreadTextChanges()
-    tracker.reset(to: initial)
-    tracker.reportValueChange()
-    if mode.contains("IME") || mode.contains("Pinyin") || mode.contains("dictation") {
-        tracker.suspend()
-    }
-    let text = sample("已有内容。\n第一段留成有问题。\n第二段以经处理。\n")
-    check(tracker.observe(text) == .settle, "\(mode) starts from an editor value change")
-    if case .committed(let change) = tracker.observe(text) {
-        let sentences = ProofreadSentence.changed(in: text, range: change)
-        check(sentences.map(\.text) == ["第一段留成有问题。", "第二段以经处理。"], "\(mode) checks inserted lines even with a trailing newline")
-    } else {
-        check(false, "\(mode) resulted in committed text")
-    }
-}
-
 let newline = sample("我们以经完成\n")
 check(ProofreadSentence.changed(in: newline, range: NSRange(location: 6, length: 1)).map(\.text) == ["我们以经完成"],
       "a newline commit can still check the line it closed")
@@ -415,6 +398,96 @@ let movedTo = ProofreadTextSample(cursor: 725, length: 900, offset: 714, text: "
 check(movedTo.change(from: movedFrom, reported: false) == nil, "overlapping samples across a moving caret do not look like edits")
 let longPaste = ProofreadTextSample(cursor: 1200, length: 1200, offset: 560, text: String(repeating: "甲", count: 638) + "以经")
 check(longPaste.change(from: initial, reported: true) == NSRange(location: 560, length: 640), "large pastes are bounded to the sample")
+
+let tabTarget = NSRange(location: 28, length: 2)
+let tabCaret = NSRange(location: 37, length: 0)
+let targetStartOnly = NSRange(location: 28, length: 0)
+check(ProofreadTabWrite.matchRange(tabTarget, expected: tabTarget, pendingAt: tabCaret) == .verified,
+      "native selection proof includes the target length")
+check(ProofreadTabWrite.matchRange(tabCaret, expected: tabTarget, pendingAt: tabCaret) == .unavailable,
+      "the original caret permits a bounded read while the target is settling")
+check(ProofreadTabWrite.matchRange(targetStartOnly, expected: tabTarget, pendingAt: tabCaret) == .changed,
+      "the target location without its exact selection length cannot authorize a write or restoration")
+
+let tabCases: [(String, ProofreadTabWrite.SelectionRequest, ProofreadTabWrite.Readback,
+                ProofreadTabWrite.NoWriteEvidence, Bool?, ProofreadTabWrite.Disposition, [String])] = [
+    ("explicit no dispatch with exact original", .notDispatched, .verified, .original, true,
+     .pass, ["select", "no-write"]),
+    ("acknowledged no effect with exact original", .acknowledged, .unavailable, .original, true,
+     .pass, ["select", "ready", "no-write"]),
+    ("unconfirmed selection with only the original caret", .unconfirmed, .unavailable, .original, true,
+     .selectionUncertain, ["select", "ready", "no-write"]),
+    ("unconfirmed selection with verified restoration", .unconfirmed, .rejected, .restored, true,
+     .pass, ["select", "ready", "no-write"]),
+    ("unconfirmed selection with partial evidence", .unconfirmed, .unavailable, .unresolved, true,
+     .selectionUncertain, ["select", "ready", "no-write"]),
+    ("unconfirmed selection with foreign caret or focus", .unconfirmed, .changed, .restored, true,
+     .selectionUncertain, ["select", "ready"]),
+    ("unconfirmed selection with full independent proof", .unconfirmed, .verified, .unresolved, true,
+     .dispatched(acknowledged: true), ["select", "ready", "write"]),
+    ("unconfirmed text write after full proof", .acknowledged, .verified, .restored, false,
+     .dispatched(acknowledged: false), ["select", "ready", "write"]),
+    ("dispatch deadline closes after full proof", .acknowledged, .verified, .restored, nil,
+     .pass, ["select", "ready", "write", "no-write"]),
+]
+for (name, request, proof, noWrite, acknowledged, expected, expectedSteps) in tabCases {
+    var steps: [String] = []
+    let disposition = ProofreadTabWrite.run(
+        select: { steps.append("select"); return request },
+        ready: { steps.append("ready"); return proof },
+        resolveWithoutWrite: { actual in
+            check(actual == request, "\(name) preserves the selection request outcome")
+            steps.append("no-write")
+            return noWrite
+        },
+        write: { steps.append("write"); return acknowledged }
+    )
+    check(disposition == expected && steps == expectedSteps, "\(name) resolves the original event in one operation")
+}
+for (first, second, expectedWrites, expectedReads):
+    (ProofreadTabWrite.Readback, ProofreadTabWrite.Readback, Int, [Bool]) in [
+        (.verified, .changed, 1, [false]), (.unavailable, .verified, 1, [false, true]),
+        (.unavailable, .unavailable, 0, [false, true]), (.unavailable, .changed, 0, [false, true]),
+         (.changed, .verified, 0, [false]), (.rejected, .verified, 0, [false])
+    ] {
+    var reads: [Bool] = []
+    var writes = 0
+    let disposition = ProofreadTabWrite.run(select: { .unconfirmed }, ready: {
+        ProofreadTabWrite.verify(canRead: { true }, read: { retry in
+            reads.append(retry)
+            return retry ? second : first
+        })
+    }, resolveWithoutWrite: { _ in .unresolved }, write: { writes += 1; return true })
+    check(reads == expectedReads && writes == expectedWrites &&
+          disposition == (writes == 1 ? .dispatched(acknowledged: true) : .selectionUncertain),
+          "native readback after an AX error retries missing evidence and dispatches at most once")
+}
+for result: ProofreadTabWrite.Readback in [.unavailable, .verified] {
+    var exhaustedReads = 0
+    let proof = ProofreadTabWrite.verify(canRead: { exhaustedReads == 0 }, read: { _ in
+        exhaustedReads += 1
+        return result
+    })
+    check(proof == .unavailable && exhaustedReads == 1,
+          "native verification cannot retry or authorize a write after the existing work budget closes")
+}
+
+for mode in ["Pinyin candidate click", "other IME commit", "paste", "dictation commit", "text expansion", "programmatic insertion"] {
+    var tracker = ProofreadTextChanges()
+    tracker.reset(to: initial)
+    tracker.reportValueChange()
+    if mode.contains("IME") || mode.contains("Pinyin") || mode.contains("dictation") {
+        tracker.suspend()
+    }
+    let text = sample("已有内容。\n第一段留成有问题。\n第二段以经处理。\n")
+    check(tracker.observe(text) == .settle, "\(mode) starts from an editor value change")
+    if case .committed(let change) = tracker.observe(text) {
+        let sentences = ProofreadSentence.changed(in: text, range: change)
+        check(sentences.map(\.text) == ["第一段留成有问题。", "第二段以经处理。"], "\(mode) checks inserted lines even with a trailing newline")
+    } else {
+        check(false, "\(mode) resulted in committed text")
+    }
+}
 
 let originalSentence = ProofreadSentence(text: "先核对留成和以经。", offset: 4, context: "")
 let updatedSentence = ProofreadSentence(text: "先核对流程图和以经。", offset: 4, context: "")
@@ -466,28 +539,99 @@ check(ProofreadGeometry.resolve(parts, visible: nil, viewport: viewport) { _ in 
 check(ProofreadGeometry.resolve(parts, visible: nil, viewport: viewport) { _ in CGRect(x: 110, y: 154, width: 14, height: 13) } == .offscreen,
       "clipped text never paints a mark at the scroll viewport edge")
 
+func tab(_ flags: CGEventFlags = [], repeatKey: Bool = false, down: Bool = true) -> CGEvent {
+    let event = CGEvent(keyboardEventSource: nil, virtualKey: 48, keyDown: down)!
+    event.flags = flags
+    event.setIntegerValueField(.keyboardEventAutorepeat, value: repeatKey ? 1 : 0)
+    return event
+}
 let firstID = UUID(), nextID = UUID()
+let lastID = UUID()
+let rows = [firstID, nextID, lastID]
+var keyboard = ProofreadKeyboardSelection(rows: rows)
+check(keyboard.selected == nil, "multiple live suggestions leave both write shortcuts unarmed")
+check(keyboard.row(at: 1, in: rows) == nextID, "the second row key targets the second displayed suggestion")
+keyboard.select(nextID)
+check(keyboard.selected == nextID, "insert and replace resolve to the explicitly selected ID")
+keyboard.select(lastID)
+check(keyboard.selected == lastID, "a different row key changes the selected ID")
+check(keyboard.row(at: 1, in: [lastID, nextID, firstID]) == nil &&
+      keyboard.row(at: 1, in: [firstID, lastID]) == nil &&
+      keyboard.row(at: 3, in: rows) == nil,
+      "reordered, removed or nonexistent rows cannot be selected by a stale index")
+keyboard = ProofreadKeyboardSelection(rows: rows)
+check(keyboard.selected == nil, "a re-opened list requires a new choice even if suggestion IDs survived")
+keyboard = ProofreadKeyboardSelection()
+check(keyboard.selected == nil && keyboard.row(at: 0, in: rows) == nil,
+      "closing or changing focus clears the selection and displayed rows")
+check(ProofreadKeyboardSelection(rows: [firstID]).selected == firstID, "one unambiguous suggestion is immediately usable")
+
 var confirmation = ProofreadConfirmation()
-check(confirmation.claim(firstID) && confirmation.applying == firstID, "the current suggestion claims one write")
-check(!confirmation.claim(firstID) && !confirmation.claim(nextID), "rapid click or shortcut cannot claim a second write")
+var preflights = 0
+func ready(_ id: UUID) -> Bool { preflights += 1; return id == firstID }
+check(confirmation.tabSuggestion(for: tab(), validate: ready) == nil && preflights == 0, "no-card Tab passes without touching AX")
+confirmation.activate(firstID)
+for flag: CGEventFlags in [.maskShift, .maskCommand, .maskAlternate, .maskControl, .maskSecondaryFn] {
+    check(confirmation.tabSuggestion(for: tab(flag), validate: ready) == nil && preflights == 0, "modified Tab passes without a preflight")
+}
+check(confirmation.tabSuggestion(for: tab(repeatKey: true), validate: ready) == nil && preflights == 0, "repeat Tab passes before validation")
+check(confirmation.tabSuggestion(for: tab(down: false), validate: ready) == nil && preflights == 0, "Tab up goes to the host")
+for reason in ["IME composing", "IME status unknown", "new window", "changed range", "read-only editor"] {
+    check(confirmation.tabSuggestion(for: tab(), validate: { _ in false }) == nil, "\(reason) blocks confirmation")
+}
+check(confirmation.tabSuggestion(for: tab(), validate: ready) == firstID, "only active valid plain Tab reaches the suggestion")
+check(confirmation.claim(firstID, requiresTabTarget: true), "the active suggestion is claimed before scheduling the write")
+check(!confirmation.claim(firstID) && !confirmation.claim(nextID), "rapid click or Tab cannot claim a second write")
+check(confirmation.tabSuggestion(for: tab(), validate: ready) == nil, "another Tab while applying is untouched")
 confirmation.finish()
-check(confirmation.claim(nextID), "another suggestion can claim a write after the first finishes")
+confirmation.activate(nil)
+check(!confirmation.claim(firstID, requiresTabTarget: true), "a dismissed suggestion cannot be reclaimed by Tab")
+confirmation.activate(nextID)
+check(!confirmation.claim(firstID, requiresTabTarget: true), "an earlier result cannot use a newer card's Tab")
+check(confirmation.claim(nextID, requiresTabTarget: true), "the newer card has its own independent confirmation")
+check(ProofreadConfirmation.supportsTab(in: "com.apple.TextEdit", hasWebArea: false),
+      "TextEdit retains native inline Tab acceptance")
+for scope in ["com.google.Chrome", "com.apple.Safari", "com.apple.Notes", "com.stablyai.orca"] {
+    check(!ProofreadConfirmation.supportsTab(in: scope, hasWebArea: false),
+          "an adapter without verified native keyboard acceptance never activates Tab")
+}
+check(!ProofreadConfirmation.supportsTab(in: "com.apple.TextEdit", hasWebArea: true),
+      "a web route cannot activate Tab through a native app identity")
 
 @MainActor
 func selectionChecks() async {
     let before = "NCProofreadFixture。👩🏽‍💻审批留成需要重新确认。"
     let after = "NCProofreadFixture。👩🏽‍💻审批流程需要重新确认。"
-    let fixture = NSMutableAttributedString(string: after, attributes: fixtureStyle)
-    let target = (after as NSString).range(of: "流程")
-    let caret = NSRange(location: after.utf16.count, length: 0)
-    var selection = caret
-    var undoWrites = 0
+    let fixture = NSMutableAttributedString(string: before, attributes: fixtureStyle)
+    var selection = tabCaret
+    var selectionRequests = 0, tabWrites = 0, undoWrites = 0
+    let accepted = ProofreadTabWrite.run(select: {
+        selectionRequests += 1
+        return .unconfirmed
+    }, ready: {
+        ProofreadTabWrite.verify(canRead: { true }, read: { retry in
+            if retry { selection = tabTarget }
+            let range = ProofreadTabWrite.matchRange(selection, expected: tabTarget, pendingAt: tabCaret)
+            guard range == .verified else { return range }
+            return ProofreadEditFormatting.uniform(fixture.attributedSubstring(from: selection), matching: "留成")
+                == fixtureStyle as NSDictionary ? .verified : .changed
+        })
+    }, resolveWithoutWrite: { _ in .unresolved }, write: {
+        tabWrites += 1
+        fixture.replaceCharacters(in: selection, with: "流程")
+        selection = tabCaret
+        return true
+    })
+    check(accepted == .dispatched(acknowledged: true) && selectionRequests == 1 && tabWrites == 1 &&
+          fixture.string.utf16.elementsEqual(after.utf16) && selection == tabCaret &&
+          ProofreadEditFormatting.uniform(fixture.attributedSubstring(from: tabTarget), matching: "流程")
+            == fixtureStyle as NSDictionary, "a delayed native selection with an AX error admits one exact styled replacement")
     let reversed = await ProofreadSelectionWrite.run(attempts: 1, select: {
-        guard fixture.string.utf16.elementsEqual(after.utf16), selection == caret else { return false }
-        selection = target
+        guard fixture.string.utf16.elementsEqual(after.utf16), selection == tabCaret else { return false }
+        selection = tabTarget
         return true
     }, read: {
-        guard selection == target,
+        guard selection == tabTarget,
               ProofreadEditFormatting.uniform(fixture.attributedSubstring(from: selection), matching: "流程")
                 == fixtureStyle as NSDictionary else { return .changed }
         return .target
@@ -495,10 +639,10 @@ func selectionChecks() async {
         dispatch()
         undoWrites += 1
         fixture.replaceCharacters(in: selection, with: "留成")
-        selection = caret
+        selection = tabCaret
         return true
     }
-    check(reversed == .verified && undoWrites == 1 && selection == caret &&
+    check(reversed == .verified && undoWrites == 1 && selection == tabCaret &&
           fixture.isEqual(to: NSAttributedString(string: before, attributes: fixtureStyle)),
           "the native Undo sequence restores exact UTF-16 text, style and caret in the synthetic fixture")
 
