@@ -184,7 +184,7 @@ extension LaunchTests {
                         if restoreApplies { editor.setSelectedRange(pending.caret) }
                         return restoreAcknowledged
                     }))
-            }, hint: { hints += 1 })
+            }, hint: { hints += 1 }, position: { Int($0.x) })
         @discardableResult
         func newPress(_ editor: NSTextView, repeatKey: Bool = false, pid: Int64 = 0, navigation: (() -> Void)? = nil)
             -> [Bool] {
@@ -212,9 +212,18 @@ extension LaunchTests {
             return pending
         }
         func click(_ range: NSRange, count: Int64 = 1) {
-            let event = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: .zero, mouseButton: .left)!
+            let point = CGPoint(x: range.location, y: 0)
+            let event = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left)!
             event.setIntegerValueField(.mouseEventClickState, value: count)
             if !listenerRecovery.handleTestEvent(event) { editor.setSelectedRange(range) }
+        }
+        func drag(_ range: NSRange, end: Int) {
+            click(NSRange(location: range.location, length: 0))
+            let point = CGPoint(x: end, y: 0)
+            let motion = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: point, mouseButton: .left)!
+            if !listenerRecovery.handleTestEvent(motion) { editor.setSelectedRange(range) }
+            let release = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left)!
+            _ = listenerRecovery.handleTestEvent(release)
         }
         func expectLateSelectionProtected(_ name: String) {
             editor.setSelectedRange(target)
@@ -253,10 +262,37 @@ extension LaunchTests {
               "a selection gesture after repositioning can retake the observed product range")
 
         arm(target, acknowledgedSelection: true)
+        click(NSRange(location: target.location, length: 0))
+        for length in 1...target.length {
+            let shiftRight = key(true, code: 124, flags: .maskShift)
+            if !listenerRecovery.handleTestEvent(shiftRight) {
+                editor.setSelectedRange(NSRange(location: target.location, length: length))
+            }
+            _ = listenerRecovery.handleTestEvent(key(false, code: 124, flags: .maskShift))
+        }
+        check(newPress(editor) == [false, false] && editor.string == "审批\t需要重新确认。",
+              "explicit keyboard extension of the selection permits the next native Tab")
+
+        arm(target, acknowledgedSelection: true)
         let movedCaret = NSRange(location: target.location, length: 0)
         click(movedCaret)
         click(movedCaret)
         expectLateSelectionProtected("two plain clicks that do not show intentional reselection")
+
+        arm(target, acknowledgedSelection: true)
+        drag(target, end: NSMaxRange(target))
+        check(newPress(editor) == [false, false] && editor.string == "审批\t需要重新确认。",
+              "drag endpoints in the original field can prove that the user selected the guarded span")
+
+        arm(target, acknowledgedSelection: true)
+        drag(target, end: NSMaxRange(target) + 1)
+        expectLateSelectionProtected("a drag ending outside the observed selection")
+
+        let resumedSelection = arm(target)
+        controller.releaseTabSelection(resumedSelection)
+        check(newPress(editor) == [false, false] && editor.string == "审批\t需要重新确认。",
+              "explicit takeover allows native Tab on the current known selection")
+        expectLateSelectionProtected("explicit takeover and a native Tab at the guarded span")
 
         arm(target, acknowledgedSelection: true)
         focus = otherWindow

@@ -736,7 +736,8 @@ final class KeywordListener {
     }
 
     private static func createTap(options: CGEventTapOptions) -> CFMachPort? {
-        let types: [CGEventType] = [.null, .keyDown, .keyUp, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown]
+        let types: [CGEventType] = [.null, .keyDown, .keyUp, .flagsChanged, .leftMouseDown, .leftMouseDragged,
+                                    .leftMouseUp, .rightMouseDown, .otherMouseDown]
         let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
         return CGEvent.tapCreate(
             tap: .cgSessionEventTap,
@@ -1044,6 +1045,7 @@ final class KeywordListener {
             if hostShortcutPanel.panelIsKey { proofreadController.relinquishTabRestoration() }
             else { proofreadController.beforeTabRecoveryInput(event) }
         }
+        if event.type == .leftMouseDragged || event.type == .leftMouseUp { return Unmanaged.passUnretained(event) }
         if routeHostShortcut(event, proxy: proxy) { return nil }
         if MainActor.assumeIsolated({ routeResultShortcut(event) }) { return nil }
         switch event.type {

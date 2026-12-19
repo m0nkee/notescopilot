@@ -85,6 +85,7 @@ final class LiveProofreadController: ObservableObject {
     private var confirmation = ProofreadConfirmation()
     private var tabReplacement: ProofreadSnapshot.Replacement?
     private var tabSelections: [ProofreadTabSelection] = []
+    private var tabMouseDragged = false
     private lazy var tabFailurePanel = ProofreadPanel.make()
     #if NC_APP_TEST
     struct TabRecoveryFixture {
@@ -95,6 +96,7 @@ final class LiveProofreadController: ObservableObject {
         let selectedText: () -> String?
         let restore: (ProofreadTabSelection) -> ProofreadTabSelection.Restore
         let hint: () -> Void
+        var position: ((CGPoint) -> Int?)? = nil
     }
     var tabRecoveryFixture: TabRecoveryFixture?
     var tabAttemptFixture: ((CGEvent) -> Bool)?
@@ -617,7 +619,6 @@ final class LiveProofreadController: ObservableObject {
             deferLayout()
         case .leftMouseDragged:
             noteHostInteraction()
-            relinquishTabRestoration()
             statusPanel.hide()
         case .mouseMoved:
             updateHover()
@@ -655,6 +656,7 @@ final class LiveProofreadController: ObservableObject {
     }
 
     func relinquishTabRestoration() {
+        tabMouseDragged = false
         for index in tabSelections.indices { tabSelections[index].relinquishRestoration() }
     }
 
@@ -670,8 +672,16 @@ final class LiveProofreadController: ObservableObject {
         let pid = event.getIntegerValueField(.eventTargetUnixProcessID)
         switch event.type {
         case .leftMouseDown:
+            tabMouseDragged = false
             beginTabPositioning(targetPID: pid, selecting: event.flags.contains(.maskShift) ||
                                 event.getIntegerValueField(.mouseEventClickState) > 1, at: event.location)
+        case .leftMouseDragged:
+            tabMouseDragged = true
+        case .leftMouseUp:
+            if tabMouseDragged {
+                _ = recoverTabSelection(targetPID: pid, check: .drag(endingAt: nil), pointer: event.location)
+            }
+            tabMouseDragged = false
         case .rightMouseDown, .otherMouseDown:
             relinquishTabRestoration()
         case .keyDown where event.getIntegerValueField(.keyboardEventKeycode) != 48:
@@ -685,6 +695,7 @@ final class LiveProofreadController: ObservableObject {
                     _ = recoverTabSelection(targetPID: pid)
                 }
                 relinquishTabRestoration()
+                for index in tabSelections.indices { tabSelections[index].forgetUserSelection() }
             }
         default: break
         }
@@ -772,14 +783,23 @@ final class LiveProofreadController: ObservableObject {
             if takeOverID != nil, documentMatches != true { continue }
             observed = true
             var verifiedCheck = check
-            if check == .positioning(selecting: true), let pointer {
+            func position(_ point: CGPoint) -> Int? {
+                guard documentMatches == true else { return nil }
                 #if NC_APP_TEST
-                let fixtureSelection = fixture != nil
-                #else
-                let fixtureSelection = false
+                if let fixture { return fixture.position?(point) }
                 #endif
-                verifiedCheck = .positioning(selecting: fixtureSelection ||
-                    (documentMatches == true && permitted() && pending.host.tabSelectionHit(pointer, target: pending.target, system: system)))
+                return permitted() ? pending.host.tabPosition(at: point, system: system) : nil
+            }
+            if let pointer {
+                switch check {
+                case .positioning(let selecting, _):
+                    let anchor = position(pointer)
+                    let inTarget = anchor.map { $0 >= pending.target.location && $0 <= NSMaxRange(pending.target) } == true
+                    verifiedCheck = .positioning(selecting: selecting && inTarget, anchor: anchor)
+                case .drag:
+                    verifiedCheck = .drag(endingAt: position(pointer))
+                default: break
+                }
             }
             let decision = pending.resolve(documentMatches == true ? range : nil, check: verifiedCheck) { selection in
                 guard confirmation.applying == nil, ResultWriteClaim.begin() else { return .notDispatched }
@@ -811,7 +831,7 @@ final class LiveProofreadController: ObservableObject {
 
     func routeKey(_ event: CGEvent) -> Bool {
         if ProofreadConfirmation.isUnmodifiedTab(event),
-           let recovery = recoverTabSelection(targetPID: event.getIntegerValueField(.eventTargetUnixProcessID), showHint: true) {
+           let recovery = recoverTabSelection(targetPID: event.getIntegerValueField(.eventTargetUnixProcessID), showHint: true, check: .tab) {
             return recovery == .protect
         }
         #if NC_APP_TEST

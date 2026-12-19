@@ -7,15 +7,9 @@ import CryptoKit
 struct ProofreadTabSelection {
     enum Decision: String { case clear, restored, protect }
     enum Check: Equatable {
-        case passive, positioning(selecting: Bool), takeOver
-
-        var isPositioning: Bool {
-            if case .positioning = self { return true }
-            return false
-        }
+        case passive, tab, positioning(selecting: Bool, anchor: Int? = nil), drag(endingAt: Int?), takeOver
     }
     enum Restore { case notDispatched, unconfirmed, verified }
-    private enum UserSelection: Equatable { case known(NSRange), unreadable }
     struct RestoreAccess {
         let bound: () -> Bool
         let committed: () -> Bool
@@ -41,7 +35,8 @@ struct ProofreadTabSelection {
     var writtenRange: NSRange?
     private var beforePositioning: (range: NSRange, selecting: Bool)?
     private var repositionedRange: NSRange?
-    private var userSelection: UserSelection?
+    private var userSelection: NSRange?
+    private var dragAnchor: Int?
     let id = UUID()
 
     init(host: ProofreadHost, sample: ProofreadTextSample, target: CFRange, inputSource: String, anchor: CGRect) {
@@ -63,20 +58,33 @@ struct ProofreadTabSelection {
         mayRestore = false
         beforePositioning = nil
         repositionedRange = nil
+        dragAnchor = nil
     }
+
+    mutating func forgetUserSelection() { userSelection = nil }
 
     mutating func resolve(_ range: NSRange?, check: Check, restore: (Self) -> Restore) -> Decision {
         if check == .takeOver {
             relinquishRestoration()
-            userSelection = range.map(UserSelection.known) ?? .unreadable
+            userSelection = nil
+            guard let range else { return .protect }
+            userSelection = range
             return .clear
         }
         guard let range else {
-            if check.isPositioning { relinquishRestoration() }
-            return userSelection == .unreadable ? .clear : .protect
+            if check != .passive && check != .tab { relinquishRestoration() }
+            return .protect
         }
         let atRisk = range == target || range == writtenRange
-        if userSelection != .known(range) { userSelection = nil }
+        if userSelection != range { userSelection = nil }
+        if case .drag(let end) = check {
+            defer { relinquishRestoration() }
+            if atRisk, let start = dragAnchor, let end,
+               min(start, end) == range.location, max(start, end) == NSMaxRange(range) {
+                userSelection = range
+            }
+            return atRisk && userSelection != range ? .protect : .clear
+        }
         if let before = beforePositioning, range != before.range {
             if atRisk {
                 // Two plain clicks cannot distinguish a late AX selection
@@ -84,15 +92,16 @@ struct ProofreadTabSelection {
                 // after the user moved off an observed, acknowledged span.
                 if before.selecting, before.range == repositionedRange,
                    selectionAcknowledged, sawTarget, !caretRestored {
-                    userSelection = .known(range)
+                    userSelection = range
                 }
                 repositionedRange = nil
             } else {
                 repositionedRange = range
             }
         }
-        if case .positioning(let selecting) = check {
+        if case .positioning(let selecting, let anchor) = check {
             beforePositioning = (range, selecting)
+            dragAnchor = anchor
             mayRestore = false
         } else {
             beforePositioning = nil
@@ -105,7 +114,13 @@ struct ProofreadTabSelection {
             mayRestore = false
             return .clear
         }
-        if userSelection == .known(range) { return .clear }
+        if userSelection == range {
+            // The host may replace this span before we next read AX. User
+            // ownership of the current selection does not authorize a later
+            // selection at the same coordinates.
+            if check == .tab { userSelection = nil }
+            return .clear
+        }
         sawTarget = true
         guard canRestore else { return .protect }
         switch restore(self) {
@@ -160,17 +175,17 @@ struct ProofreadTabSelection {
 }
 
 extension ProofreadHost {
-    func tabSelectionHit(_ point: CGPoint, target: NSRange, system: AXUIElement) -> Bool {
+    func tabPosition(at point: CGPoint, system: AXUIElement) -> Int? {
         var hit: AXUIElement?
         guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) == .success,
-              let hit, CFEqual(hit, field) else { return false }
+              let hit, CFEqual(hit, field) else { return nil }
         var point = point
         guard let parameter = AXValueCreate(.cgPoint, &point),
               let value = AXText.parameter(field, kAXRangeForPositionParameterizedAttribute, parameter),
-              CFGetTypeID(value) == AXValueGetTypeID() else { return false }
+              CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
         var range = CFRange()
-        guard AXValueGetValue(value as! AXValue, .cfRange, &range) else { return false }
-        return range.location >= target.location && range.location <= NSMaxRange(target)
+        guard AXValueGetValue(value as! AXValue, .cfRange, &range), range.location >= 0, range.location != NSNotFound else { return nil }
+        return range.location
     }
 
     func tabSelectedText() -> String? {
