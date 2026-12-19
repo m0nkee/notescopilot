@@ -1,6 +1,70 @@
 import AppKit
 import Carbon
 
+// Structural AX evidence is useful even when the document or its text cannot
+// be verified. Probing it never requests AXValue or a document identifier.
+@MainActor
+struct ProofreadEditorFocus {
+    let app: NSRunningApplication
+    let field: AXUIElement
+    let window: AXUIElement
+    let role: String
+
+    static func focused(_ app: NSRunningApplication, applicationTimeout: Float? = nil,
+                        canRead: () -> Bool = { true }) -> Self? {
+        guard FrontmostTracker.isHost(app), AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier, canRead() else {
+            ProofreadTrace.record("binding", "application-unavailable")
+            return nil
+        }
+        let ax = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(ax, applicationTimeout ?? 0.12)
+        guard let window = AXText.element(ax, kAXFocusedWindowAttribute), canRead(),
+              let field = InputFieldBridge.focusedElement(in: app, application: ax,
+                                                          fallbackTimeout: applicationTimeout == nil ? 0.12 : nil), canRead(),
+              let owner = AXText.element(field, kAXWindowAttribute), CFEqual(owner, window), canRead(),
+              !AXText.isProtected(field), canRead(), let role = AXText.attribute(field, kAXRoleAttribute) as? String,
+              [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole].contains(role),
+              InputFieldBridge.isWritable(field), canRead(),
+              AXText.attribute(field, "AXEditable") as? Bool != false else { return nil }
+        return Self(app: app, field: field, window: window, role: role)
+    }
+
+    func same(as other: Self?) -> Bool {
+        guard let other else { return false }
+        return app.processIdentifier == other.app.processIdentifier && CFEqual(window, other.window) &&
+            CFEqual(field, other.field)
+    }
+
+    func frames() -> (viewport: CGRect, window: CGRect)? {
+        guard AXText.attribute(window, kAXMinimizedAttribute) as? Bool != true,
+              let windowFrame = frame(window), let fieldFrame = frame(field) else { return nil }
+        var clipped = windowFrame.intersection(fieldFrame)
+        var ancestor = AXText.element(field, kAXParentAttribute)
+        for _ in 0..<32 {
+            guard let node = ancestor, !CFEqual(node, window) else { break }
+            let role = AXText.attribute(node, kAXRoleAttribute) as? String
+            if role == kAXScrollAreaRole || role == "AXWebArea" || role == "AXClipView" {
+                if let frame = frame(node) { clipped = clipped.intersection(frame) }
+            }
+            ancestor = AXText.element(node, kAXParentAttribute)
+        }
+        guard !clipped.isEmpty, !clipped.isInfinite else { return nil }
+        return (clipped, windowFrame)
+    }
+
+    private func frame(_ element: AXUIElement) -> CGRect? {
+        if let rect = AXText.rect(AXText.attribute(element, "AXFrame")) { return rect }
+        guard let position = AXText.attribute(element, kAXPositionAttribute), CFGetTypeID(position) == AXValueGetTypeID(),
+              let size = AXText.attribute(element, kAXSizeAttribute), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
+        var point = CGPoint.zero, dimensions = CGSize.zero
+        guard AXValueGetValue(position as! AXValue, .cgPoint, &point),
+              AXValueGetValue(size as! AXValue, .cgSize, &dimensions),
+              point.x.isFinite, point.y.isFinite, dimensions.width.isFinite, dimensions.height.isFinite else { return nil }
+        return CGRect(origin: point, size: dimensions)
+    }
+}
+
 @MainActor
 struct ProofreadHost {
     static let knownApps = ["com.apple.Notes": "备忘录", "com.apple.TextEdit": "文本编辑",
@@ -16,31 +80,16 @@ struct ProofreadHost {
 
     static func focused(_ app: NSRunningApplication, applicationTimeout: Float? = nil,
                         canRead: () -> Bool = { true }) -> Self? {
-        guard let id = app.bundleIdentifier, knownApps[id] != nil, AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier, canRead() else {
-            ProofreadTrace.record("binding", "application-unavailable")
-            return nil
-        }
-        ProofreadTrace.record("binding-start", id)
-        let ax = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(ax, applicationTimeout ?? 0.12)
-        guard let window = AXText.element(ax, kAXFocusedWindowAttribute), canRead(),
-              let field = InputFieldBridge.focusedElement(in: app, application: ax,
-                                                         fallbackTimeout: applicationTimeout == nil ? 0.12 : nil), canRead() else {
-            ProofreadTrace.record("binding", "\(id) focus-unavailable")
-            return nil
-        }
-        guard let owner = AXText.element(field, kAXWindowAttribute), CFEqual(owner, window), canRead() else {
-            ProofreadTrace.record("binding", "\(id) window-owner-mismatch")
-            return nil
-        }
-        guard !AXText.isProtected(field), canRead(), let role = AXText.attribute(field, kAXRoleAttribute) as? String,
-              [kAXTextFieldRole, kAXTextAreaRole].contains(role), InputFieldBridge.isWritable(field),
-              canRead(), AXText.attribute(field, "AXEditable") as? Bool != false,
-              ((AXText.attribute(field, kAXSelectedTextRangesAttribute) as? [Any])?.count ?? 0) <= 1 else {
-            ProofreadTrace.record("binding", "\(id) field-rejected")
-            return nil
-        }
+        ProofreadTrace.record("binding-start", app.bundleIdentifier ?? "unbundled")
+        guard let editor = ProofreadEditorFocus.focused(app, applicationTimeout: applicationTimeout, canRead: canRead) else { return nil }
+        return bound(to: editor, canRead: canRead)
+    }
+
+    static func bound(to editor: ProofreadEditorFocus, canRead: () -> Bool = { true }) -> Self? {
+        let (app, field, window, role) = (editor.app, editor.field, editor.window, editor.role)
+        let id = app.bundleIdentifier ?? String(app.processIdentifier)
+        guard canRead(), [kAXTextFieldRole, kAXTextAreaRole].contains(role),
+              ((AXText.attribute(field, kAXSelectedTextRangesAttribute) as? [Any])?.count ?? 0) <= 1 else { return nil }
         let page = ExplainCapture.webArea(of: field, canRead: canRead)
         let browser = ["com.apple.Safari", "com.google.Chrome"].contains(id)
         guard canRead(), !browser || page != nil else {
@@ -83,6 +132,11 @@ struct ProofreadHost {
     var composition: ProofreadComposition { compositionState() }
 
     func compositionState(input: HostShortcutInputSource = .current, canRead: () -> Bool = { true }) -> ProofreadComposition {
+        Self.composition(field: field, app: app, scope: scope, input: input, canRead: canRead)
+    }
+
+    static func composition(field: AXUIElement, app: NSRunningApplication, scope: String,
+                            input: HostShortcutInputSource = .current, canRead: () -> Bool = { true }) -> ProofreadComposition {
         ProofreadTrace.record("ime-start", "\(scope) source=\(input)")
         guard canRead(), !IsSecureEventInputEnabled(), !AXText.isProtected(field), canRead() else { return .unknown }
         if input == .chineseIME {
@@ -158,31 +212,8 @@ struct ProofreadHost {
         return NSRange(location: range.location, length: range.length)
     }
 
-    private func frame(_ element: AXUIElement) -> CGRect? {
-        if let rect = AXText.rect(AXText.attribute(element, "AXFrame")) { return rect }
-        guard let position = AXText.attribute(element, kAXPositionAttribute), CFGetTypeID(position) == AXValueGetTypeID(),
-              let size = AXText.attribute(element, kAXSizeAttribute), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
-        var point = CGPoint.zero, dimensions = CGSize.zero
-        guard AXValueGetValue(position as! AXValue, .cgPoint, &point),
-              AXValueGetValue(size as! AXValue, .cgSize, &dimensions),
-              point.x.isFinite, point.y.isFinite, dimensions.width.isFinite, dimensions.height.isFinite else { return nil }
-        return CGRect(origin: point, size: dimensions)
-    }
-
     func viewport() -> CGRect? {
-        guard AXText.attribute(window, kAXMinimizedAttribute) as? Bool != true,
-              let windowFrame = frame(window), let fieldFrame = frame(field) else { return nil }
-        var clipped = windowFrame.intersection(fieldFrame)
-        var ancestor = AXText.element(field, kAXParentAttribute)
-        for _ in 0..<32 {
-            guard let node = ancestor, !CFEqual(node, window) else { break }
-            let role = AXText.attribute(node, kAXRoleAttribute) as? String
-            if role == kAXScrollAreaRole || role == "AXWebArea" || role == "AXClipView" {
-                if let frame = frame(node) { clipped = clipped.intersection(frame) }
-            }
-            ancestor = AXText.element(node, kAXParentAttribute)
-        }
-        return clipped
+        ProofreadEditorFocus(app: app, field: field, window: window, role: "").frames()?.viewport
     }
     func formatting(in r: CFRange, matching original: String) -> NSDictionary? {
         var range = r

@@ -27,10 +27,12 @@ run_suite() {
   "$OUT/$name" -nc.interface.language zh-Hans | tee "$OUT/$name-test.log"
 }
 
-SUITES=(proofread-inline-tests proofread-tests selai-tests slashgroup-tests template-tests urltitle-tests writeback-tests template-runner-tests chat-tests library-tests product-tests update-tests)
+SUITES=(proofread-status-tests proofread-inline-tests proofread-tests selai-tests slashgroup-tests template-tests urltitle-tests writeback-tests template-runner-tests chat-tests library-tests product-tests update-tests)
 if [ "$#" -gt 0 ]; then SUITES=("$@"); fi
 for suite in "${SUITES[@]}"; do
   case "$suite" in
+    proofread-status-tests)
+      run_suite "$suite" tests/proofread-status-tests/main.swift src/ProofreadCheckStatus.swift ;;
     proofread-inline-tests)
       run_suite "$suite" tests/proofread-inline-tests/main.swift src/ProofreadInline.swift src/ProofreadSentence.swift src/ProofreadEngine.swift src/ProofreadContext.swift ;;
     proofread-tests)

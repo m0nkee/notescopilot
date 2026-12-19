@@ -39,6 +39,8 @@ struct ProofreadSettingsView: View {
     @ObservedObject private var live = LiveProofreadController.shared
     @AppStorage(ProofreadPreferences.enabled) private var enabled = false
     @AppStorage(ProofreadPreferences.review) private var review = false
+    @AppStorage(ProofreadPreferences.edgeStatus) private var edgeStatus = true
+    @AppStorage(ProofreadPreferences.allEditors) private var allEditors = false
     @State private var hosts = ProofreadPreferences.apps()
     @State private var expanded = false
     @State private var clearAlert = false
@@ -57,20 +59,28 @@ struct ProofreadSettingsView: View {
             Toggle(L10n.text("Enable Live Proofreading"), isOn: $enabled).toggleStyle(.switch)
             Text(L10n.text("Checks committed Chinese text on this Mac. Suggestions can be incorrect or missing. For a manual check, select text and choose Proofread Selected Text Locally (Preview) from the status menu."))
                 .font(.caption).foregroundStyle(.secondary)
+            Toggle(L10n.text("Show proofreading status beside editors"), isOn: $edgeStatus)
+            Text(L10n.text("Click the icon beside the editor or choose Check Current App in the NotesCopilot menu to see what was checked."))
+                .font(.caption).foregroundStyle(.secondary)
             if enabled {
                 Text(L10n.text("Hover over an underline to review the suggestion. In TextEdit, press Tab to apply it only if the card shows Tab. In Chrome and Safari, click Apply (接受) when offered. Tab still moves focus as usual in those browsers. Use the proofreading button beside the editor to see all suggestions."))
                     .font(.caption).foregroundStyle(.secondary)
                 Text(L10n.text("Apps for Live Proofreading")).font(.headline)
+                Toggle(L10n.text("Check text in all supported editors"), isOn: $allEditors)
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), alignment: .leading)], alignment: .leading) {
-                    ForEach(ProofreadHost.knownApps.keys.sorted(), id: \.self) { id in
+                    ForEach(Set(ProofreadHost.knownApps.keys).union(hosts).sorted(), id: \.self) { id in
                         Toggle(ProofreadHost.knownApps[id] ?? id, isOn: Binding(get: { hosts.contains(id) }, set: { on in
                             hosts.removeAll { $0 == id }
                             if on { hosts.append(id) }
                             UserDefaults.standard.set(hosts, forKey: ProofreadPreferences.hosts)
                         }))
                     }
-                }
+                }.disabled(allEditors)
                 Toggle(L10n.text("Review with a Verified Local Qwen3.5 9B Model"), isOn: $review)
+                if live.modelAvailability == .unavailable {
+                    Text(L10n.text("Use a NotesCopilot build that includes the verified local proofreading model."))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Text([live.modelStatus, live.status, live.reviewerStatus, live.assessment].filter { !$0.isEmpty }.joined(separator: "\n"))
                     .font(.caption).textSelection(.enabled)
             }
@@ -118,6 +128,8 @@ struct ProofreadSettingsView: View {
                     if !message.isEmpty { Text(message).font(.caption) }
                 }.padding(.top, 6)
             }.onChange(of: expanded) { if $0 { refresh() } }.onChange(of: scope) { _ in refresh() }
+        }.onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
+            hosts = ProofreadPreferences.apps()
         }.alert("清空词表、反馈和回放例句？", isPresented: $clearAlert) {
             Button("取消", role: .cancel) {}
             Button("清空", role: .destructive) { perform { try store?.clear() } }
