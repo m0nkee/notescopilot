@@ -165,6 +165,7 @@ extension LaunchTests {
         let controller = LiveProofreadController()
         listenerRecovery.proofreadTestController = controller
         let otherHost = ProofreadEditorFocus(app: app, field: AXUIElementCreateApplication(102), window: window, page: nil)
+        let otherWindow = ProofreadEditorFocus(app: app, field: host.field, window: AXUIElementCreateApplication(103), page: nil)
         var focus: ProofreadEditorFocus? = host.editorFocus
         var layoutAndCompositionOK = true, documentMatch: Bool? = true, canReadRange = true
         var restoreAcknowledged = true, restoreApplies = true
@@ -199,12 +200,30 @@ extension LaunchTests {
             return [down] + held + [deliver(tab(false, pid: pid))]
         }
         @discardableResult
-        func arm(_ range: NSRange) -> ProofreadTabSelection {
+        func arm(_ range: NSRange, acknowledgedSelection: Bool = false, restoredCaret: Bool = false) -> ProofreadTabSelection {
             editor.textStorage?.setAttributedString(original)
             editor.setSelectedRange(range)
-            let pending = pendingSelection()
+            var pending = pendingSelection()
+            pending.selectionAcknowledged = acknowledgedSelection
+            pending.caretRestored = restoredCaret
+            pending.sawTarget = acknowledgedSelection
+            pending.mayRestore = !restoredCaret
             controller.rememberTabSelection(pending)
             return pending
+        }
+        func click(_ range: NSRange, count: Int64 = 1) {
+            let event = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: .zero, mouseButton: .left)!
+            event.setIntegerValueField(.mouseEventClickState, value: count)
+            if !listenerRecovery.handleTestEvent(event) { editor.setSelectedRange(range) }
+        }
+        func expectLateSelectionProtected(_ name: String) {
+            editor.setSelectedRange(target)
+            let before = NSAttributedString(attributedString: editor.attributedString())
+            let events = newPress(editor, repeatKey: true)
+            let preserved = editor.attributedString().isEqual(to: before)
+            print("LATE-TAB \(name) before=\(String(reflecting: before.string)) events=\(events) " +
+                  "after=\(String(reflecting: editor.string)) styles=\(preserved)")
+            check(events == [true, true, true] && preserved, "late AX selection after \(name) cannot replace source text")
         }
         arm(caret)
         let atOldCaret = newPress(editor)
@@ -216,6 +235,39 @@ extension LaunchTests {
               editor.string == source + "\t\t" &&
               editor.attributedString().attributedSubstring(from: NSRange(location: 0, length: original.length)).isEqual(to: original),
               "old caret does not discharge a delayed select and verified rollback restores native press, repeat and release")
+        expectLateSelectionProtected("verified rollback and native Tab")
+
+        arm(caret, acknowledgedSelection: true, restoredCaret: true)
+        check(newPress(editor) == [false, false] && editor.string == source + "\t", "a verified original restore still permits native Tab")
+        expectLateSelectionProtected("an acknowledged synchronous restore")
+
+        arm(caret)
+        click(caret)
+        check(newPress(editor) == [false, false] && editor.string == source + "\t", "a user click at the original caret permits native Tab")
+        expectLateSelectionProtected("the user's click and native Tab")
+
+        arm(target, acknowledgedSelection: true)
+        click(NSRange(location: target.location, length: 0))
+        click(target, count: 2)
+        check(newPress(editor) == [false, false] && editor.string == "审批\t需要重新确认。" && restoreAttempts == 1,
+              "a selection gesture after repositioning can retake the observed product range")
+
+        arm(target, acknowledgedSelection: true)
+        let movedCaret = NSRange(location: target.location, length: 0)
+        click(movedCaret)
+        click(movedCaret)
+        expectLateSelectionProtected("two plain clicks that do not show intentional reselection")
+
+        arm(target, acknowledgedSelection: true)
+        focus = otherWindow
+        otherEditor.textStorage?.setAttributedString(original)
+        otherEditor.setSelectedRange(target)
+        let differentWindow = newPress(otherEditor)
+        focus = host.editorFocus
+        let returnedToWindow = newPress(editor)
+        check(differentWindow == [false, false] && otherEditor.string == "审批\t需要重新确认。" &&
+              returnedToWindow == [true, true] && editor.attributedString().isEqual(to: original),
+              "even an identical field identity in another window receives its own native Tab")
 
         arm(target)
         layoutAndCompositionOK = false
@@ -309,8 +361,7 @@ extension LaunchTests {
         check(newPress(editor) == [true, true] && restoreAttempts == attemptsBeforeChange && editor.string == changedText,
               "matching binding and range cannot authorize caret restoration over changed source")
 
-        for action in ["type", "delete", "paste"] {
-            arm(target)
+        func nativeEdit(_ action: String) -> (restored: Bool, consumed: Bool) {
             let event = key(true, code: action == "delete" ? 51 : action == "paste" ? 9 : 0,
                             flags: action == "paste" ? .maskCommand : [])
             let consumed = listenerRecovery.handleTestEvent(event)
@@ -327,17 +378,23 @@ extension LaunchTests {
                 default: editor.insertText("字", replacementRange: editor.selectedRange())
                 }
             }
+            return (restored, consumed)
+        }
+        for action in ["type", "delete", "paste"] {
+            arm(target)
+            let (restored, consumed) = nativeEdit(action)
             let expected = action == "delete" ? String(source.dropLast()) : source + (action == "paste" ? "贴" : "字")
             print("TAB-NATIVE \(action) restored=\(restored) consumed=\(consumed) after=\(String(reflecting: editor.string))")
             check(!consumed && restored && editor.string == expected, "owned residual is removed before native \(action)")
         }
 
-        arm(target)
-        controller.relinquishTabRestoration()
-        let nativeDelete = listenerRecovery.handleTestEvent(key(true, code: 51))
-        if !nativeDelete { editor.deleteBackward(nil) }
-        print("TAB-UNVERIFIED delete consumed=\(nativeDelete) after=\(String(reflecting: editor.string))")
-        check(!nativeDelete, "when ownership is lost, Delete still belongs to the native editor")
+        for action in ["type", "delete", "paste"] {
+            arm(target)
+            controller.relinquishTabRestoration()
+            let (restored, consumed) = nativeEdit(action)
+            print("TAB-UNVERIFIED \(action) restored=\(restored) consumed=\(consumed) after=\(String(reflecting: editor.string))")
+            check(!consumed && !restored, "when ownership is lost, \(action) still belongs to the native editor")
+        }
 
         arm(target)
         controller.relinquishTabRestoration()

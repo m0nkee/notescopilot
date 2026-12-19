@@ -652,6 +652,8 @@ struct ProofreadSnapshot {
             recovery.restoreSent = request != .notDispatched
             guard request == .acknowledged else { return .unresolved }
             let restored = originalReadback("restored")
+            recovery.caretRestored = restored
+            if restored { recovery.mayRestore = false }
             ProofreadTrace.record("selection", "\(host.scope) tab-restoration verified=\(restored)")
             return restored ? .restored : .unresolved
         }
@@ -660,7 +662,9 @@ struct ProofreadSnapshot {
               rangeMatches(attribute(kAXSelectedTextRangeAttribute, "preselect"), original, "preselect") == .verified,
               canWrite() else { return .pass }
         return ProofreadTabWrite.run(select: {
-            setSelection(target, "select", canWrite)
+            let request = setSelection(target, "select", canWrite)
+            recovery.selectionAcknowledged = request == .acknowledged
+            return request
         }, ready: {
             let proof = ProofreadTabWrite.verify(canRead: canWrite, read: finalRead)
             if proof == .changed { recovery.mayRestore = false }

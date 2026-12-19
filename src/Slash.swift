@@ -1040,7 +1040,10 @@ final class KeywordListener {
         if event.getIntegerValueField(.eventSourceUserData) == Self.replayTag {
             return Unmanaged.passUnretained(event)
         }
-        MainActor.assumeIsolated { proofreadController.beforeTabRecoveryInput(event) }
+        MainActor.assumeIsolated {
+            if hostShortcutPanel.panelIsKey { proofreadController.relinquishTabRestoration() }
+            else { proofreadController.beforeTabRecoveryInput(event) }
+        }
         if routeHostShortcut(event, proxy: proxy) { return nil }
         if MainActor.assumeIsolated({ routeResultShortcut(event) }) { return nil }
         switch event.type {

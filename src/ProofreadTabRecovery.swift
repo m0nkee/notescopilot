@@ -5,8 +5,17 @@ import CryptoKit
 // can still select the target after either of them has gone away.
 @MainActor
 struct ProofreadTabSelection {
-    enum Decision: String { case clear, protect }
+    enum Decision: String { case clear, restored, protect }
+    enum Check: Equatable {
+        case passive, positioning(selecting: Bool), takeOver
+
+        var isPositioning: Bool {
+            if case .positioning = self { return true }
+            return false
+        }
+    }
     enum Restore { case notDispatched, unconfirmed, verified }
+    private enum UserSelection: Equatable { case known(NSRange), unreadable }
     struct RestoreAccess {
         let bound: () -> Bool
         let committed: () -> Bool
@@ -27,7 +36,12 @@ struct ProofreadTabSelection {
     var mayRestore = true
     var sawTarget = false
     var restoreSent = false
+    var selectionAcknowledged = false
+    var caretRestored = false
     var writtenRange: NSRange?
+    private var beforePositioning: (range: NSRange, selecting: Bool)?
+    private var repositionedRange: NSRange?
+    private var userSelection: UserSelection?
     let id = UUID()
 
     init(host: ProofreadHost, sample: ProofreadTextSample, target: CFRange, inputSource: String, anchor: CGRect) {
@@ -42,22 +56,67 @@ struct ProofreadTabSelection {
         source = HMAC<SHA256>.authenticationCode(for: Data(sample.text.utf8), using: key)
     }
 
-    mutating func resolve(_ range: NSRange?, restore: (Self) -> Restore) -> Decision {
-        guard let range else { return .protect }
-        if range == caret {
-            // A read of the old caret before seeing the submitted selection
-            // tells us nothing about whether that request will still land.
-            return sawTarget ? .clear : .protect
+    var canRestore: Bool { mayRestore && !restoreSent && writtenRange == nil }
+    var isPositioning: Bool { beforePositioning != nil }
+
+    mutating func relinquishRestoration() {
+        mayRestore = false
+        beforePositioning = nil
+        repositionedRange = nil
+    }
+
+    mutating func resolve(_ range: NSRange?, check: Check, restore: (Self) -> Restore) -> Decision {
+        if check == .takeOver {
+            relinquishRestoration()
+            userSelection = range.map(UserSelection.known) ?? .unreadable
+            return .clear
         }
-        guard range == target || range == writtenRange else { return .clear }
+        guard let range else {
+            if check.isPositioning { relinquishRestoration() }
+            return userSelection == .unreadable ? .clear : .protect
+        }
+        let atRisk = range == target || range == writtenRange
+        if userSelection != .known(range) { userSelection = nil }
+        if let before = beforePositioning, range != before.range {
+            if atRisk {
+                // Two plain clicks cannot distinguish a late AX selection
+                // from intentional reselection. Require a selection gesture
+                // after the user moved off an observed, acknowledged span.
+                if before.selecting, before.range == repositionedRange,
+                   selectionAcknowledged, sawTarget, !caretRestored {
+                    userSelection = .known(range)
+                }
+                repositionedRange = nil
+            } else {
+                repositionedRange = range
+            }
+        }
+        if case .positioning(let selecting) = check {
+            beforePositioning = (range, selecting)
+            mayRestore = false
+        } else {
+            beforePositioning = nil
+        }
+
+        guard atRisk else {
+            // The read can permit native input without ending the watch: AX
+            // can apply an earlier select even after a verified caret restore.
+            if range == caret && !sawTarget && mayRestore { return .protect }
+            mayRestore = false
+            return .clear
+        }
+        if userSelection == .known(range) { return .clear }
         sawTarget = true
-        guard mayRestore, !restoreSent, writtenRange == nil else { return .protect }
+        guard canRestore else { return .protect }
         switch restore(self) {
         case .notDispatched: return .protect
         case .unconfirmed:
             restoreSent = true
             return .protect
-        case .verified: return .clear
+        case .verified:
+            caretRestored = true
+            mayRestore = false
+            return .restored
         }
     }
 
@@ -71,7 +130,7 @@ struct ProofreadTabSelection {
         guard access.bound(), access.committed(), access.range() == target, let text = access.text(), original(text),
               access.bound(), let selected = access.selectedText(),
               selected.utf16.elementsEqual((text as NSString).substring(with: target).utf16),
-              access.range() == target, let acknowledged = access.submit() else { return .notDispatched }
+              access.bound(), access.range() == target, let acknowledged = access.submit() else { return .notDispatched }
         guard acknowledged, access.bound(), access.committed(), access.text().map(original) == true,
               access.selectedText() == "", access.range() == caret else { return .unconfirmed }
         return .verified
@@ -101,6 +160,19 @@ struct ProofreadTabSelection {
 }
 
 extension ProofreadHost {
+    func tabSelectionHit(_ point: CGPoint, target: NSRange, system: AXUIElement) -> Bool {
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) == .success,
+              let hit, CFEqual(hit, field) else { return false }
+        var point = point
+        guard let parameter = AXValueCreate(.cgPoint, &point),
+              let value = AXText.parameter(field, kAXRangeForPositionParameterizedAttribute, parameter),
+              CFGetTypeID(value) == AXValueGetTypeID() else { return false }
+        var range = CFRange()
+        guard AXValueGetValue(value as! AXValue, .cfRange, &range) else { return false }
+        return range.location >= target.location && range.location <= NSMaxRange(target)
+    }
+
     func tabSelectedText() -> String? {
         var raw: CFTypeRef?
         let status = AXUIElementCopyAttributeValue(field, kAXSelectedTextAttribute as CFString, &raw)
