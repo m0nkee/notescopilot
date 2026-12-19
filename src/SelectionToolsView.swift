@@ -8,6 +8,7 @@ final class SelectionKeyPanel: NSPanel {
     override var canBecomeKey: Bool { acceptsKeyboard }
     weak var instructionField: NSTextField?
     var performToolKey: ((String) -> Bool)?
+    var performResultKey: ((ResultWriteAction) -> Bool)?
     var dismiss: (() -> Void)?
     /// Escape leaves the active editor after the input method has finished composing.
     var cancelEditing: (() -> Void)?
@@ -43,17 +44,32 @@ final class SelectionKeyPanel: NSPanel {
         guard event.type == .keyDown, isKeyWindow, acceptsKeyboard else { super.sendEvent(event); return }
         if event.isARepeat, consumedKey == event.keyCode { return }
         if !event.isARepeat { consumedKey = nil }
-        let modifiers: NSEvent.ModifierFlags = [.command, .control, .option, .shift, .function]
-        guard !event.isARepeat, event.modifierFlags.intersection(modifiers).isEmpty else { super.sendEvent(event); return }
+        guard !event.isARepeat else { super.sendEvent(event); return }
         let editor = firstResponder as? NSTextView
         if editor?.hasMarkedText() == true { super.sendEvent(event); return }
-        if event.keyCode == 53 {
+        let modifiers = event.modifierFlags.intersection(ResultWriteAction.relevantModifiers)
+        let key = event.charactersIgnoringModifiers?.lowercased()
+        if let action = ResultWriteAction.shortcut(key, modifiers: modifiers, repeatKey: event.isARepeat,
+                                                   hasMarkedText: editor?.hasMarkedText() == true),
+           performResultKey?(action) == true {
+            markHandled(event.keyCode)
+            return
+        }
+        guard modifiers.isEmpty else { super.sendEvent(event); return }
+        if event.keyCode == 53, cancelEditing != nil || dismiss != nil {
             cancelOperation(nil)
         } else {
-            guard editor?.isEditable != true, let key = event.charactersIgnoringModifiers?.lowercased(),
+            guard editor?.isEditable != true, let key,
                   performToolKey?(key) == true else { super.sendEvent(event); return }
         }
-        consumedKey = event.keyCode
+        markHandled(event.keyCode)
+    }
+
+    private func markHandled(_ code: UInt16) {
+        consumedKey = code
+        #if NC_APP
+        KeywordListener.shared.trackHandledPanelKey(code)
+        #endif
     }
 
     override func cancelOperation(_ sender: Any?) {
@@ -214,6 +230,11 @@ struct SelectionToolsView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .trailing)
                 .disabled(model.writing)
+            }
+            if (model.phase == .review || model.isComposingFollowUp) && model.hasInsertionTarget {
+                Text(verbatim: "\(ResultWriteAction.insert.labeledHint)  ·  \(ResultWriteAction.replace.labeledHint)")
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
             }
         }
         .padding(12)
@@ -491,30 +512,18 @@ struct SelectionToolsView: View {
             }
             if !model.result.isEmpty {
                 Spacer(minLength: 4)
-                if model.isStandaloneSession {
-                    if model.canFollowUp {
-                        shortcutButton(L10n.text("Follow Up"), key: SelectionReviewKey.followUp.rawValue,
-                                       symbol: compact ? "bubble.left" : nil, action: model.beginFollowUp)
-                    }
-                    if model.hasInsertionTarget {
-                        shortcutButton(L10n.text("Insert"), key: SelectionReviewKey.insert.rawValue, primary: true,
-                                       symbol: compact ? "arrow.down.to.line" : nil, action: model.insertResult)
-                            .disabled(!model.canInsert)
-                    }
-                } else {
-                    if model.canFollowUp {
-                        shortcutButton(L10n.text("Follow Up"), key: SelectionReviewKey.followUp.rawValue,
-                                       symbol: compact ? "bubble.left" : nil, action: model.beginFollowUp)
-                    }
-                    if model.hasReplacementTarget && !model.staleSelection {
-                        shortcutButton(L10n.text("Append"), key: SelectionReviewKey.append.rawValue,
-                                       symbol: compact ? "plus" : nil) { model.writeResult(append: true) }
-                            .disabled(!model.canWrite)
-                        shortcutButton(L10n.text("Replace"), key: SelectionReviewKey.replace.rawValue,
-                                       primary: model.canWrite && model.action?.group == .edit,
-                                       symbol: compact ? "arrow.left.arrow.right" : nil) { model.writeResult(append: false) }
-                            .disabled(!model.canWrite)
-                    }
+                if model.canFollowUp {
+                    shortcutButton(L10n.text("Follow Up"), key: SelectionReviewKey.followUp.rawValue,
+                                   symbol: compact ? "bubble.left" : nil, action: model.beginFollowUp)
+                }
+                if model.hasInsertionTarget {
+                    shortcutButton(L10n.text("Insert"), key: SelectionReviewKey.insert.rawValue, primary: model.canInsert && !model.canWrite,
+                                   symbol: compact ? "arrow.down.to.line" : nil, action: model.insertResult)
+                        .disabled(!model.canInsert)
+                    shortcutButton(L10n.text("Replace"), key: SelectionReviewKey.replace.rawValue,
+                                   primary: model.canWrite && model.action?.group == .edit,
+                                   symbol: compact ? "arrow.left.arrow.right" : nil) { model.writeResult(append: false) }
+                        .disabled(!model.canWrite && (!model.canInsert || model.hasReplacementTarget))
                 }
                 let copyTitle = model.reviewMode == .original ? "Copy Original" : "Copy Result"
                 shortcutButton(L10n.text(copyTitle), key: SelectionReviewKey.copy.rawValue,

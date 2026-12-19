@@ -3,8 +3,13 @@ import Carbon
 
 @MainActor
 enum ProofreadManual {
+    static func writeTarget(in app: NSRunningApplication, matching text: String) -> InstructionInsertionTarget? {
+        guard SelectionScope.allowsResultWrite(in: app, requiresGlobalScope: false) else { return nil }
+        return InstructionInsertionTarget.capture(in: app, matchingSelection: text)
+    }
+
     static func selection(in app: NSRunningApplication) -> String? {
-        guard SelectionScope.passesAppList(ProofreadHost.identity(app)),
+        guard SelectionScope.allowsResultWrite(in: app, requiresGlobalScope: false),
               let host = ProofreadHost.focused(app, forManualSelection: true),
               host.composition == .committed, !IsSecureEventInputEnabled() else { return nil }
         let text: String

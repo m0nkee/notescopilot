@@ -509,6 +509,8 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     private var returnApplication: NSRunningApplication?
     private var instructionSource: NSRunningApplication?
     private var insertionTarget: InstructionInsertionTarget?
+    private var manualTarget = false
+    private var resultVersion = UUID()
     private var sessionID = UUID()
     private(set) var action: SelectionQuickAction?
     private(set) var formats: [NotesFormatItem] = []
@@ -589,7 +591,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     private func allowsHost(_ app: NSRunningApplication) -> Bool {
         guard SelectionScope.isEnabled(in: defaults), !app.isTerminated,
               app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return false }
-        return app.bundleIdentifier == NotesBridge.notesBundleID || SelectionScope.allowsApplication(app, in: defaults)
+        return SelectionScope.allowsResultWrite(in: app, defaults: defaults)
     }
 
     var sourceName: String? {
@@ -634,12 +636,22 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     var needsConfiguration: Bool { request.needsConfiguration }
     var hasNotesTarget: Bool { request.snapshot != nil }
     var hasReplacementTarget: Bool {
-        if case .input(let selection) = request.selection { return selection.fieldValue != nil && isSourceAllowed }
-        return hasNotesTarget
+        insertionTarget?.canReplace == true || (notes.hasInjectedWriteback && hasNotesTarget)
+    }
+    private var permitsWriteTarget: Bool {
+        if let target = insertionTarget {
+            return SelectionScope.allowsResultWrite(in: target.application, defaults: defaults,
+                                                    requiresGlobalScope: !manualTarget)
+        }
+        return notes.hasInjectedWriteback && hasNotesTarget
+    }
+    private var hasWritableResult: Bool {
+        (phase == .review || (phase == .menu && isComposingFollowUp)) &&
+            !writing && !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            (reviewMode == .preview || reviewMode == .edit) && !IsSecureEventInputEnabled()
     }
     var canWrite: Bool {
-        phase == .review && hasReplacementTarget && !staleSelection
-            && (reviewMode == .preview || reviewMode == .edit) && !writing && !result.isEmpty
+        hasWritableResult && hasReplacementTarget && permitsWriteTarget && !staleSelection
     }
 
     func showLauncher(at anchor: TextSelectionAnchor, onNewDrag: @escaping () -> Void = {}) {
@@ -677,6 +689,8 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
 
     @objc func openTools() {
         guard let anchor else { return }
+        if case .notes = anchor.source, let front = NSWorkspace.shared.frontmostApplication,
+           front.bundleIdentifier == NotesBridge.notesBundleID, !allowsHost(front) { hide(); return }
         let selection: WritingSelection
         switch anchor.source {
         case .notes:
@@ -711,6 +725,14 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
 
     private func showMenu(for selection: WritingSelection) {
         request.select(selection)
+        if let app = NSWorkspace.shared.frontmostApplication, SelectionScope.allowsResultWrite(in: app, defaults: defaults) {
+            switch selection {
+            case .notes(let target): insertionTarget = InstructionInsertionTarget.capture(in: app, notesSelection: target)
+            case .input(let target):
+                if target.fieldValue != nil { insertionTarget = InstructionInsertionTarget.capture(in: app, selection: target) }
+            default: break
+            }
+        }
         switch selection {
         case .input(let field):
             explainCapture = ExplainCapture.capture(app: field.host.application, window: field.host.window,
@@ -739,7 +761,9 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     func openStandaloneInstruction(returningTo app: NSRunningApplication? = nil) {
         resetSession()
         instructionSource = app
-        insertionTarget = app.flatMap { allowsHost($0) ? InstructionInsertionTarget.capture(in: $0) : nil }
+        insertionTarget = app.flatMap {
+            SelectionScope.allowsResultWrite(in: $0, defaults: defaults) ? InstructionInsertionTarget.capture(in: $0) : nil
+        }
         request.select(.instruction)
         placement = Self.screenRect(for: nil)
         present(.menu, focus: true)
@@ -754,7 +778,9 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
             guard AXIsProcessTrusted(), app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return nil }
             return AXText.element(AXUIElementCreateApplication(app.processIdentifier), kAXFocusedUIElementAttribute)
         }.map(AXText.isProtected) == true
-        guard !IsSecureEventInputEnabled(), !secureFocus, let text = pasteboard.string(forType: .string),
+        guard !IsSecureEventInputEnabled(), !secureFocus,
+              source.map({ SelectionScope.passesAppList(ProofreadHost.identity($0), in: defaults) }) != false,
+              let text = pasteboard.string(forType: .string),
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             error?.pointee = L10n.text("Select the text you want to work with first.") as NSString
             return
@@ -796,13 +822,19 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         case .notes, .readOnlyNotes: scope = NotesBridge.notesBundleID
         default: scope = "manual"
         }
-        openLocalProofreading(original, scope: scope, deep: deep)
+        startLocalProofreading(scope: scope, deep: deep)
     }
 
-    func openLocalProofreading(_ text: String, scope: String, deep: Bool) {
+    func openLocalProofreading(_ text: String, scope: String, deep: Bool, target: InstructionInsertionTarget? = nil) {
         resetSession()
         request.select(.service(text))
+        insertionTarget = target
+        manualTarget = true
         placement = Self.screenRect(for: nil)
+        startLocalProofreading(scope: scope, deep: deep)
+    }
+
+    private func startLocalProofreading(scope: String, deep: Bool) {
         action = SelectionQuickAction(name: "本地校对", titleKey: "Local Proofread", group: .edit, shortcut: nil, instruction: "本地校对")
         present(.working, focus: true)
         request.run(instruction: "", localScope: scope, localDeep: deep)
@@ -826,6 +858,8 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         returnApplication = nil
         instructionSource = nil
         insertionTarget = nil
+        manualTarget = false
+        resultVersion = UUID()
         formats = []
         action = nil
         status = ""
@@ -1028,14 +1062,14 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
                 guard canFollowUp else { return false }
                 beginFollowUp()
             case .insert:
-                guard canInsert else { return false }
-                insertResult()
+                return performResultKey(.insert)
             case .copy:
                 guard !result.isEmpty else { return false }
                 copyPreview()
-            case .append, .replace:
-                guard canWrite else { return false }
-                writeResult(append: key == .append)
+            case .replace: return performResultKey(.replace)
+            case .append:
+                guard hasReplacementTarget else { return false }
+                return performResultKey(.insert)
             }
         default: return false
         }
@@ -1059,8 +1093,9 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         guard isSourceAllowed else { hide(); return }
         status = request.lastError.map {
             result.isEmpty ? $0 : L10n.format("The previous result is still available. %@", $0)
-        } ?? ""
-        if hasReplacementTarget && !result.isEmpty && request.lastError == nil {
+        } ?? (!result.isEmpty && !hasInsertionTarget ? L10n.text(ResultWriteAction.unavailable) : "")
+        resultVersion = UUID()
+        if hasInsertionTarget && !result.isEmpty && request.lastError == nil {
             switch request.selection {
             case .notes(let target): staleSelection = notes.readNotesSnapshot().map(target.matches) != true
             case .input(let target):
@@ -1077,6 +1112,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         guard phase == .review, !writing, result != text else { return }
         objectWillChange.send()
         request.editResult(text)
+        resultVersion = UUID()
         if !staleSelection {
             status = request.resultEdited ? L10n.text("Your edits will be used when writing the result.") : ""
         }
@@ -1086,6 +1122,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         guard canFollowUp else { return }
         customInstruction = ""
         status = ""
+        reviewMode = .preview
         isComposingFollowUp = true
         present(.menu, focus: true)
     }
@@ -1108,32 +1145,68 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         request.regenerate(reference: referenceForSubmission)
     }
 
-    var hasInsertionTarget: Bool { isStandaloneSession && insertionTarget != nil }
+    var hasInsertionTarget: Bool { insertionTarget != nil || (notes.hasInjectedWriteback && hasNotesTarget) }
     var canInsert: Bool {
-        hasInsertionTarget && phase == .review && !writing && !result.isEmpty && isSourceAllowed
+        hasWritableResult && hasInsertionTarget && permitsWriteTarget && !staleSelection
     }
     var canFollowUp: Bool {
         phase == .review && !writing && !result.isEmpty
-            && (isStandaloneSession || action?.titleKey == "Translate" || action?.titleKey == "Polish")
+            && action != nil && action?.titleKey != "Local Proofread"
     }
 
-    func insertResult() {
-        guard canInsert, let target = insertionTarget else { return }
+    @discardableResult
+    func performResultKey(_ intent: ResultWriteAction, isEventValid: @escaping () -> Bool = { true }) -> Bool {
+        guard hasWritableResult else { return false }
+        if intent == .replace && hasInsertionTarget && !hasReplacementTarget {
+            status = L10n.text(ResultWriteAction.selectFirst)
+            return true
+        }
+        guard intent == .insert ? canInsert : canWrite else { return false }
+        writeResult(intent, isEventValid: isEventValid)
+        return true
+    }
+
+    func routeHostResult(_ intent: ResultWriteAction, in app: NSRunningApplication,
+                         isEventValid: @escaping () -> Bool) -> Bool {
+        guard isShowingWritingPanel, !panelIsKey, hasWritableResult,
+              let target = insertionTarget, target.application.processIdentifier == app.processIdentifier,
+              permitsWriteTarget, !staleSelection, target.canRouteHostShortcut() else { return false }
+        let version = resultVersion
         let session = sessionID
+        Task { @MainActor in
+            guard self.resultVersion == version, self.sessionID == session, isEventValid() else { return }
+            self.performResultKey(intent, isEventValid: isEventValid)
+        }
+        return true
+    }
+
+    func insertResult() { _ = performResultKey(.insert) }
+
+    private func writeResult(_ intent: ResultWriteAction, isEventValid: @escaping () -> Bool) {
+        guard let target = insertionTarget else {
+            writeInjectedNotesResult(intent)
+            return
+        }
+        let session = sessionID
+        let version = resultVersion
+        let before = phase
         let text = result
+        let html = target.application.bundleIdentifier == NotesBridge.notesBundleID && action?.titleKey != "Local Proofread"
+            ? MarkdownDocument.selectionHTML(text) : nil
         writing = true
         status = ""
         panel?.orderOut(nil)
         Task { @MainActor in
-            let error = await target.insert(text) {
-                self.sessionID == session && self.writing && self.isSourceAllowed
+            let error = await target.write(intent, text: text, html: html) {
+                self.sessionID == session && self.resultVersion == version && self.writing &&
+                    self.permitsWriteTarget && isEventValid()
             }
             guard self.sessionID == session else { return }
             self.writing = false
             if let error {
-                self.insertionTarget = nil
+                self.staleSelection = true
                 self.status = L10n.format("%@ You can still copy the result.", error)
-                self.present(.review, focus: true)
+                self.present(before)
             } else {
                 self.hide()
             }
@@ -1153,29 +1226,17 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func writeResult(append: Bool) {
-        guard canWrite else { return }
+        _ = performResultKey(append ? .insert : .replace)
+    }
+
+    private func writeInjectedNotesResult(_ intent: ResultWriteAction) {
+        guard notes.hasInjectedWriteback else { return }
         writing = true
         status = ""
-        if case .input(let target) = request.selection {
-            let session = sessionID
-            let text = result
-            panel?.orderOut(nil)
-            Task { @MainActor in
-                let error = await InputFieldBridge.write(target, text: text, append: append) {
-                    self.sessionID == session && self.writing && self.isSourceAllowed
-                }
-                guard self.sessionID == session else { return }
-                self.writing = false
-                guard let error else { self.hide(); return }
-                self.staleSelection = true
-                self.status = L10n.format("%@ You can still copy the result.", error)
-                self.present(.review)
-            }
-            return
-        }
         request.writeResult(using: { target, text, valid, completed in
-            let end = target.range.location + target.range.length
-            let range = append ? CFRange(location: end, length: 0) : target.range
+            guard let range = intent.range(at: target.range, in: target.documentText) else {
+                completed(L10n.text(ResultWriteAction.selectFirst)); return
+            }
             self.notes.writeWhenNotesActive(in: target, text: text, range: range, html: MarkdownDocument.selectionHTML(text),
                                             isOperationValid: valid, completion: completed)
         }) { [weak self] error in
@@ -1235,6 +1296,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
             window.delegate = self
             window.dismiss = { [weak self] in self?.dismiss() }
             window.performToolKey = { [weak self] key in self?.performToolKey(key) == true }
+            window.performResultKey = { [weak self] intent in self?.performResultKey(intent) == true }
             panel = window
         }
 

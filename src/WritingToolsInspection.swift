@@ -19,7 +19,7 @@ enum WritingToolsInspection {
         let listAllows = app.map {
             SelectionScope.passesAppList($0.bundleIdentifier ?? $0.localizedName ?? String($0.processIdentifier), in: defaults)
         }
-        if !isNotes, let listAllows {
+        if let listAllows {
             lines.append(L10n.format("%@: %@", L10n.text(SelectionScope.privacyMode(in: defaults) == .allowlist ? "Allowlist" : "Blocklist"),
                                      L10n.text(listAllows ? "Allowed" : "Excluded")))
         }
@@ -31,7 +31,7 @@ enum WritingToolsInspection {
         guard inspectText else { return lines.joined(separator: "\n") }
         let finding: String
         if let app, FrontmostTracker.isHost(app) {
-            if !enabled || (!isNotes && (scope != .global || paused || listAllows != true)) {
+            if !enabled || !SelectionScope.allowsResultWrite(in: app, defaults: defaults) {
                 finding = L10n.text("Selection and editing are unknown. Check Selection Writing Tools in Settings › Commands & Expansion.")
             } else if !trusted {
                 finding = L10n.text("Selection and editing are unknown. Grant Accessibility access, then check the app again.")
@@ -72,14 +72,10 @@ enum WritingToolsInspection {
         let anchor = isNotes ? notes.selectionAnchor() : InputFieldBridge.anchor(in: app, allowPointerLookup: false)
         if let anchor, let text = anchor.extent.text(in: anchor.element), !text.isEmpty {
             let status = L10n.format("Selected: %lld characters.", Int64(text.count))
-            let writable: Bool
-            if isNotes {
-                writable = notes.canIdentifyNoteWithoutPrompt && notes.readSelectionSnapshot(allowInactiveNotes: true)
-                    .map { anchor.matches($0.element, $0.range) && $0.text.utf16.elementsEqual(text.utf16) } == true
-            } else {
-                writable = InputFieldBridge.capture(anchor)?.fieldValue != nil
+            if let target = InstructionInsertionTarget.capture(in: app, matchingSelection: text),
+               target.canReplace, CFEqual(target.fieldElement, anchor.element) {
+                return status + " " + L10n.text("Press M twice to open tools. I inserts after the selection, R replaces it, and A also inserts.")
             }
-            if writable { return status + " " + L10n.text("Press M twice to open tools. R replaces the selection and A appends to it.") }
             if AXText.attribute(anchor.element, "AXEditable") as? Bool == false
                 || [kAXStaticTextRole, "AXWebArea"].contains(AXText.attribute(anchor.element, kAXRoleAttribute) as? String ?? "") {
                 return status + " " + L10n.text("Read-only selection. Press M twice, then copy the result with C.")

@@ -1,0 +1,59 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Isolated writeback host fixture</title>
+<form>
+  <input id="address" type="text">
+  <textarea id="multiline"></textarea>
+  <div id="rich" contenteditable="true"></div>
+  <button>Submit</button>
+</form>
+<pre id="report"></pre>
+<script>
+const checks = []
+let submits = 0
+document.querySelector('form').addEventListener('submit', event => {
+  event.preventDefault()
+  submits += 1
+})
+for (const field of document.querySelectorAll('input, textarea, [contenteditable]')) {
+  const rich = field.isContentEditable
+  const before = '左😀原右'
+  const getText = () => rich ? field.textContent : field.value
+  const select = (start, end) => {
+    if (!rich) {
+      field.setSelectionRange(start, end)
+      return
+    }
+    const range = document.createRange()
+    range.setStart(field.querySelector('b').firstChild, start - 1)
+    range.setEnd(field.querySelector('b').firstChild, end - 1)
+    getSelection().removeAllRanges()
+    getSelection().addRange(range)
+  }
+  for (const [action, start, end, expected] of [
+    ['insert', 4, 4, '左😀原新右'],
+    ['replace', 1, 4, '左新右']
+  ]) {
+    if (rich) field.innerHTML = '<i>左</i><b>😀原</b><em>右</em>'
+    else field.value = before
+    field.focus()
+    select(start, end)
+    let edits = 0
+    const count = () => edits++
+    field.addEventListener('input', count)
+    const wrote = document.execCommand('insertText', false, '新')
+    field.removeEventListener('input', count)
+    const text = getText()
+    const stylePreserved = !rich || field.querySelector('i')?.textContent === '左' && field.querySelector('em')?.textContent === '右'
+    const undo = document.execCommand('undo')
+    checks.push({ field: field.id, action, wrote, edits, text, stylePreserved, undoCommand: undo,
+      writeOK: wrote && edits === 1 && text === expected && stylePreserved,
+      undoOK: undo && getText() === before })
+  }
+}
+window.writebackReport = { checks, submits, writesOK: submits === 0 && checks.every(check => check.writeOK),
+  undoOK: checks.every(check => check.undoOK) }
+const report = document.querySelector('#report')
+report.dataset.passed = String(window.writebackReport.writesOK && window.writebackReport.undoOK)
+report.textContent = JSON.stringify(window.writebackReport)
+</script>

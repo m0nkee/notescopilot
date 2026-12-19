@@ -543,10 +543,14 @@ enum HostShortcutInputSource {
     }
 
     static func isMInCurrentLayout(_ keyCode: CGKeyCode, keyboardType: UInt32) -> Bool {
+        characterInCurrentLayout(keyCode, keyboardType: keyboardType) == "m"
+    }
+
+    static func characterInCurrentLayout(_ keyCode: CGKeyCode, keyboardType: UInt32) -> String? {
         guard let input = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
-              let value = TISGetInputSourceProperty(input, kTISPropertyUnicodeKeyLayoutData) else { return false }
+              let value = TISGetInputSourceProperty(input, kTISPropertyUnicodeKeyLayoutData) else { return nil }
         let data = Unmanaged<CFData>.fromOpaque(value).takeUnretainedValue()
-        guard let bytes = CFDataGetBytePtr(data) else { return false }
+        guard let bytes = CFDataGetBytePtr(data) else { return nil }
         let layout = UnsafeRawPointer(bytes).assumingMemoryBound(to: UCKeyboardLayout.self)
         var state: UInt32 = 0
         var count = 0
@@ -554,7 +558,8 @@ enum HostShortcutInputSource {
         let type = keyboardType == 0 ? UInt32(LMGetKbdType()) : keyboardType
         let result = UCKeyTranslate(layout, keyCode, UInt16(kUCKeyActionDisplay), 0, type,
                                     OptionBits(kUCKeyTranslateNoDeadKeysMask), &state, 1, &count, &char)
-        return result == noErr && count == 1 && char == 109
+        guard result == noErr, count == 1, let scalar = Unicode.Scalar(char) else { return nil }
+        return String(scalar).lowercased()
     }
 }
 
@@ -607,6 +612,13 @@ final class KeywordListener {
     private var hostShortcutTimeout: Timer?
     private var applicationObserver: NSObjectProtocol?
     private var inputSourceObserver: NSObjectProtocol?
+    private var consumedResultKeys: Set<CGKeyCode> = []
+    private var resultInteraction: UInt64 = 0
+
+    @MainActor
+    func trackHandledPanelKey(_ code: CGKeyCode) {
+        if isRunning { consumedResultKeys.insert(code) }
+    }
 
     #if NC_APP_TEST
     var hostShortcutTestPanel: SelectionAIPanel?
@@ -717,6 +729,8 @@ final class KeywordListener {
     /// 撤销辅助功能后不能反复启用旧 tap；保留重试等待用户重新授权。
     func handleTapDisabled() {
         #if NC_APP
+        resultInteraction &+= 1
+        consumedResultKeys.removeAll()
         MainActor.assumeIsolated { LiveProofreadController.shared.noteHostInteraction() }
         replayHostShortcut()
         #endif
@@ -770,6 +784,8 @@ final class KeywordListener {
 
     func stop() {
         #if NC_APP
+        resultInteraction &+= 1
+        consumedResultKeys.removeAll()
         replayHostShortcut()
         if let applicationObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(applicationObserver)
@@ -799,6 +815,7 @@ final class KeywordListener {
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
         ) { [weak self] _ in
             guard let self else { return }
+            self.resultInteraction &+= 1
             if let pending = self.hostShortcutApp,
                NSWorkspace.shared.frontmostApplication?.processIdentifier != pending.processIdentifier {
                 self.replayHostShortcut()
@@ -927,16 +944,51 @@ final class KeywordListener {
             return false
         }
     }
+
+    @MainActor
+    private func routeResultShortcut(_ event: CGEvent) -> Bool {
+        let code = CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode))
+        if event.type == .keyUp { return consumedResultKeys.remove(code) != nil }
+        guard event.type == .keyDown else { return false }
+        if event.getIntegerValueField(.keyboardEventAutorepeat) != 0 {
+            if consumedResultKeys.contains(code) { return true }
+            resultInteraction &+= 1
+            return false
+        }
+        consumedResultKeys.remove(code)
+        resultInteraction &+= 1
+        guard event.flags.intersection(ResultWriteAction.relevantCGModifiers) == ResultWriteAction.cgModifiers,
+              !hostShortcutPanel.panelIsKey, !IsSecureEventInputEnabled(),
+              let app = NSWorkspace.shared.frontmostApplication,
+              app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return false }
+        let pid = event.getIntegerValueField(.eventTargetUnixProcessID)
+        guard pid == 0 || pid == Int64(app.processIdentifier),
+              let key = HostShortcutInputSource.characterInCurrentLayout(code,
+                keyboardType: UInt32(clamping: event.getIntegerValueField(.keyboardEventKeyboardType))),
+              let action = ResultWriteAction(rawValue: key) else { return false }
+        let interaction = resultInteraction
+        let source = HostShortcutInputSource.currentID
+        let valid = { [weak self] in
+            self?.resultInteraction == interaction && HostShortcutInputSource.currentID == source &&
+                NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
+        }
+        if hostShortcutPanel.isShowingWritingPanel {
+            guard hostShortcutPanel.routeHostResult(action, in: app, isEventValid: valid) else { return false }
+        } else if LiveProofreadController.shared.hasOpenSuggestionCard {
+            guard LiveProofreadController.shared.routeResultKey(action, in: app, isEventValid: valid) else { return false }
+        } else {
+            guard (NSApp.delegate as? AppDelegate)?.routeHostResult(action, in: app, isEventValid: valid) == true else { return false }
+        }
+        consumedResultKeys.insert(code)
+        buffer = ""
+        slashBuf = ""
+        return true
+    }
     #endif
 
     /// 正文命令统一交给 AX，键盘 tap 处理显式快捷键、菜单和关键词。
     fileprivate func handle(_ event: CGEvent, proxy: CGEventTapProxy? = nil) -> Unmanaged<CGEvent>? {
         #if NC_APP
-        switch event.type {
-        case .keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown:
-            MainActor.assumeIsolated { LiveProofreadController.shared.noteHostInteraction() }
-        default: break
-        }
         if event.type == .null {
             guard event.getIntegerValueField(.eventSourceUserData) == Self.timeoutTag else {
                 return Unmanaged.passUnretained(event)
@@ -950,13 +1002,20 @@ final class KeywordListener {
             return Unmanaged.passUnretained(event)
         }
         if routeHostShortcut(event, proxy: proxy) { return nil }
+        if MainActor.assumeIsolated({ routeResultShortcut(event) }) { return nil }
+        switch event.type {
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            resultInteraction &+= 1
+            fallthrough
+        case .keyDown:
+            MainActor.assumeIsolated { LiveProofreadController.shared.noteHostInteraction() }
+        default: break
+        }
         #endif
         guard event.type == .keyDown else { return Unmanaged.passUnretained(event) }
         #if NC_APP
-        if MainActor.assumeIsolated({ !hostShortcutPanel.panelIsKey && LiveProofreadController.shared.routeKey(event) }) {
-            buffer = ""
-            slashBuf = ""
-            return nil
+        MainActor.assumeIsolated {
+            if !hostShortcutPanel.panelIsKey { LiveProofreadController.shared.routeKey(event) }
         }
         #endif
         let flags = event.flags
@@ -1106,8 +1165,12 @@ private static func executeGlobalSlash(_ cmd: SlashCommand, target: NotesBridge.
         let context = NotesBridge.shared.readContextAroundCursor()
         engine.setContext(context?.text ?? "", source: context?.source ?? "", noteID: target.noteID)
         engine.autoInsertNext = true
+        let writeTarget = NSWorkspace.shared.frontmostApplication.flatMap {
+            SelectionScope.allowsResultWrite(in: $0) ? InstructionInsertionTarget.capture(in: $0, notesSelection: target) : nil
+        }
+        engine.nextWriteTarget = writeTarget
         delegate.revealPanel(captureContext: false)
-        engine.run(prompt: instruction.prompt(for: engine.noteContext), writebackTarget: target)
+        engine.run(prompt: instruction.prompt(for: engine.noteContext), writebackTarget: target, resultTarget: writeTarget)
         #endif
     case .insertTemplate:
         break // 模板已在删除命令之前绑定原始目标并执行。
@@ -1128,9 +1191,11 @@ private static func executeGlobalSlash(_ cmd: SlashCommand, target: NotesBridge.
     case .insertOutput:
         #if NC_APP
         guard let engine = (NSApp.delegate as? AppDelegate)?.engine else { return }
-        guard !engine.output.isEmpty else { return }
-        engine.lastError = NotesBridge.shared.replaceSelection(in: target, with: engine.output,
-                                                               html: MarkdownDocument.html(engine.output))
+        guard let app = NSWorkspace.shared.frontmostApplication, SelectionScope.allowsResultWrite(in: app),
+              let source = InstructionInsertionTarget.capture(in: app, notesSelection: target) else {
+            engine.lastError = L10n.text(ResultWriteAction.unavailable); return
+        }
+        engine.insertOutput(at: source)
         #endif
     case .saveAsNote:
         #if NC_APP
@@ -1142,6 +1207,9 @@ private static func executeGlobalSlash(_ cmd: SlashCommand, target: NotesBridge.
         guard let delegate = NSApp.delegate as? AppDelegate else { return }
         let context = NotesBridge.shared.readContextAroundCursor()
         delegate.engine.setContext(context?.text ?? "", source: context?.source ?? "", noteID: target.noteID)
+        delegate.engine.nextWriteTarget = NSWorkspace.shared.frontmostApplication.flatMap {
+            SelectionScope.allowsResultWrite(in: $0) ? InstructionInsertionTarget.capture(in: $0, notesSelection: target) : nil
+        }
         delegate.revealPanel(captureContext: false)
         #endif
     }

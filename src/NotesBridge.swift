@@ -55,6 +55,7 @@ final class NotesBridge {
     }
 
     var isTrusted: Bool { trustChecker() }
+    var hasInjectedWriteback: Bool { snapshotReader != nil && replacementWriter != nil }
 
     var accessIssue: NotesAccessIssue? { isTrusted ? identityIssue : .accessibilityRequired }
 
@@ -318,14 +319,14 @@ final class NotesBridge {
         func matches(_ other: SelectionSnapshot) -> Bool {
             !noteID.isEmpty && noteID == other.noteID && CFEqual(element, other.element)
                 && range.location == other.range.location && range.length == other.range.length
-                && text == other.text && documentText == other.documentText
+                && text.utf16.elementsEqual(other.text.utf16) && documentText.utf16.elementsEqual(other.documentText.utf16)
         }
     }
 
     struct InstructionCaret {
         fileprivate let application: NSRunningApplication
-        fileprivate let window: AXUIElement
-        fileprivate let snapshot: SelectionSnapshot
+        let window: AXUIElement
+        let snapshot: SelectionSnapshot
     }
 
     @MainActor
@@ -336,10 +337,10 @@ final class NotesBridge {
         guard let window = AXText.element(application, kAXFocusedWindowAttribute),
               let editor = AXText.element(application, kAXFocusedUIElementAttribute),
               instructionEditorIsCurrent(editor, in: window, application: application, app: app),
-              let range = AXText.range(of: editor), range.length == 0, range.location >= 0,
+              let range = AXText.range(of: editor),
               let snapshot = readTextSnapshot(), CFEqual(snapshot.element, editor),
-              snapshot.range.length == 0, snapshot.range.location == range.location,
-              InstructionInsertionTarget.isCaret(range, in: snapshot.documentText as NSString),
+              snapshot.range.length == range.length, snapshot.range.location == range.location,
+              ResultWriteAction.insert.range(at: range, in: snapshot.documentText) != nil,
               instructionEditorIsCurrent(editor, in: window, application: application, app: app) else { return nil }
         return InstructionCaret(application: app, window: window, snapshot: snapshot)
     }
@@ -355,25 +356,23 @@ final class NotesBridge {
               AXText.attribute(editor, kAXEnabledAttribute) as? Bool != false,
               AXText.attribute(editor, "AXEditable") as? Bool != false,
               (AXText.attribute(editor, kAXSelectedTextRangesAttribute) as? [Any])?.count ?? 0 <= 1,
-              !AXText.isProtected(editor), !AXText.isComposing(editor) else { return false }
+              !AXText.isPrivateForWriting(editor), AXText.hasCommittedWritingInput(editor) else { return false }
         // Notes can expose an editor that accepts Paste without exposing a value setter.
         return AXText.isSettable(editor, kAXSelectedTextRangeAttribute)
     }
 
     @MainActor
-    func insertInstruction(_ text: String, into target: InstructionCaret,
-                           isValid: @escaping () -> Bool) async -> String? {
+    func writeInstruction(_ text: String, action: ResultWriteAction, anchor: CFRange?, html: String?,
+                          into target: InstructionCaret, isValid: () -> Bool) async -> String? {
         let stale = L10n.text("Writing was canceled because the original note, cursor, or text changed.")
-        let unverified = L10n.text("Couldn’t verify the final text. Check the original field.")
         let original = target.snapshot
         let editor = original.element
         let app = target.application
-        guard !text.isEmpty, await InstructionInsertionTarget.restoreHost(app, isValid: isValid) else { return stale }
+        guard let span = action.range(at: original.range, explicitAnchor: anchor, in: original.documentText),
+              let pasted = Self.expectedPastedText(text, html: html),
+              await InstructionInsertionTarget.restoreHost(app, isValid: isValid) else { return stale }
         let application = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(application, 0.2)
-
-        // Notes can become frontmost before its editor regains keyboard focus.
-        // Wait for an absent focus only, and never switch windows or editors.
         for _ in 0..<12 {
             guard isValid(), !Task.isCancelled, !IsSecureEventInputEnabled(),
                   NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier,
@@ -388,50 +387,41 @@ final class NotesBridge {
             guard focus == .noValue || (focus == .success && value == nil) else { return stale }
             try? await Task.sleep(nanoseconds: 25_000_000)
         }
-
         func editorIsCurrent() -> Bool {
-            instructionEditorIsCurrent(editor, in: target.window, application: application, app: app)
+            isValid() && instructionEditorIsCurrent(editor, in: target.window, application: application, app: app)
         }
-        func isReady() -> Bool {
-            guard !Task.isCancelled, isValid(), editorIsCurrent(), let live = readTextSnapshot(),
-                  original.matches(live), original.documentText.utf16.elementsEqual(live.documentText.utf16) else { return false }
-            // The note identity read may yield to Notes. Check the editor and caret again.
-            guard isValid(), editorIsCurrent(), let caret = AXText.range(of: editor),
-                  caret.location == original.range.location, caret.length == 0,
-                  let value = AXText.attribute(editor, kAXValueAttribute) as? String else { return false }
-            return value.utf16.elementsEqual(original.documentText.utf16)
+        let range = NSRange(location: span.location, length: span.length)
+        let expected = (original.documentText as NSString).replacingCharacters(in: range, with: pasted)
+        if expected.utf16.elementsEqual(original.documentText.utf16) {
+            if html != nil { return L10n.text("The text is unchanged. Copy the result to apply formatting separately.") }
+            return isCurrent(original) && editorIsCurrent() ? nil : stale
         }
-
-        let expected = (original.documentText as NSString).replacingCharacters(
-            in: NSRange(location: original.range.location, length: 0), with: text)
-        func verify() async -> String? {
-            for attempt in 0..<20 {
-                guard isValid(), editorIsCurrent(),
-                      let value = AXText.attribute(editor, kAXValueAttribute) as? String else { return unverified }
-                if value.utf16.elementsEqual(expected.utf16) {
-                    guard let live = readTextSnapshot(), live.noteID == original.noteID,
-                          CFEqual(live.element, editor), editorIsCurrent(),
-                          live.documentText.utf16.elementsEqual(expected.utf16) else { return unverified }
-                    return nil
+        return await InputFieldBridge.writeVerified(text, html: html, into: app, original: original.range,
+            target: span, element: editor, isReady: { targetRange in
+                guard editorIsCurrent(), let current = readTextSnapshot(), original.noteID == current.noteID,
+                      CFEqual(current.element, editor), current.range.location == targetRange.location,
+                      current.range.length == targetRange.length,
+                      current.documentText.utf16.elementsEqual(original.documentText.utf16),
+                      editorIsCurrent(), let range = AXText.range(of: editor),
+                      range.location == targetRange.location, range.length == targetRange.length else { return false }
+                return AXText.attribute(editor, kAXValueAttribute).flatMap { $0 as? String }?
+                    .utf16.elementsEqual(original.documentText.utf16) == true && isValid()
+            }, readBack: {
+                guard editorIsCurrent(), let current = readTextSnapshot(), current.noteID == original.noteID,
+                      CFEqual(current.element, editor), editorIsCurrent() else { return .changed }
+                let inserted = NSRange(location: span.location, length: pasted.utf16.count)
+                if InputFieldBridge.matchesWrite(current.documentText, expected: expected, inserted: inserted, pasted: true) {
+                    return .verified
                 }
-                guard value.utf16.elementsEqual(original.documentText.utf16),
-                      attempt < 19, !Task.isCancelled else { return unverified }
-                try? await Task.sleep(nanoseconds: 30_000_000)
-            }
-            return unverified
-        }
+                return current.documentText.utf16.elementsEqual(original.documentText.utf16) ? .pending : .changed
+            })
+    }
 
-        guard isReady() else { return stale }
-        if AXText.isSettable(editor, kAXSelectedTextAttribute) {
-            guard isReady() else { return stale }
-            let status = AXUIElementSetAttributeValue(editor, kAXSelectedTextAttribute as CFString, text as CFString)
-            if status == .success { return await verify() }
-            // An ambiguous failure might already have modified the editor. Never paste again in that case.
-            guard status == .attributeUnsupported || status == .illegalArgument || status == .notImplemented else {
-                return unverified
-            }
-        }
-        return await InputFieldBridge.pasteText(text, into: app, isReady: isReady, verify: verify)
+    private static func expectedPastedText(_ text: String, html: String?) -> String? {
+        guard let html else { return text }
+        guard let rtf = richPasteboardData(html)?.rtf,
+              let rendered = NSAttributedString(rtf: rtf, documentAttributes: nil) else { return nil }
+        return rendered.string
     }
 
     private func selectedNotesRange() -> (AXUIElement, CFRange)? {
@@ -849,6 +839,35 @@ final class NotesBridge {
             }
             pb.writeObjects(items)
         }
+    }
+
+    func prepareVerifiedPasteboard(text: String, html: String?, pasteboard pb: NSPasteboard) -> (() -> Void)? {
+        let version = pb.changeCount
+        var saved: [[(NSPasteboard.PasteboardType, Data)]] = []
+        for item in pb.pasteboardItems ?? [] {
+            var values: [(NSPasteboard.PasteboardType, Data)] = []
+            for type in item.types {
+                guard let data = item.data(forType: type) else { return nil }
+                values.append((type, data))
+            }
+            saved.append(values)
+        }
+        func restoreItems() {
+            pb.clearContents()
+            let original = saved.map { values in
+                let item = NSPasteboardItem()
+                for (type, data) in values { item.setData(data, forType: type) }
+                return item
+            }
+            if !original.isEmpty { pb.writeObjects(original) }
+        }
+        let prepared = Self.pasteboardItem(text: text, html: html)
+        if html != nil && prepared.data(forType: .rtf) == nil { return nil }
+        guard pb.changeCount == version else { return nil }
+        pb.clearContents()
+        guard pb.writeObjects([prepared]) else { restoreItems(); return nil }
+        let owned = pb.changeCount
+        return { if pb.changeCount == owned { restoreItems() } }
     }
 
     /// 显式插入也绑定点击时的 Notes 光标，等待焦点归还时再次校验。

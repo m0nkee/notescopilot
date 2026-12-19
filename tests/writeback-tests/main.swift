@@ -51,6 +51,59 @@ DispatchQueue.global().asyncAfter(deadline: .now() + 20) {
 }
 
 Task { @MainActor in
+    let hostText = "左😀原右"
+    let selectedText = CFRange(location: 1, length: 3)
+    func edit(_ action: ResultWriteAction, origin: CFRange, anchor: CFRange? = nil) -> String? {
+        guard let range = action.range(at: origin, explicitAnchor: anchor, in: hostText) else { return nil }
+        return (hostText as NSString).replacingCharacters(in: NSRange(location: range.location, length: range.length), with: "新")
+    }
+    check(edit(.insert, origin: selectedText) == "左😀原新右", "I retains the original selection and writes immediately after it")
+    check(edit(.replace, origin: selectedText) == "左新右", "R replaces exactly the confirmed UTF-16 selection")
+    let origin = CFRange(location: 0, length: 0)
+    check(edit(.insert, origin: origin, anchor: selectedText) == "新左😀原右", "I uses the original caret even with a separate suggestion anchor")
+    check(edit(.replace, origin: origin, anchor: selectedText) == "左新右", "R uses the specific suggestion anchor")
+    check(edit(.replace, origin: origin) == nil, "a caret by itself never provides a replacement target")
+    check(edit(.insert, origin: CFRange(location: 2, length: 0)) == nil,
+          "an offset inside an emoji cannot authorize a write")
+    check(edit(.replace, origin: CFRange(location: 1, length: Int.max)) == nil, "invalid ranges cannot overflow")
+
+    let chord = ResultWriteAction.eventModifiers
+    func shortcut(_ text: String, _ modifiers: NSEvent.ModifierFlags, repeated: Bool = false,
+                  composing: Bool = false) -> ResultWriteAction? {
+        ResultWriteAction.shortcut(text, modifiers: modifiers, repeatKey: repeated, hasMarkedText: composing)
+    }
+    check(shortcut("I", chord) == .insert && shortcut("R", chord) == .replace, "exact modified I/R resolve to the shared intents")
+    check(shortcut("i", []) == nil && shortcut("\t", chord) == nil && shortcut("\u{1b}", chord) == nil,
+          "ordinary characters, Tab and Escape never become modified result actions")
+    check(shortcut("r", [.command]) == nil && shortcut("i", [.command, .option]) == nil &&
+          shortcut("r", chord.union(.option)) == nil, "native reload and inspector shortcuts keep their modifiers")
+    check(shortcut("i", chord, repeated: true) == nil && shortcut("r", chord, composing: true) == nil,
+          "autorepeat and marked text never generate a write intent")
+    check(ResultWriteClaim.begin() && !ResultWriteClaim.begin(), "overlapping result writes cannot acquire two claims")
+    ResultWriteClaim.end()
+    check(ResultWriteClaim.begin(), "completion releases the result write claim")
+    ResultWriteClaim.end()
+
+    let localBoard = NSPasteboard(name: .init("local.notescopilot.verified-writeback." + UUID().uuidString))
+    let savedItem = NSPasteboardItem()
+    savedItem.setString("old", forType: .string)
+    savedItem.setData(Data([0x16, 0x21]), forType: .init("local.notescopilot.fixture"))
+    let secondItem = NSPasteboardItem()
+    secondItem.setString("second", forType: .string)
+    localBoard.writeObjects([savedItem, secondItem])
+    let restoreBoard = NotesBridge.shared.prepareVerifiedPasteboard(text: "draft", html: nil, pasteboard: localBoard)
+    check(restoreBoard != nil && localBoard.string(forType: .string) == "draft", "paste prepares only the isolated board")
+    restoreBoard?()
+    let restoredItems = localBoard.pasteboardItems
+    check(restoredItems?.count == 2 && restoredItems?.first?.data(forType: .init("local.notescopilot.fixture")) == Data([0x16, 0x21])
+          && restoredItems?.last?.string(forType: .string) == "second", "restoration preserves all items and their additional representations")
+    let superseded = NotesBridge.shared.prepareVerifiedPasteboard(text: "draft", html: nil, pasteboard: localBoard)
+    localBoard.clearContents()
+    localBoard.setString("new copy", forType: .string)
+    superseded?()
+    check(localBoard.string(forType: .string) == "new copy", "a new clipboard owner is never overwritten during restoration")
+    localBoard.releaseGlobally()
+
     let placeholder = "Describe what you want to do next, or type a new message."
     let result = "续写🙂"
     let start = CFRange(location: 0, length: 0)

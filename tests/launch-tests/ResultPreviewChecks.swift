@@ -139,14 +139,21 @@ extension LaunchTests {
         await request.task?.value
         check(calls.last?.prompt == followUp.prompt && calls.last?.history == followUp.history && panel.result == markdown
               && previewText().contains("会议速记"), "regeneration reuses the same prompt and renders the fresh answer")
-        for append in [false, true] {
-            if append { await startSelection() }
+        for letter in ["r", "i", "a"] {
+            if letter != "r" { await startSelection() }
             try editDraft()
-            check(key(append ? "a" : "r") && written == edited && writtenHTML == MarkdownDocument.selectionHTML(edited)
+            let append = letter != "r"
+            check(key(letter) && written == edited && writtenHTML == MarkdownDocument.selectionHTML(edited)
                   && writtenRange?.location == (append ? selection.utf16.count : 0)
                   && writtenRange?.length == (append ? 0 : selection.utf16.count),
-                  "the Notes bridge receives the edited source, rich text and bound range, append=\(append)")
+                  "the Notes bridge receives the edited source, rich text and bound range for \(letter)")
         }
+        await startSelection()
+        try editDraft()
+        check(key("f"), "a follow-up has an earlier result")
+        panel.customInstruction = "Unsent follow-up instruction"
+        check(window.performResultKey?(.insert) == true && written == edited && writtenRange?.length == 0,
+              "the modified action while composing a follow-up writes the confirmed draft, never its unsent instruction")
 
         panel.openStandaloneInstruction()
         panel.customInstruction = "拟一份安排"

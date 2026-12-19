@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import AppKit
+import Carbon.HIToolbox
 
 // MARK: - 配置（全部可自配置：Base URL / API Key / 模型 / 系统提示词 / 参数）
 
@@ -486,6 +487,9 @@ final class ChatEngine: ObservableObject {
     }
     @Published var pendingTarget: NotesBridge.SelectionSnapshot?
     @Published private(set) var pendingReviewID: UUID?
+    @Published private(set) var outputWriteTarget: InstructionInsertionTarget?
+    @Published private(set) var writingOutput = false
+    var nextWriteTarget: InstructionInsertionTarget?
     /// 覆盖等待 Notes 激活及模板等副作用；停止或开始新工作后，旧代操作必须失效。
     @Published private(set) var operationGeneration = UUID()
 
@@ -505,6 +509,7 @@ final class ChatEngine: ObservableObject {
         let noteID: String?
         let images: [ImageAttachment]
         let target: NotesBridge.SelectionSnapshot?
+        let resultTarget: InstructionInsertionTarget?
         let review: Bool
         let profileIdentity: String
     }
@@ -600,9 +605,57 @@ final class ChatEngine: ObservableObject {
     }
 
     func dismissReview() {
+        if pendingReviewID != nil { outputWriteTarget = nil }
         pendingReviewID = nil
         pendingResult = ""
         pendingTarget = nil
+    }
+
+    var resultToWrite: String { pendingResult.isEmpty ? output : pendingResult }
+    var canInsertOutput: Bool {
+        guard !busy, !writingOutput, !resultToWrite.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let target = outputWriteTarget else { return false }
+        return SelectionScope.allowsResultWrite(in: target.application)
+    }
+
+    @discardableResult
+    func performResultKey(_ action: ResultWriteAction, isEventValid: @escaping () -> Bool = { true }) -> Bool {
+        guard canInsertOutput, let target = outputWriteTarget, !IsSecureEventInputEnabled() else { return false }
+        if action == .replace && !target.canReplace {
+            lastError = L10n.text(ResultWriteAction.selectFirst)
+            return true
+        }
+        writeOutput(action, target: target, isEventValid: isEventValid)
+        return true
+    }
+
+    func insertOutput(at target: InstructionInsertionTarget) {
+        guard responseState == .completed, !busy, !writingOutput else { return }
+        writeOutput(.insert, target: target)
+    }
+
+    private func writeOutput(_ action: ResultWriteAction, target: InstructionInsertionTarget,
+                             isEventValid: @escaping () -> Bool = { true }) {
+        let generation = operationGeneration
+        let text = resultToWrite
+        let reviewID = pendingReviewID
+        let html = target.application.bundleIdentifier == NotesBridge.notesBundleID ? MarkdownDocument.selectionHTML(text) : nil
+        writingOutput = true
+        Task { @MainActor in
+            defer { writingOutput = false }
+            let error = await target.write(action, text: text, html: html) {
+                self.operationGeneration == generation && self.pendingReviewID == reviewID &&
+                    self.resultToWrite.utf16.elementsEqual(text.utf16) &&
+                    SelectionScope.allowsResultWrite(in: target.application) && isEventValid()
+            }
+            guard operationGeneration == generation, pendingReviewID == reviewID else { return }
+            lastError = error
+            outputWriteTarget = nil
+            if error == nil {
+                nextWriteTarget = nil
+                dismissReview()
+            }
+        }
     }
 
     private func persistSession() {
@@ -644,6 +697,7 @@ final class ChatEngine: ObservableObject {
     /// 新会话保留当前笔记上下文；换来源时由 setContext 自动调用。
     func beginSession(clearSubmittedPrompt: Bool = true) {
         stop()
+        outputWriteTarget = nil
         if clearSubmittedPrompt { submittedPrompt = "" }
         history = []
         output = ""
@@ -714,7 +768,8 @@ final class ChatEngine: ObservableObject {
         contextNoteID = previous.noteID
         images = previous.images
         autoInsertNext = previous.review
-        start(prompt: previous.prompt, writebackTarget: previous.target, continuationPrefix: prefix)
+        start(prompt: previous.prompt, writebackTarget: previous.target,
+              resultTarget: previous.resultTarget, continuationPrefix: prefix)
     }
 
     /// 组装 messages（独立出来便于测试）：system + 历史 + 多模态 user
@@ -737,16 +792,20 @@ final class ChatEngine: ObservableObject {
         return msgs
     }
 
-    func run(prompt raw: String, writebackTarget: NotesBridge.SelectionSnapshot? = nil) {
-        start(prompt: raw, writebackTarget: writebackTarget, continuationPrefix: "")
+    func run(prompt raw: String, writebackTarget: NotesBridge.SelectionSnapshot? = nil,
+             resultTarget: InstructionInsertionTarget? = nil) {
+        start(prompt: raw, writebackTarget: writebackTarget,
+              resultTarget: resultTarget ?? nextWriteTarget, continuationPrefix: "")
     }
 
-    private func start(prompt raw: String, writebackTarget: NotesBridge.SelectionSnapshot?, continuationPrefix: String) {
+    private func start(prompt raw: String, writebackTarget: NotesBridge.SelectionSnapshot?,
+                       resultTarget: InstructionInsertionTarget?, continuationPrefix: String) {
         let prompt = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return }
         submittedPrompt = prompt
         let reviewOnCompletion = autoInsertNext
         stop()
+        outputWriteTarget = nil
         let configuration: AIRequestConfiguration
         do { configuration = try AIRequestConfiguration.current() }
         catch { lastError = error.localizedDescription; responseState = .invalidConfiguration; return }
@@ -777,7 +836,7 @@ final class ChatEngine: ObservableObject {
         var userForHistory = user
         if !images.isEmpty { userForHistory += "\n[本轮附带 \(images.count) 张图片]" }
         lastRequest = LastRequest(prompt: prompt, context: noteContext, source: contextSource,
-            noteID: contextNoteID, images: images, target: writebackTarget, review: reviewOnCompletion,
+            noteID: contextNoteID, images: images, target: writebackTarget, resultTarget: resultTarget, review: reviewOnCompletion,
             profileIdentity: configuration.profileIdentity)
         let requestHistory = history
         let requestContinuous = continuous
@@ -820,6 +879,7 @@ final class ChatEngine: ObservableObject {
             }
             // 不完整结果保留附件供重试，不能进入正式历史或写回 review。
             if completed {
+                self.outputWriteTarget = resultTarget
                 let sentImageIDs = Set(images.map(\.id))
                 self.images.removeAll { sentImageIDs.contains($0.id) }
                 if requestContinuous && self.continuous {

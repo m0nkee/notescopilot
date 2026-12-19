@@ -823,3 +823,12 @@
 "Qwen3.5 9B · verified offline process" = "Qwen3.5 9B · 已核验的离线进程";
 "Qwen review is unavailable. Fast checks remain available." = "Qwen 复核不可用，快检仍可使用。";
 "Qwen review was unloaded" = "已卸载 Qwen 复核";
+"Select the text you want to replace, then reopen the writing tool." = "请先选中要替换的文字，再重新打开写作工具。";
+"Writing is unavailable in this field. You can still copy the result." = "此字段无法核验写入。你仍可复制结果。";
+"This field accepts a single line. Copy the result to edit it first." = "此字段只接受单行文字。请先复制结果，再编辑。";
+"The clipboard changed or could not be preserved. Try again." = "剪贴板已变化或无法完整保存，请重试。";
+"The text is unchanged. Copy the result to apply formatting separately." = "文字内容相同。请复制结果，以便单独应用格式。";
+"Insertion verified. Use Undo in the original app." = "已核验插入。可在原应用中撤销。";
+"Another write is in progress." = "另一项写入正在进行。";
+"Review the AI result before writing" = "请先预览 AI 结果，再写入";
+"Press M twice to open tools. I inserts after the selection, R replaces it, and A also inserts." = "双按 M 打开工具。I 插入选区末尾，R 替换选区，A 也可插入。";

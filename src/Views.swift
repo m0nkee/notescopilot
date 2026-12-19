@@ -303,7 +303,6 @@ struct PanelView: View {
     @State private var showHistory = false
     @State private var showRawOutput = false
     @State private var followOutput = true
-    @State private var writingReview = false
 
     var body: some View {
         VStack(spacing: 12) {
@@ -612,14 +611,12 @@ struct PanelView: View {
 
     // MARK: AI 结果 review 横幅（斜杠命令完成后确认再写回，防误写）
 
-    private var reviewHasSelection: Bool { (engine.pendingTarget?.range.length ?? 0) > 0 }
-
     private var reviewBanner: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: "wand.and.stars")
                     .foregroundStyle(.purple)
-                Text(L10n.text("Review the AI result before writing it to Notes"))
+                Text(L10n.text("Review the AI result before writing"))
                     .font(.system(size: 12, weight: .medium))
                 Spacer()
                 Button {
@@ -632,28 +629,8 @@ struct PanelView: View {
                 .help(L10n.text("Discard Result"))
             }
             HStack(spacing: 8) {
-                Button {
-                    guard let target = engine.pendingTarget, let reviewID = engine.pendingReviewID else { return }
-                    let result = engine.pendingResult
-                    writingReview = true
-                    NotesBridge.shared.writeWhenNotesActive(in: target, text: result, html: MarkdownDocument.html(result),
-                                                           isOperationValid: { engine.pendingReviewID == reviewID }) { error in
-                        writingReview = false
-                        guard engine.pendingReviewID == reviewID else { return }
-                        if let error {
-                            engine.lastError = error
-                        } else if engine.pendingResult == result,
-                                  engine.pendingTarget?.matches(target) == true {
-                            engine.dismissReview()
-                        }
-                    }
-                } label: {
-                    Label(reviewHasSelection ? L10n.text("Replace Selection") : L10n.text("Insert at Cursor"),
-                          systemImage: reviewHasSelection ? "arrow.triangle.2.circlepath" : "square.and.arrow.down.on.square")
-                        .labelStyle(.titleAndIcon)
-                }
-                .controlSize(.small)
-                .disabled(engine.pendingTarget == nil || writingReview)
+                resultWriteButton(.insert)
+                resultWriteButton(.replace)
                 Button {
                     let pb = NSPasteboard.general
                     pb.clearContents()
@@ -675,6 +652,18 @@ struct PanelView: View {
                     .strokeBorder(Color.purple.opacity(0.25), lineWidth: 1))
         )
         .transition(.move(edge: .top).combined(with: .opacity))
+    }
+
+    private func resultWriteButton(_ intent: ResultWriteAction) -> some View {
+        Button {
+            engine.performResultKey(intent)
+        } label: {
+            Text(verbatim: "\(intent.title)  \(intent.rawValue.uppercased()) / \(intent.hint)")
+        }
+        .help(intent == .replace && engine.outputWriteTarget?.canReplace == false
+              ? L10n.text(ResultWriteAction.selectFirst) : intent.labeledHint)
+        .controlSize(.small)
+        .disabled(!engine.canInsertOutput)
     }
 
     // MARK: 输出区
@@ -729,17 +718,10 @@ struct PanelView: View {
     private var footerBar: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
-                Button {
-                    let generation = engine.operationGeneration
-                    NotesBridge.shared.insertIntoNotes(engine.output, html: MarkdownDocument.html(engine.output),
-                                                       isOperationValid: { engine.operationGeneration == generation }) { error in
-                        guard engine.operationGeneration == generation else { return }
-                        engine.lastError = error
-                    }
-                } label: {
-                    Label(L10n.text("Insert into Notes"), systemImage: "square.and.arrow.down.on.square")
+                if engine.pendingResult.isEmpty {
+                    resultWriteButton(.insert)
+                    resultWriteButton(.replace)
                 }
-                .disabled(engine.output.isEmpty || engine.busy)
                 Button(L10n.text("Copy")) {
                     let pb = NSPasteboard.general
                     pb.clearContents()
@@ -813,12 +795,7 @@ struct PanelView: View {
         case .newSession:
             engine.beginSession()
         case .insertOutput:
-            let generation = engine.operationGeneration
-            NotesBridge.shared.insertIntoNotes(engine.output, html: MarkdownDocument.html(engine.output),
-                                               isOperationValid: { engine.operationGeneration == generation }) { error in
-                guard engine.operationGeneration == generation else { return }
-                engine.lastError = error
-            }
+            if !engine.performResultKey(.insert) { engine.lastError = L10n.text(ResultWriteAction.unavailable) }
         case .saveAsNote:
             if let err = NotesBridge.shared.createNewNote(engine.output, html: MarkdownDocument.html(engine.output)) {
                 engine.lastError = err

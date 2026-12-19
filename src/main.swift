@@ -57,16 +57,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             MainActor.assumeIsolated { self?.engine.lastError = note.object as? String }
         }
 
-        // 全局斜杠命令：AI 完成后自动把结果写回 Notes 光标处
-        NotificationCenter.default.addObserver(
-            forName: .init("nc.autoInsert"), object: nil, queue: .main
-        ) { [weak self] note in
-            guard let text = note.object as? String, !text.isEmpty else { return }
-            NotesBridge.shared.insertIntoNotes(text) { error in
-                MainActor.assumeIsolated { self?.engine.lastError = error }
-            }
-        }
-
         // Full-text indexing runs off the main thread; errors remain visible and retryable.
         NotificationCenter.default.addObserver(
             forName: .init("nc.storeDidReindex"), object: nil, queue: .main
@@ -319,7 +309,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func checkLocalSelection() {
         if let app = menuTarget, let text = ProofreadManual.selection(in: app) {
-            SelectionAIPanel.shared.openLocalProofreading(text, scope: app.bundleIdentifier ?? "manual", deep: false)
+            SelectionAIPanel.shared.openLocalProofreading(text, scope: app.bundleIdentifier ?? "manual", deep: false,
+                                                        target: ProofreadManual.writeTarget(in: app, matching: text))
         } else {
             let alert = NSAlert()
             alert.messageText = "请在普通正文中选择 1 至 160 个字符"
@@ -485,7 +476,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func buildPanel() {
         let height = min(760, max(640, (NSScreen.main?.visibleFrame.height ?? 810) - 50))
-        let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 560, height: height),
+        let p = SelectionKeyPanel(contentRect: NSRect(x: 0, y: 0, width: 560, height: height),
                         styleMask: [.titled, .closable, .miniaturizable, .resizable],
                         backing: .buffered, defer: false)
         p.title = "NotesCopilot"
@@ -496,12 +487,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         p.contentMinSize = NSSize(width: 520, height: 640)
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         p.contentViewController = NSHostingController(rootView: PanelView(engine: engine))
+        p.acceptsKeyboard = true
+        p.performResultKey = { [weak self] action in self?.engine.performResultKey(action) == true }
+        p.performToolKey = { [weak self] key in
+            guard let action = key == "a" ? .insert : ResultWriteAction(rawValue: key) else { return false }
+            return self?.engine.performResultKey(action) == true
+        }
         p.center()
         panel = p
     }
 
     @objc func showPanel() {
-        revealPanel(captureContext: false)
+        revealPanel()
     }
 
     @objc func togglePanel() {
@@ -522,12 +519,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let target = NotesBridge.shared.readNotesSnapshot()
             let context = target.flatMap { NotesBridge.context(in: $0) }
             let fromThisApp = NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier
+            if !fromThisApp, let app = NSWorkspace.shared.frontmostApplication {
+                engine.nextWriteTarget = SelectionScope.allowsResultWrite(in: app)
+                    ? InstructionInsertionTarget.capture(in: app, notesSelection: target) : nil
+            }
             if target != nil || !fromThisApp {
                 engine.setContext(context?.text ?? "", source: context?.source ?? "", noteID: target?.noteID)
             }
         }
         present(panel)
         recordStartupState("呼出面板")
+    }
+
+    func routeHostResult(_ action: ResultWriteAction, in app: NSRunningApplication,
+                         isEventValid: @escaping () -> Bool) -> Bool {
+        guard panel?.isVisible == true, panel?.isKeyWindow != true, engine.canInsertOutput,
+              let target = engine.outputWriteTarget, target.application.processIdentifier == app.processIdentifier,
+              target.canRouteHostShortcut() else { return false }
+        let generation = engine.operationGeneration
+        Task { @MainActor in
+            guard self.engine.operationGeneration == generation, isEventValid() else { return }
+            self.engine.performResultKey(action, isEventValid: isEventValid)
+        }
+        return true
     }
 
     // MARK: 设置窗口
@@ -636,6 +650,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func openPanelWithNote(_ sender: Any?) {
         guard let context = sender as? NoteAIContext, context.content.isComplete else { return }
         engine.setContext(context.content.markdown, source: "笔记库 · \(context.note.title)", noteID: context.note.uuid)
+        engine.nextWriteTarget = nil
         engine.lastError = context.content.warning
         revealPanel(captureContext: false)
     }
