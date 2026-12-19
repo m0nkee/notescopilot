@@ -4,6 +4,7 @@ import Carbon
 struct ChromeFieldDesktopMessage: Codable {
     let type: String
     let id: String
+    var lease: UUID? = nil
     var text: String? = nil
     var selected: Bool? = nil
     var mode: String? = nil
@@ -28,17 +29,20 @@ final class ChromeFieldDesktopSession {
     private let open: ChromeFieldDesktopMessage
     private let chrome: NSRunningApplication?
     private let harness: Harness?
+    private let ownsLease: () -> Bool
     private let panel: SelectionAIPanel
     private var phase = Phase.offer
     private var timer: Task<Void, Never>?
     private var observer: NSObjectProtocol?
 
     private init(_ open: ChromeFieldDesktopMessage, channel: ChromeFieldChannel,
-                 engine: LocalProofreader, chrome: NSRunningApplication?, harness: Harness?) {
+                 engine: LocalProofreader, chrome: NSRunningApplication?, harness: Harness?,
+                 ownsLease: @escaping () -> Bool) {
         self.open = open
         self.channel = channel
         self.chrome = chrome
         self.harness = harness
+        self.ownsLease = ownsLease
         let completion: SelectionAIRequest.Completion = harness?.completion ?? { _, text in
             try await ChromeFieldNativeHost.desktopResult(text, engine: engine)
         }
@@ -47,7 +51,7 @@ final class ChromeFieldDesktopSession {
     }
 
     static func run(_ open: ChromeFieldDesktopMessage, channel: ChromeFieldChannel,
-                    engine: LocalProofreader, harness: Harness?) -> Int32 {
+                    engine: LocalProofreader, harness: Harness?, ownsLease: @escaping () -> Bool) -> Int32 {
         guard open.id.count == 36, UUID(uuidString: open.id) != nil, open.selected != nil,
               let text = open.text, (1...640).contains(text.utf16.count),
               !text.utf16.contains(0) else { return 2 }
@@ -59,7 +63,7 @@ final class ChromeFieldDesktopSession {
         }
         let app = NSApplication.shared
         app.setActivationPolicy(harness == nil ? .accessory : .prohibited)
-        let session = Self(open, channel: channel, engine: engine, chrome: chrome, harness: harness)
+        let session = Self(open, channel: channel, engine: engine, chrome: chrome, harness: harness, ownsLease: ownsLease)
         DispatchQueue.main.async { session.start() }
         app.run()
         return 0
@@ -88,7 +92,7 @@ final class ChromeFieldDesktopSession {
 
     private func receive(_ message: ChromeFieldDesktopMessage) {
         guard phase != .finished else { return }
-        guard open.id == message.id else { finish(); return }
+        guard open.id == message.id, ownsLease() else { finish(); return }
         switch (phase, message.type) {
         case (.offer, "desktop-handoff"):
             guard (harness?.canOpen() ?? sourceIsFront), !IsSecureEventInputEnabled(),
@@ -138,7 +142,7 @@ final class ChromeFieldDesktopSession {
     }
 
     private func prepare(_ mode: ResultWriteAction, text: String) -> Bool {
-        guard phase == .reviewing, panelOwnsFocus, committedInput,
+        guard phase == .reviewing, ownsLease(), panelOwnsFocus, committedInput,
               mode == .insert || open.selected == true,
               (1...4096).contains(text.utf16.count), !text.utf16.contains(0), !text.utf16.contains(13) else { return false }
         phase = .preparing
@@ -158,7 +162,7 @@ final class ChromeFieldDesktopSession {
         } else {
             restored = false
         }
-        guard phase == .restoring, restored, !IsSecureEventInputEnabled() else { finish(); return }
+        guard phase == .restoring, restored, ownsLease(), !IsSecureEventInputEnabled() else { finish(); return }
         phase = .committed
         _ = send("desktop-commit")
     }

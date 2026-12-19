@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 const [chromeBin, appBin, modelDir, evidenceDir] = process.argv.slice(2).map((path) => resolve(path));
 assert(chromeBin && appBin && modelDir && evidenceDir, 'Pass Chrome binary, NotesCopilot binary, model directory and evidence directory.');
 const lane = process.argv[6] ?? 'legacy';
-assert(['legacy', 'real', 'simulated', 'wire'].includes(lane));
+assert(['legacy', 'real', 'simulated', 'wire', 'ownership'].includes(lane));
 const profile = await mkdtemp(`${evidenceDir}/profile-`);
 const logs = await mkdtemp(`${evidenceDir}/run-`);
 const fixture = await readFile(new URL('./fixture.html', import.meta.url));
@@ -123,29 +123,41 @@ const nativeTrace = async (pid) => readFile(lane === 'legacy'
   ? `${logs}/model.trace` : `${logs}/model-${pid}.trace`, 'utf8').catch(() => '');
 const modelCalls = async () => (await nativeTrace(await nativePID())).split('\n')
   .filter((line) => line.includes('\tmodel-predict\tfinished count=')).length;
-let pausedNative;
+
 let pageClosed;
 let remainingTabs;
+let fallbackProcess;
+let fallbackExit;
 
 try {
   const browser = await send('Browser.getVersion');
   record('browser', {product: browser.product, pid: chrome.pid, profile, logs, lane});
-  const {id} = await send('Extensions.loadUnpacked', {path: extension});
-  const extensionOrigin = `chrome-extension://${id}/`;
-  await mkdir(`${profile}/NativeMessagingHosts`, {mode: 0o700, recursive: true});
-  const host = `${logs}/native-host`;
-  await writeFile(host,
-    `#!/bin/sh\nprintf '%s' "$$" > ${quote(`${logs}/native.pid`)}\n` +
-    `printf '%s %s\\n' "$$" "$PPID" >> ${quote(`${logs}/native-processes`)}\n` +
-    `export NC_CHROME_FIELD_FIXTURE=${quote(logs)} NC_CHROME_FIELD_LANE=${quote(lane)}\n` +
-    `printf '%s\\n' "$#" "$1" > ${quote(`${logs}/native.argv`)}\n` +
-    `export NC_INLINE_PROOFREAD_TRACE=1 NC_INLINE_PROOFREAD_TRACE_FILE=${quote(`${logs}/model`)}${lane === 'legacy' ? '' : '-$$'}.trace\n` +
-    (lane === 'wire' ? `exec ${quote(process.execPath)} ${quote(fileURLToPath(new URL('./WireFixture.mjs', import.meta.url)))} ` : 'exec ') +
-    `${quote(appBin)} --chrome-field-host ${quote(extensionOrigin)} ${quote(modelDir)} "$@"\n`, {mode: 0o700});
-  await writeFile(`${profile}/NativeMessagingHosts/com.notescopilot.chrome_field.json`, JSON.stringify({
-    name: 'com.notescopilot.chrome_field', description: 'NotesCopilot isolated test bridge',
-    path: host, type: 'stdio', allowed_origins: [extensionOrigin],
-  }), {mode: 0o600});
+  const {id} = lane === 'ownership' ? {} : await send('Extensions.loadUnpacked', {path: extension});
+  let extensionID = id;
+  let extensionOrigin = `chrome-extension://${extensionID}/`;
+  async function register() {
+    extensionOrigin = `chrome-extension://${extensionID}/`;
+    await mkdir(`${profile}/NativeMessagingHosts`, {mode: 0o700, recursive: true});
+    const host = `${logs}/native-host`;
+    const privateHome = `${logs}/native-home`;
+    await mkdir(privateHome, {mode: 0o700, recursive: true});
+    await writeFile(host,
+      `#!/bin/sh\nprintf '%s' "$$" > ${quote(`${logs}/native.pid`)}\n` +
+      `printf '%s %s\\n' "$$" "$PPID" >> ${quote(`${logs}/native-processes`)}\n` +
+      `export NC_CHROME_FIELD_FIXTURE=${quote(logs)} NC_CHROME_FIELD_LANE=${quote(lane)}\n` +
+      `export CFFIXED_USER_HOME=${quote(privateHome)} HOME=${quote(privateHome)}\n` +
+      `printf '%s\\n' "$#" "$1" > ${quote(`${logs}/native.argv`)}\n` +
+      `export NC_INLINE_PROOFREAD_TRACE=1 NC_INLINE_PROOFREAD_TRACE_FILE=${quote(`${logs}/model`)}${lane === 'legacy' ? '' : '-$$'}.trace\n` +
+      (['wire', 'legacy'].includes(lane)
+        ? `exec ${quote(process.execPath)} ${quote(fileURLToPath(new URL(lane === 'wire' ? './WireFixture.mjs' : './ReplyRelay.mjs', import.meta.url)))} `
+        : 'exec ') +
+      `${quote(appBin)} --chrome-field-host ${quote(extensionOrigin)} ${quote(modelDir)} "$@"\n`, {mode: 0o700});
+    await writeFile(`${profile}/NativeMessagingHosts/com.notescopilot.chrome_field.json`, JSON.stringify({
+      name: 'com.notescopilot.chrome_field', description: 'NotesCopilot isolated test bridge',
+      path: host, type: 'stdio', allowed_origins: [extensionOrigin],
+    }), {mode: 0o600});
+  }
+  if (extensionID) await register();
   record('extension', {id, permissions: ['activeTab', 'scripting', 'nativeMessaging'], nativeRegistration: `${profile}/NativeMessagingHosts`});
 
   const {targetInfos} = await send('Target.getTargets');
@@ -216,7 +228,8 @@ try {
   let extensionContext;
   const tabActive = () => read('globalThis.notesCopilotFieldListener?.tabActive', extensionContext.id);
 
-  await check('page and individual field require distinct user opt-ins', async () => {
+  if (lane === 'ownership') await ownershipChecks();
+  else await check('page and individual field require distinct user opt-ins', async () => {
     await caret('single', 2);
     await chord('E');
     if (lane !== 'legacy') await chord('Y');
@@ -247,6 +260,114 @@ try {
     return {nativePID: await nativePID(), verifiedModelCalls: await modelCalls()};
   }, true);
 
+  async function ownershipChecks() {
+    const fixtureBin = process.env.NC_CHROME_OWNERSHIP_DESKTOP;
+    assert(fixtureBin, 'Set NC_CHROME_OWNERSHIP_DESKTOP to the isolated DesktopFixture executable.');
+    const privateHome = `${logs}/native-home`;
+    await mkdir(privateHome, {mode: 0o700, recursive: true});
+    const fixtureLog = `${logs}/desktop-in`;
+    const setFocus = (key, text = '', permit = 'allow') => writeFile(fixtureLog, [key, text, permit].join('\t'));
+    const readFocus = async () => JSON.parse(await readFile(`${logs}/desktop-out`, 'utf8').catch(() => '{}'));
+    const waitFocus = async (key, allowed, result) => until(async () => {
+      const state = await readFocus();
+      return state.focus === key && state.allowed === allowed && (result === undefined || result === state.draft) && state;
+    }, `desktop ${key} allowed=${allowed}`, 15000);
+    const launchDesktop = () => {
+      fallbackProcess = spawn(fixtureBin, ['--ownership-desktop', String(chrome.pid), logs, modelDir], {
+        env: {...process.env, CFFIXED_USER_HOME: privateHome, HOME: privateHome}, stdio: 'ignore',
+      });
+      fallbackExit = new Promise((done) => fallbackProcess.once('exit', (code, signal) => done({code, signal})));
+      record('desktop process', {pid: fallbackProcess.pid, focusProvider: 'synthetic AX identity'});
+    };
+    launchDesktop();
+    const activate = async () => {
+      await send('Target.activateTarget', {targetId: toolbarTarget});
+      await send('Extensions.triggerAction', {id: extensionID, targetId: toolbarTarget});
+    };
+    const currentlyActive = async () => {
+      const context = notifications.findLast((e) => e.sessionId === sessionId && e.method === 'Runtime.executionContextCreated' &&
+        e.params.context.origin === extensionOrigin.slice(0, -1))?.params.context;
+      return context && await read('globalThis.notesCopilotFieldListener?.active', context.id).catch(() => false);
+    };
+    await check('no extension and an allowed focused editor retain desktop inference', async () => {
+      await caret('single', 2);
+      const probe = process.env.NC_CHROME_AX_PROBE;
+      if (probe) record('real AX probe', {output: execFileSync(probe, [String(chrome.pid)], {encoding: 'utf8'})});
+      await setFocus('doc1.single', sentence);
+      const state = await waitFocus('doc1.single', true, corrected);
+      assert.equal(await nativePID(), 0);
+      return state;
+    }, true);
+    await check('installed extension without field opt-in leaves desktop suggestions available', async () => {
+      ({id: extensionID} = await send('Extensions.loadUnpacked', {path: extension}));
+      await register();
+      await caret('single', 2);
+      await delay(350);
+      await activate();
+      await until(currentlyActive, 'extension page authorized', 18000);
+      assert.equal(await nativePID(), 0);
+      assert.equal((await readFocus()).draft, corrected);
+    }, true);
+    await check('field opt-in hands ownership to the real browser host before showing its suggestion', async () => {
+      await chord('E');
+      await ready('single');
+      const state = await waitFocus('doc1.single', false, '');
+      assert.equal(state.extension, true);
+      return edited('single', tab, `前。${corrected}后。`, single);
+    }, true);
+    await check('blur to another field restores the desktop without reusing the browser result', async () => {
+      await caret('multi', 3);
+      await setFocus('doc1.multi', sentence);
+      const state = await waitFocus('doc1.multi', true, corrected);
+      assert.equal((await status('multi')).marker, false);
+      return state;
+    });
+    await check('explicit browser field revocation does not fall back on that field; another field can still check', async () => {
+      await setFocus('doc1.single', sentence);
+      await caret('single', 2);
+      await ready('single');
+      await waitFocus('doc1.single', false, '');
+      await chord('E');
+      await until(async () => (await readFocus()).revoked, 'native revocation received by desktop');
+      await waitFocus('doc1.single', false, '');
+      await caret('multi', 3);
+      await setFocus('doc1.multi', sentence);
+      await waitFocus('doc1.multi', true, corrected);
+      await setFocus('doc1.single', sentence);
+      await caret('single', 2);
+      const state = await waitFocus('doc1.single', false, '');
+      assert.equal((await status('single')).marker, false);
+      return state;
+    });
+    await check('host failure expires ownership and does not replay its candidate', async () => {
+      await chord('E');
+      await ready('single');
+      await waitFocus('doc1.single', false, '');
+      const pid = await nativePID();
+      process.kill(pid, 'SIGKILL');
+      await until(async () => !await currentlyActive(), 'native messaging disconnected');
+      const after = await waitFocus('doc1.single', true, corrected);
+      await tab();
+      assert.equal((await status('single')).value, single);
+      return after;
+    });
+    await check('scope or privacy denial cannot plan a fallback check', async () => {
+      const before = (await readFocus()).checks;
+      await setFocus('doc1.password', sentence, 'deny');
+      const state = await waitFocus('doc1.password', false, '');
+      assert.equal(state.checks, before);
+    });
+    await check('a new document receives no old approval or Chrome candidate', async () => {
+      await page('Page.navigate', {url: `${origin}/other-document`});
+      await until(() => read('location.pathname === "/other-document"'), 'second fixture document');
+      await caret('single', 2);
+      await setFocus('doc2.single', sentence);
+      const state = await waitFocus('doc2.single', true, corrected);
+      assert.equal((await status('single')).marker, false);
+      return state;
+    });
+  }
+
   async function desktopChecks() {
     const toolbar = () => send('Extensions.triggerAction', {id, targetId: toolbarTarget});
     const panels = async () => (await readFile(`${logs}/panels.jsonl`, 'utf8').catch(() => ''))
@@ -264,6 +385,7 @@ try {
     const fieldAt = async (field, start, end) => {
       await caret(field, start, end);
       if (authorized !== field) { await chord('E'); authorized = field; }
+      await until(() => read('globalThis.notesCopilotFieldListener?.fieldOwned', extensionContext.id), 'field ownership handoff');
     };
     const open = async (field, start, end) => {
       await fieldAt(field, start, end);
@@ -687,21 +809,20 @@ try {
     return {focus: after.focus, inputDuringTab: trustedEdits(before, after)};
   });
 
+  const pauseReply = `${logs}/pause-reply`;
+  const delayedReplies = async () => (await readFile(`${logs}/paused-replies`, 'utf8').catch(() => '')).split('\n').filter(Boolean).length;
   await checkLegacy('real pending model reply after field change is discarded', async () => {
     await caret('emoji', 2);
-    const pid = await nativePID();
-    assert(pid > 0);
     const calls = await modelCalls();
-    process.kill(pid, 'SIGSTOP');
-    pausedNative = pid;
+    const replies = await delayedReplies();
+    await writeFile(pauseReply, '');
     try {
       await chord('E');
-      await delay(400);
+      await until(async () => await delayedReplies() > replies, 'real host reply held by relay');
       await hover('other', true);
       await chord('R');
     } finally {
-      process.kill(pid, 'SIGCONT');
-      pausedNative = undefined;
+      await unlink(pauseReply);
     }
     await until(async () => await modelCalls() > calls, 'native response after field switch');
     await delay(200);
@@ -712,15 +833,13 @@ try {
 
   await checkLegacy('user reselection invalidates a real pending replacement even after restoring the same range', async () => {
     await caret('limited', 2, 2 + sentence.length);
-    const pid = await nativePID();
-    assert(pid > 0);
     const calls = await modelCalls();
+    const replies = await delayedReplies();
     const before = await status('limited');
-    process.kill(pid, 'SIGSTOP');
-    pausedNative = pid;
+    await writeFile(pauseReply, '');
     try {
       await chord('E');
-      await delay(400);
+      await until(async () => await delayedReplies() > replies, 'real selected reply held by relay');
       await left();
       await pressed('End', 'End', 35, 8, ['moveToEndOfLineAndModifySelection']);
       await left(true);
@@ -728,8 +847,7 @@ try {
       assert.deepEqual([(await status('limited')).start, (await status('limited')).end], [before.start, before.end]);
       await chord('R');
     } finally {
-      process.kill(pid, 'SIGCONT');
-      pausedNative = undefined;
+      await unlink(pauseReply);
     }
     await until(async () => await modelCalls() > calls, 'real reply after reselection');
     await delay(280);
@@ -770,14 +888,20 @@ try {
     assert.deepEqual((await status('single')).activity, []);
   });
 
-  if (lane !== 'legacy') await desktopChecks();
-  await send('Extensions.uninstall', {id});
+  if (['real', 'simulated', 'wire'].includes(lane)) await desktopChecks();
+  await send('Extensions.uninstall', {id: extensionID});
   process.exitCode = cases.every(Boolean) ? 0 : 1;
 } catch (error) {
   process.exitCode = 1;
   record('fatal', {error: error.stack});
 } finally {
-  if (pausedNative) process.kill(pausedNative, 'SIGCONT');
+  if (fallbackProcess) {
+    await writeFile(`${logs}/desktop-in`, 'stop');
+    const forceDesktop = setTimeout(() => fallbackProcess.kill('SIGKILL'), 5000);
+    const desktopExit = await fallbackExit;
+    clearTimeout(forceDesktop);
+    record('desktop cleanup', {pid: fallbackProcess.pid, ...desktopExit});
+  }
   try {
     const open = (await send('Target.getTargets')).targetInfos.filter((t) => t.type === 'page');
     for (const {targetId} of open) await send('Target.closeTarget', {targetId});

@@ -8,7 +8,7 @@ chrome.action.onClicked.addListener(async (tab) => {
   if (tab.id === undefined) return;
   const previous = activePages.get(tab.id);
   activePages.delete(tab.id);
-  previous?.close?.();
+  previous?.close?.(true);
   if (previous && !previous.documentId) return;
   const page = {windowId: tab.windowId, tabActive: tab.active};
   activePages.set(tab.id, page);
@@ -59,14 +59,24 @@ function connect(tabId, page, port) {
   let pending;
   let queued;
   let timer;
+  let closingLease;
   let closed = false;
-  page.close = () => {
+
+  page.close = (revoke = false) => {
     if (closed) return;
     closed = true;
     if (activePages.get(tabId) === page) activePages.delete(tabId);
     clearTimeout(timer);
     if (desktop?.page === page) desktop.close(false);
-    native?.disconnect();
+    if (revoke && native && page.lastLease) {
+      // The content port can close immediately, but give the host time to
+      // acknowledge the user's explicit opt-out before closing its stdio.
+      closingLease = page.lastLease;
+      native.postMessage({type: 'ownership-revoke', id: closingLease});
+      timer = setTimeout(() => native.disconnect(), 5000);
+    } else native?.disconnect();
+    page.lease = undefined;
+    page.leaseGranted = false;
     port.disconnect();
   };
   port.onDisconnect.addListener(() => {
@@ -74,41 +84,77 @@ function connect(tabId, page, port) {
     page.close();
   });
 
-  function dispatch(request) {
-    if (!native) {
-      native = chrome.runtime.connectNative(hostName);
-      native.onDisconnect.addListener(() => {
-        void chrome.runtime.lastError;
-        page.close();
-      });
-      native.onMessage.addListener((reply) => {
-        if (!pending || reply?.id !== pending.id) return;
+  function ensureNative() {
+    if (native) return;
+    native = chrome.runtime.connectNative(hostName);
+    native.onDisconnect.addListener(() => {
+      void chrome.runtime.lastError;
+      clearTimeout(timer);
+      page.close();
+    });
+    native.onMessage.addListener((reply) => {
+      const leaseId = String(reply?.id ?? '').toLowerCase();
+      if (reply?.type === 'ownership-ended' && leaseId === closingLease) {
         clearTimeout(timer);
-        pending = undefined;
-        if (page.tabActive) port.postMessage(reply);
-        if (queued) {
-          const next = queued;
-          queued = undefined;
-          if (page.tabActive) dispatch(next);
-        }
-      });
-    }
+        native.disconnect();
+        return;
+      }
+      if (closed) return;
+      if (reply?.type === 'ownership-held' && leaseId === page.lease) {
+        page.leaseGranted = reply.granted === true;
+        if (!page.leaseGranted && desktop?.page === page) desktop.close();
+        port.postMessage({type: reply.type, id: leaseId, granted: page.leaseGranted});
+        return;
+      }
+      if (!pending || reply?.id !== pending.id) return;
+      clearTimeout(timer);
+      const current = pending.lease === page.lease && page.leaseGranted;
+      pending = undefined;
+      if (current && page.tabActive) port.postMessage(reply);
+      const next = queued;
+      queued = undefined;
+      if (next?.lease === page.lease && page.tabActive && page.leaseGranted) dispatch(next);
+    });
+  }
+
+  function dispatch(request) {
     pending = request;
     timer = setTimeout(page.close, 12000);
-    native.postMessage(request);
+    native.postMessage({id: request.id, text: request.text, live: request.live});
   }
 
   port.onMessage.addListener((message) => {
-    if (activePages.get(tabId) !== page || !page.tabActive || !validID(message?.id)) return;
+    if (closed || activePages.get(tabId) !== page || !validID(message?.id)) return;
+    if (message.type === 'ownership-yield' || message.type === 'ownership-revoke') {
+      if (page.lease !== message.id && !(message.type === 'ownership-revoke' && page.lastLease === message.id)) return;
+      native.postMessage({type: message.type, id: message.id});
+      page.lease = undefined;
+      page.leaseGranted = false;
+      if (message.type === 'ownership-revoke') page.lastLease = undefined;
+      queued = undefined;
+      return;
+    }
+    if (!page.tabActive) return;
+    if (message.type === 'ownership-hold') {
+      ensureNative();
+      if (page.lease && page.lease !== message.id) native.postMessage({type: 'ownership-yield', id: page.lease});
+      if (page.lease !== message.id) page.leaseGranted = false;
+      page.lease = message.id;
+      page.lastLease = message.id;
+      native.postMessage({type: message.type, id: message.id});
+      return;
+    }
     if (message.type?.startsWith('desktop-')) {
-      if (message.type === 'desktop-open') openDesktop(page, port, message);
+      if (message.type === 'desktop-open') {
+        if (page.leaseGranted) openDesktop(page, port, message);
+      }
       else if (desktop?.page === page && desktop.id === message.id) desktop.receive(message);
       return;
     }
-    if (typeof message.live !== 'boolean' ||
+    if (!page.leaseGranted || typeof message.live !== 'boolean' ||
         typeof message.text !== 'string' || message.text.length < 1 || message.text.length > 640 ||
         /[\u0000\r\n]/.test(message.text)) return;
-    const request = {id: message.id, text: message.text, live: message.live};
+    const request = {id: message.id, text: message.text, live: message.live, lease: page.lease};
     if (pending) queued = request;
     else dispatch(request);
   });
@@ -173,5 +219,5 @@ function openDesktop(page, port, {id, text, selected}) {
     void chrome.runtime.lastError;
     close();
   });
-  native.postMessage({type: 'desktop-open', id, text, selected});
+  native.postMessage({type: 'desktop-open', id, text, selected, lease: page.lease});
 }

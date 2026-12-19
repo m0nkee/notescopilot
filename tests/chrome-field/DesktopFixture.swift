@@ -4,6 +4,10 @@ import AppKit
 struct DesktopFixture {
     @MainActor
     static func main() {
+        if CommandLine.arguments.dropFirst().first == "--ownership-desktop" {
+            runOwnershipDesktop()
+            return
+        }
         let environment = ProcessInfo.processInfo.environment
         guard let path = environment["NC_CHROME_FIELD_FIXTURE"], let lane = environment["NC_CHROME_FIELD_LANE"] else { exit(2) }
         let root = URL(fileURLWithPath: path)
@@ -57,4 +61,66 @@ struct DesktopFixture {
         )
         exit(ChromeFieldNativeHost.runIfRequested(desktop: harness) ?? 2)
     }
+    @MainActor
+    private static func runOwnershipDesktop() {
+        let args = CommandLine.arguments
+        guard args.count >= 5, let pid = pid_t(args[2]) else { exit(2) }
+        let root = URL(fileURLWithPath: args[3])
+        let model = URL(fileURLWithPath: args[4])
+        guard let store = try? ProofreadModelStore.standard(),
+              let connection = ChromeFieldOwnership(pid: pid) else { exit(2) }
+        let engine = LocalProofreader(pack: model, digest: store.index.modelManifestSHA256)
+        let fallback = ChromeFieldFallback<String>(matches: ==)
+        let input = root.appendingPathComponent("desktop-in")
+        let output = root.appendingPathComponent("desktop-out")
+        Task { @MainActor in
+            var previous = ""
+            var count = 0
+            var draft = ""
+            var lastFocus = ""
+            var hadControl = false
+            var finishedCheck = false
+            for _ in 0..<3600 {
+                let command = (try? String(contentsOf: input, encoding: .utf8)) ?? ""
+                if command == "stop" { break }
+                let parts = command.split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false)
+                if parts.count == 3 {
+                    let focus = String(parts[0])
+                    let text = String(parts[1])
+                    let permission = parts[2] == "allow"
+                    let allowed = permission && fallback.claim(pid: pid, focus: focus)
+                    if !allowed { fallback.release() }
+                    if lastFocus != focus || permission && !allowed && hadControl || command != previous {
+                        draft = ""
+                        finishedCheck = false
+                    }
+                    lastFocus = focus
+                    previous = command
+                    hadControl = allowed
+                    if allowed, !finishedCheck, !text.isEmpty {
+                        let result = try? await ChromeFieldNativeHost.desktopResult(text, engine: engine)
+                        if fallback.mayContinue(pid: pid) {
+                            draft = result ?? ""
+                            count += 1
+                            finishedCheck = true
+                        } else {
+                            fallback.release()
+                            continue
+                        }
+                    }
+                    let record = connection.record
+                    let state: [String: Any] = ["pid": getpid(), "focus": focus, "allowed": allowed,
+                      "draft": draft, "checks": count, "extension": connection.browserRequestsControl,
+                      "revoked": record?.revoked == true]
+                    if let data = try? JSONSerialization.data(withJSONObject: state) {
+                        try? data.write(to: output, options: .atomic)
+                    }
+                }
+                try? await Task.sleep(for: .milliseconds(65))
+            }
+            exit(0)
+        }
+        dispatchMain()
+    }
+
 }

@@ -60,6 +60,7 @@ final class LiveProofreadController: ObservableObject {
     @Published private(set) var modelAvailability = ProofreadModelAvailability.preparing
     @Published private(set) var modelDownloadProgress: Double?
     private var trackedApp: NSRunningApplication?, trackedTrust = false
+    private let chromeOwnership = ChromeFieldFallback<ProofreadHost>(matches: { $0.same(as: $1) })
     private var statusEditor: ProofreadEditorFocus?
     private var statusPlacementUnavailable = false
     private lazy var statusPanel: ProofreadStatusPanel = ProofreadStatusPanel(
@@ -468,6 +469,7 @@ final class LiveProofreadController: ObservableObject {
         invalidate()
         if let observer { CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes) }
         observer = nil; host = nil; observedField = nil
+        chromeOwnership.release()
         trackedApp = nil; statusEditor = nil; statusPlacementUnavailable = false
         checkStatus.bind(nil); inputEvent = nil; statusPanel.hide()
         resetObservation()
@@ -826,7 +828,7 @@ final class LiveProofreadController: ObservableObject {
             return
         }
         let deadline = schedule.deadline
-        guard schedule.isDue(at: now) else { return }
+        guard chromeOwnership.mustYield || schedule.isDue(at: now) else { return }
         ProofreadTrace.record("reconcile-start", "\(trigger) deadline-ms=\(deadline.map { $0 * 1000 } ?? 0)")
         reconciliation?.cancel(); reconciliation = nil
         guard let app = foreground, let id = scope(for: app) else {
@@ -855,6 +857,7 @@ final class LiveProofreadController: ObservableObject {
         statusEditor = editor
         if let denial = ProofreadPreferences.denial(id, in: defaults) {
             if host != nil { clearField() }
+            chromeOwnership.release()
             reportPause(denial)
             // The badge can offer enable/resume using structural metadata only.
             if ProofreadPreferences.showsStatus(in: defaults) {
@@ -862,9 +865,18 @@ final class LiveProofreadController: ObservableObject {
             }
             return
         }
-        guard let host = ProofreadHost.bound(to: editor, onPause: { pause = $0 }, canRead: { mayInspect(app) }),
-              allowed(host) else {
+        guard let host = ProofreadHost.bound(to: editor, onPause: { pause = $0 }, canRead: { mayInspect(app) }) else {
             rejectFocusedEditor(pause)
+            return
+        }
+        if usesChromeFieldAdapter(host) {
+            guard chromeOwnership.claim(pid: app.processIdentifier, focus: host) else {
+                rejectFocusedEditor(.chromeFieldAdapter)
+                return
+            }
+        } else { chromeOwnership.release() }
+        guard allowed(host) else {
+            rejectFocusedEditor(.focusUnavailable)
             return
         }
         if !host.same(as: self.host) { bindField(host) }
@@ -944,6 +956,7 @@ final class LiveProofreadController: ObservableObject {
         if host != nil { clearField() }
         statusEditor = nil
         statusPanel.hide()
+        chromeOwnership.release()
         reportPause(reason)
         if reason == .privateField {
             status = L10n.text("Live proofreading skips secure, sensitive, search, and address fields.")
@@ -1093,11 +1106,16 @@ final class LiveProofreadController: ObservableObject {
         deferReconciliation(by: 0)
     }
 
+    private func usesChromeFieldAdapter(_ host: ProofreadHost) -> Bool {
+        ProofreadFieldPolicy.usesChromeFieldAdapter(bundleID: host.scope, webArea: host.page != nil)
+    }
+
     private func allowed(_ host: ProofreadHost) -> Bool {
         enabled && AXIsProcessTrusted() && ProofreadPreferences.allows(host.scope, in: defaults) && !IsSecureEventInputEnabled() &&
             SelectionScope.allowsResultWrite(in: host.app, defaults: defaults, requiresGlobalScope: false) &&
             NSWorkspace.shared.frontmostApplication?.processIdentifier == host.app.processIdentifier &&
-            !SelectionAIPanel.shared.isShowingWritingPanel
+            !SelectionAIPanel.shared.isShowingWritingPanel &&
+            (!usesChromeFieldAdapter(host) || chromeOwnership.mayContinue(pid: host.app.processIdentifier))
     }
     private func current(_ token: Int, _ host: ProofreadHost) -> Bool {
         !Task.isCancelled && revision == token && allowed(host)

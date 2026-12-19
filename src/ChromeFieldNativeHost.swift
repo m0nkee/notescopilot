@@ -8,6 +8,12 @@ enum ChromeFieldNativeHost {
         let live: Bool
     }
 
+    private struct OwnershipMessage: Codable {
+        let type: String
+        let id: UUID
+        var granted: Bool? = nil
+    }
+
     struct Edit: Encodable {
         let start: Int
         let end: Int
@@ -42,34 +48,65 @@ enum ChromeFieldNativeHost {
         let engine = LocalProofreader(pack: directory, digest: store.index.modelManifestSHA256)
         let channel = ChromeFieldChannel()
         guard let first = try? channel.receive() else { return 0 }
+        let ownership = ChromeFieldOwnership.chromeLaunchingHost()
         if let message = try? JSONDecoder().decode(ChromeFieldDesktopMessage.self, from: first),
            message.type == "desktop-open" {
+            guard let ownership, let lease = message.lease, ownership.current(lease) else { return 2 }
             return MainActor.assumeIsolated {
-                ChromeFieldDesktopSession.run(message, channel: channel, engine: engine, harness: desktop)
+                ChromeFieldDesktopSession.run(message, channel: channel, engine: engine, harness: desktop) {
+                    ownership.current(lease)
+                }
             }
         }
         let done = DispatchSemaphore(value: 0)
         Task.detached {
             defer { done.signal() }
-            do { try await serve(engine, channel: channel, first: first) }
+            do { try await serve(engine, channel: channel, first: first, ownership: ownership) }
             catch { ProofreadTrace.record("chrome-field-host", "transport-closed") }
         }
         done.wait()
         return 0
     }
 
-    private static func serve(_ engine: LocalProofreader, channel: ChromeFieldChannel, first: Data) async throws {
+    private static func serve(_ engine: LocalProofreader, channel: ChromeFieldChannel, first: Data,
+                              ownership: ChromeFieldOwnership?) async throws {
+        let lease = ownership.map(ChromeFieldBrowserLease.init)
         var packet: Data? = first
+        var analysis: Task<Void, Never>?
+        defer { analysis?.cancel() }
         while let body = packet {
+            if let message = try? JSONDecoder().decode(OwnershipMessage.self, from: body) {
+                switch message.type {
+                case "ownership-hold":
+                    let permitted = !SelectionScope.isPaused(in: .standard) &&
+                        ownership?.bundleID.map { SelectionScope.passesAppList($0, in: .standard) } == true
+                    if !permitted { await lease?.end(message.id) }
+                    let granted = permitted ? await lease?.renew(message.id) == true : false
+                    try channel.send(OwnershipMessage(type: "ownership-held", id: message.id, granted: granted))
+                case "ownership-yield", "ownership-revoke":
+                    await lease?.end(message.id, revoked: message.type == "ownership-revoke")
+                    try channel.send(OwnershipMessage(type: "ownership-ended", id: message.id))
+                default: return
+                }
+                packet = try channel.receive()
+                continue
+            }
             guard body.count <= 8192, let request = try? JSONDecoder().decode(Request.self, from: body),
                   request.id.count == 36, UUID(uuidString: request.id) != nil else {
                 ProofreadTrace.record("chrome-field-host", "request-refused")
                 return
             }
-            ProofreadTrace.record("chrome-field-host", "request")
-            let edit = await analyze(request, with: engine)
-            try channel.send(Reply(id: request.id, edit: edit))
-            ProofreadTrace.record("chrome-field-host", "reply edit=\(edit != nil)")
+            analysis?.cancel()
+            let capturedLease = await lease?.activeID()
+            analysis = Task {
+                ProofreadTrace.record("chrome-field-host", "request")
+                let edit = capturedLease == nil ? nil : await analyze(request, with: engine)
+                guard !Task.isCancelled else { return }
+                let active = await lease?.activeID()
+                let current = capturedLease != nil && capturedLease == active
+                try? channel.send(Reply(id: request.id, edit: current ? edit : nil))
+                ProofreadTrace.record("chrome-field-host", "reply edit=\(current && edit != nil)")
+            }
             packet = try channel.receive()
         }
     }
@@ -108,6 +145,7 @@ enum ChromeFieldNativeHost {
 final class ChromeFieldChannel: @unchecked Sendable {
     private let input = FileHandle.standardInput
     private let output = FileHandle.standardOutput
+    private let outputLock = NSLock()
 
     func receive() throws -> Data? {
         guard let header = try read(4) else { return nil }
@@ -121,7 +159,7 @@ final class ChromeFieldChannel: @unchecked Sendable {
         var size = UInt32(body.count)
         var packet = Data(bytes: &size, count: MemoryLayout<UInt32>.size)
         packet.append(body)
-        try output.write(contentsOf: packet)
+        try outputLock.withLock { try output.write(contentsOf: packet) }
     }
 
     private func read(_ count: Int) throws -> Data? {

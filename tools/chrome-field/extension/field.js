@@ -36,6 +36,8 @@
     let desktop;
     let notice;
     let noticeTimer;
+    let ownership;
+    let previousOwnership;
     const incompatible = new WeakSet();
 
     function listen(target, event, handler) {
@@ -64,6 +66,70 @@
       return document.hasFocus() && boundField(element);
     }
 
+    function ownsField() {
+      return !!ownership && ownership.field === field && performance.now() < ownership.expires;
+    }
+    Object.defineProperty(authorization, 'fieldOwned', {get: ownsField, configurable: true});
+
+    function endOwnership(type = 'ownership-yield') {
+      if (!ownership) {
+        if (type === 'ownership-revoke' && previousOwnership && previousOwnership.field === field) {
+          port.postMessage({type, id: previousOwnership.id});
+          previousOwnership = undefined;
+        }
+        return;
+      }
+      const {id, heartbeat, expiry} = ownership;
+      previousOwnership = type === 'ownership-revoke' ? undefined : {id, field: ownership.field};
+      ownership = undefined;
+      clearInterval(heartbeat);
+      clearTimeout(expiry);
+      port.postMessage({type, id});
+    }
+
+    function refreshOwnership() {
+      if (!canRead(field) && !(desktop && boundField(field)) || incompatible.has(field)) {
+        endOwnership();
+        return;
+      }
+      if (ownership?.field === field) return;
+      endOwnership();
+      const lease = {id: requestID(), field, expires: 0};
+      ownership = lease;
+      const request = () => {
+        if (ownership !== lease) return;
+        if (!canRead(field) && !(desktop && boundField(field)) || incompatible.has(field)) {
+          invalidate();
+          endOwnership();
+          return;
+        }
+        if (lease.requested !== undefined) return;
+        lease.requested = performance.now();
+        port.postMessage({type: 'ownership-hold', id: lease.id});
+      };
+      lease.heartbeat = setInterval(request, 800);
+      request();
+    }
+
+    function ownershipReply(message) {
+      const lease = ownership;
+      if (!lease || lease.id !== message.id || lease.requested === undefined) return;
+      const previous = ownsField();
+      const expires = lease.requested + 3300;
+      lease.requested = undefined;
+      clearTimeout(lease.expiry);
+      if (!message.granted || expires <= performance.now()) {
+        lease.expires = 0;
+        invalidate();
+        return;
+      }
+      lease.expires = expires;
+      lease.expiry = setTimeout(() => {
+        if (ownership === lease) invalidate();
+      }, Math.max(0, expires - performance.now()));
+      if (!previous && !desktop) analyze();
+    }
+
     function selection(element) {
       return [element.selectionStart, element.selectionEnd, element.selectionDirection];
     }
@@ -73,7 +139,7 @@
     }
 
     function matches(source) {
-      return !!source && source.field === field && source.version === version && canRead(field) &&
+      return !!source && source.field === field && source.version === version && canRead(field) && ownsField() &&
         sameSelection(source.selection, selection(field)) && field.value === source.value;
     }
 
@@ -98,7 +164,8 @@
 
     function analyze() {
       invalidate();
-      if (!canRead(field) || incompatible.has(field)) return;
+      refreshOwnership();
+      if (!canRead(field) || !ownsField() || incompatible.has(field)) return;
       lastSelection = selection(field);
       const value = field.value;
       const excerpt = sourceText(value, lastSelection);
@@ -168,12 +235,16 @@
 
     function desktopMatches(source) {
       return source?.field === field && source.version === version && Date.now() < source.expires &&
-        boundField(field) && field.value === source.value && sameSelection(source.selection, selection(field)) &&
+        ownsField() && boundField(field) && field.value === source.value && sameSelection(source.selection, selection(field)) &&
         source.entry === navigation.currentEntry?.id;
     }
 
     function openDesktop() {
       if (desktop || !canRead(field)) return false;
+      if (!ownsField()) {
+        showNotice('The browser is waiting for permission to use this field.');
+        return true;
+      }
       if (incompatible.has(field)) {
         showNotice('Use normal editing in this field. Chrome could not verify the previous NotesCopilot edit.');
         return true;
@@ -399,7 +470,13 @@
       const chord = event.ctrlKey && event.shiftKey && !event.metaKey && !event.altKey;
       const target = document.activeElement;
       if (chord && event.code === 'KeyE' && !event.repeat && canRead(target)) {
-        field = target === field ? undefined : target;
+        if (target === field) {
+          endOwnership('ownership-revoke');
+          field = undefined;
+        } else {
+          endOwnership();
+          field = target;
+        }
         analyze();
         showNotice(field ? 'NotesCopilot field enabled. Ctrl+Shift+Y opens the desktop writing panel.' : 'NotesCopilot field disabled.');
       } else if (chord && event.code === 'KeyY' && (desktop || !event.repeat && openDesktop())) {
@@ -463,24 +540,31 @@
     listen(document, 'focusout', (event) => {
       if (event.target === hover?.element) clearHover();
       composing = false;
-      if (!desktop || event.relatedTarget) invalidate();
+      if (!desktop || event.relatedTarget) {
+        invalidate();
+        endOwnership();
+      }
     });
     listen(window, 'blur', (event) => {
       if (event.target !== window) return;
       clearHover();
       composing = false;
-      if (!desktop || desktop.phase !== 'working' || desktop.away) invalidate();
-      else { desktop.away = true; hideMarker(); }
+      if (!desktop || desktop.phase !== 'working' || desktop.away) {
+        invalidate();
+        endOwnership();
+      } else { desktop.away = true; hideMarker(); }
     });
     listen(window, 'focus', (event) => {
       if (event.target !== window) return;
       if (desktop?.phase === 'commit') commitDesktop();
       else if (desktop && !['open', 'returning'].includes(desktop.phase)) invalidate();
+      else if (!desktop && field) analyze();
     });
-    listen(document, 'visibilitychange', () => { clearHover(); invalidate(); });
-    listen(navigation, 'currententrychange', invalidate);
+    listen(document, 'visibilitychange', () => { clearHover(); invalidate(); refreshOwnership(); });
+    listen(navigation, 'currententrychange', () => { invalidate(); endOwnership(); field = undefined; });
     function stop() {
       finishDesktop(null, false);
+      if (ownership) { clearInterval(ownership.heartbeat); clearTimeout(ownership.expiry); ownership = undefined; }
       showNotice();
       clearHover();
       authorization.active = false;
@@ -498,8 +582,10 @@
         authorization.tabActive = message.tabActive === true;
         clearHover();
         invalidate();
+        refreshOwnership();
         return;
       }
+      if (message?.type === 'ownership-held') { ownershipReply(message); return; }
       if (message?.type?.startsWith('desktop-')) { desktopMessage(message); return; }
       if (message?.id !== snapshot?.id || !matches(snapshot) || !editIsValid(message.edit, snapshot.text)) return;
       ready = {source: snapshot, edit: message.edit};

@@ -165,9 +165,6 @@ struct ProofreadHost {
             node = metadata.parent
         }
         if page == nil, isBrowser(app) { return reject(.privateField) }
-        if !forManualSelection, ProofreadFieldPolicy.usesChromeFieldAdapter(bundleID: id, webArea: page != nil) {
-            return reject(.chromeFieldAdapter)
-        }
         guard foreground(), let field = forManualSelection ? (editor ?? focus) : editor else { return reject(.noEditableField) }
         if let owner = AXText.element(field, kAXWindowAttribute) {
             guard CFEqual(owner, window) else { return reject(.focusUnavailable) }
@@ -180,10 +177,6 @@ struct ProofreadHost {
                       onPause: (ProofreadInputPause) -> Void = { _ in }, canRead: () -> Bool = { true }) -> Self? {
         let (app, field, window, page) = (editor.app, editor.field, editor.window, editor.page)
         let id = identity(app)
-        if !forManualSelection, ProofreadFieldPolicy.usesChromeFieldAdapter(bundleID: id, webArea: page != nil) {
-            onPause(.chromeFieldAdapter)
-            return nil
-        }
         func foreground() -> Bool {
             canRead() && !IsSecureEventInputEnabled() &&
                 NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
