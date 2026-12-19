@@ -1,13 +1,25 @@
 (() => {
   if (window !== window.top || !/^https?:$/.test(location.protocol)) return;
-  if (globalThis.notesCopilotFieldListener) return location.href;
-  const authorization = {active: false, tabActive: false};
+  const safari = globalThis.notesCopilotSafari === true;
+  const injected = () => safari ? {url: location.href, nonce: globalThis.notesCopilotFieldListener.nonce} : location.href;
+  if (globalThis.notesCopilotFieldListener) return injected();
+  const randomID = () => {
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+    return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
+  };
+  const authorization = {active: false, tabActive: false, ...(safari && {nonce: randomID()})};
   globalThis.notesCopilotFieldListener = authorization;
-  chrome.runtime.onConnect.addListener((port) => {
-    if (port.name !== 'notes-copilot-field' || port.sender?.id !== chrome.runtime.id) return;
+  const runtime = safari ? browser.runtime : chrome.runtime;
+  runtime.onConnect.addListener((port) => {
+    const sender = port.sender?.id;
+    if (port.name !== 'notes-copilot-field' || sender !== runtime.id && !(safari && !sender)) return;
     function start(message) {
       port.onMessage.removeListener(start);
-      if (message?.type === 'enable' && message.url === location.href && !authorization.active) {
+      if (message?.type === 'enable' && message.url === location.href && !authorization.active &&
+          (!safari || message.nonce === authorization.nonce)) {
         enable(port, message.url, message.tabActive);
       } else port.disconnect();
     }
@@ -96,7 +108,7 @@
       }
       if (ownership?.field === field) return;
       endOwnership();
-      const lease = {id: requestID(), field, expires: 0};
+      const lease = {id: randomID(), field, expires: 0};
       ownership = lease;
       const request = () => {
         if (ownership !== lease) return;
@@ -121,6 +133,10 @@
       lease.requested = undefined;
       clearTimeout(lease.expiry);
       if (!message.granted || expires <= performance.now()) {
+        if (safari && !lease.reported && !message.granted) {
+          lease.reported = true;
+          showNotice('NotesCopilot has not connected to this Safari field. Open the containing app and check authorization.');
+        }
         lease.expires = 0;
         invalidate();
         return;
@@ -173,20 +189,12 @@
       const excerpt = sourceText(value, lastSelection);
       if (!excerpt || /[\u0000\r\n]/.test(excerpt.text) || !/\p{Script=Han}/u.test(excerpt.text)) return;
       const {start, text, explicit} = excerpt;
-      const id = requestID();
+      const id = randomID();
       const source = {id, field, value, version, selection: lastSelection, start, text, explicit};
       snapshot = source;
       deadline = setTimeout(() => {
         if (matches(source)) port.postMessage({id: source.id, text, live: !explicit});
       }, 180);
-    }
-
-    function requestID() {
-      const bytes = crypto.getRandomValues(new Uint8Array(16));
-      bytes[6] = (bytes[6] & 0x0f) | 0x40;
-      bytes[8] = (bytes[8] & 0x3f) | 0x80;
-      const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
-      return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
     }
 
     function validBoundary(value, offset) {
@@ -264,7 +272,7 @@
       }
       invalidateProofread();
       lastSelection = selectedRange;
-      const source = {id: requestID(), field, value, version, selection: selectedRange, ...excerpt,
+      const source = {id: randomID(), field, value, version, selection: selectedRange, ...excerpt,
         entry: navigation.currentEntry?.id, expires: performance.now() + 90000};
       const observer = new MutationObserver((changes) => {
         if (desktop !== session) return;
@@ -453,6 +461,7 @@
         }
         if (element.value !== expectedText) {
           incompatible.add(element);
+          if (safari) endOwnership('ownership-revoke');
           if (element.value === source.value) element.setSelectionRange(...source.selection);
           showNotice('The page changed the NotesCopilot edit. Automatic writeback is disabled for this field.');
           finishReadback('changed');
@@ -515,6 +524,7 @@
           // A page that rewrites the result retains control. Never retry or synthesize undo.
           if (applied) {
             incompatible.add(element);
+            if (safari) endOwnership('ownership-revoke');
             showNotice('The page changed the NotesCopilot edit. Automatic writeback is disabled for this field.');
           }
         }
@@ -539,8 +549,10 @@
           field = target;
         }
         analyze();
-        showNotice(field ? 'NotesCopilot field enabled. Ctrl+Shift+U opens Writing Tools. Ctrl+Shift+Y opens local proofreading.' : 'NotesCopilot field disabled.');
-      } else if (chord && ['KeyY', 'KeyU'].includes(event.code) &&
+        const keys = safari ? 'Hover for Tab. Ctrl+Shift+I inserts; Ctrl+Shift+R replaces a selection.' :
+          'Ctrl+Shift+U opens Writing Tools. Ctrl+Shift+Y opens local proofreading.';
+        showNotice(field ? 'NotesCopilot field enabled. ' + keys : 'NotesCopilot field disabled.');
+      } else if (!safari && chord && ['KeyY', 'KeyU'].includes(event.code) &&
                  (desktop || !event.repeat && openDesktop(event.code === 'KeyU' ? 'writing' : 'proofreading'))) {
         // The focused, explicitly enabled field opened the native panel.
       } else if (!desktop && chord && !event.repeat && (event.code === 'KeyI' || event.code === 'KeyR') && field &&
@@ -637,7 +649,12 @@
       else if (!desktop && field) analyze();
     });
     listen(document, 'visibilitychange', () => { finishReadback('interrupted'); clearHover(); invalidate(); refreshOwnership(); });
-    listen(navigation, 'currententrychange', () => { finishReadback('interrupted'); invalidate(); endOwnership(); field = undefined; });
+    const onNavigation = () => { finishReadback('interrupted'); invalidate(); endOwnership(); field = undefined; };
+    if (window.navigation) listen(window.navigation, 'currententrychange', onNavigation);
+    if (safari) {
+      listen(window, 'popstate', onNavigation);
+      listen(window, 'hashchange', onNavigation);
+    }
     function stop() {
       finishDesktop(null, false);
       finishReadback('interrupted', false);
@@ -670,5 +687,5 @@
     });
     port.onDisconnect.addListener(stop);
   }
-  return location.href;
+  return injected();
 })();

@@ -1,0 +1,40 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>NotesCopilot isolated Safari field fixture</title>
+<style>
+  label { display: block; margin: 22px; }
+  input, textarea { width: 470px; }
+</style>
+<label>Single <input id="single" spellcheck="true" value="前。审批留成需要重新确认。后。"></label>
+<label>Multi <textarea id="multi" rows="4">前。
+审批留成需要重新确认。
+后。</textarea></label>
+<label>Locked <input id="locked" value="审批留成需要重新确认。" readonly></label>
+<label>Opt-out <input id="excluded" spellcheck="false" value="审批留成需要重新确认。"></label>
+<form>
+  <label>Password <input id="secret" type="password" value="synthetic"></label>
+  <label>Account <input id="account" value="审批留成需要重新确认。"></label>
+</form>
+<label>Page edit behavior
+  <select id="policy">
+    <option value="">Normal</option>
+    <option value="veto">Cancel beforeinput</option>
+    <option value="sync">Restore on input</option>
+    <option value="microtask">Restore in a microtask</option>
+    <option value="delayed">Restore in 85 ms</option>
+  </select>
+</label>
+<script>
+  const policy = document.querySelector('#policy');
+  document.addEventListener('beforeinput', (event) => {
+    if (policy.value === 'veto' && event.inputType === 'insertText') event.preventDefault();
+  }, true);
+  document.addEventListener('input', (event) => {
+    if (event.inputType !== 'insertText') return;
+    const field = event.target;
+    const restore = () => { field.value = field.defaultValue; };
+    if (policy.value === 'sync') restore();
+    if (policy.value === 'microtask') queueMicrotask(restore);
+    if (policy.value === 'delayed') setTimeout(restore, 85);
+  });
+</script>

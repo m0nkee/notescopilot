@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "NotesCopilot for Safari Fields",
+  "version": "0.1.0",
+  "description": "Local proofreading for the Safari field you enable.",
+  "permissions": ["activeTab", "scripting", "nativeMessaging"],
+  "action": {"default_title": "Enable or revoke NotesCopilot for this Safari page"},
+  "background": {"scripts": ["worker.js"]},
+  "content_security_policy": {"extension_pages": "script-src 'self'; object-src 'none'; connect-src 'none'"}
+}

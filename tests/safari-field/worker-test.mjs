@@ -1,0 +1,138 @@
+import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
+import {createContext, runInContext} from 'node:vm';
+import {test} from 'node:test';
+
+const worker = await readFile(new URL('../../tools/safari-field/extension/worker.js', import.meta.url), 'utf8');
+const pageNonce = '30000000-1111-4111-a111-222222222222';
+const lease = '40000000-1111-4111-a111-222222222222';
+const requestID = '50000000-1111-4111-a111-222222222222';
+const pageURL = 'https://fixture.invalid/form';
+
+function event() {
+  let callback;
+  return {addListener: (listener) => { callback = listener; }, fire: (...args) => callback?.(...args)};
+}
+
+function background({result, handler} = {}) {
+  const action = {onClicked: event()};
+  const tabs = {onActivated: event(), onRemoved: event(), onDetached: event()};
+  const permissions = {onRemoved: event()};
+  const fromField = event();
+  const onDisconnect = event();
+  const commands = [];
+  const native = [];
+  const connections = [];
+  const injected = [];
+  const port = {onMessage: fromField, onDisconnect, postMessage: (message) => commands.push(message),
+    disconnect: () => onDisconnect.fire()};
+  const browser = {
+    action, tabs, permissions,
+    scripting: {async executeScript(script) {
+      injected.push(script);
+      return result === undefined ? [{result: {nonce: pageNonce, url: pageURL}}] : result;
+    }},
+    runtime: {async sendNativeMessage(name, message) {
+      native.push({name, ...message});
+      return handler ? handler(message) : {granted: true};
+    }},
+  };
+  tabs.connect = (id, options) => {
+    connections.push({id, ...options});
+    return port;
+  };
+  runInContext(worker, createContext({browser, setTimeout}));
+  return {
+    click: (id = 17) => action.onClicked.fire({active: true, id, windowId: 8}),
+    fromField: (message) => fromField.fire(message),
+    deactivate: () => tabs.onActivated.fire({tabId: 18, windowId: 8}),
+    removePermission: () => permissions.onRemoved.fire(),
+    commands, connections, injected, native,
+  };
+}
+
+const hold = {type: 'ownership-hold', id: lease};
+const check = {id: requestID, live: true, text: '审批留成需要重新确认。'};
+
+test('uses only the clicked tab, the main frame, and its injected document nonce', async () => {
+  const fixture = background();
+  await fixture.click();
+  assert.equal(fixture.injected[0].target.tabId, 17);
+  assert.equal(fixture.injected[0].target.frameIds.join(','), '0');
+  assert.equal(fixture.connections[0].frameId, 0);
+  assert.equal(fixture.commands[0].nonce, pageNonce);
+  assert.equal(fixture.commands[0].url, pageURL);
+  assert.equal(fixture.native.length, 0);
+});
+
+test('does not use an injection without a document proof', async () => {
+  const fixture = background({result: [{result: {url: pageURL}}]});
+  await fixture.click();
+  assert.equal(fixture.connections.length, 0);
+  assert.equal(fixture.native.length, 0);
+});
+
+test('requires a native lease, sends only bounded excerpts, and excludes other message kinds', async () => {
+  const fixture = background();
+  await fixture.click();
+  await fixture.fromField(check);
+  assert.equal(fixture.native.length, 0);
+  await fixture.fromField(hold);
+  await fixture.fromField({...check, text: '字'.repeat(641)});
+  await fixture.fromField({...check, text: '文\n字'});
+  await fixture.fromField({...check, type: 'desktop-open'});
+  await fixture.fromField({...check, url: pageURL, profile: 'untrusted'});
+  assert.deepEqual(Object.keys(fixture.native[1]).sort(), ['document', 'id', 'kind', 'lease', 'live', 'name', 'text']);
+  assert.equal(fixture.native[1].document, pageNonce);
+  assert.equal(fixture.native[1].lease, lease);
+  assert.equal(fixture.native.length, 2);
+});
+
+test('toolbar re-click revokes the same document; inactive tabs cannot analyze', async () => {
+  const fixture = background();
+  await fixture.click();
+  await fixture.fromField(hold);
+  fixture.deactivate();
+  await fixture.fromField(check);
+  assert.equal(fixture.native.length, 1);
+  await fixture.click();
+  assert.equal(fixture.commands.filter((command) => command.type === 'enable').length, 1);
+  assert.equal(fixture.native.at(-1).kind, 'revoke');
+});
+
+test('permission removal drops a pending reply and revokes the exact lease', async () => {
+  let release;
+  const fixture = background({
+    handler(message) {
+      if (message.kind === 'check') return new Promise((resolve) => { release = resolve; });
+      return {granted: true};
+    },
+  });
+  await fixture.click();
+  await fixture.fromField(hold);
+  const pending = fixture.fromField(check);
+  fixture.removePermission();
+  release({edit: {start: 2, end: 3, original: '留', replacement: '流'}});
+  await pending;
+  assert.equal(fixture.commands.some(({id}) => id === requestID), false);
+  assert.equal(fixture.native.at(-1).kind, 'revoke');
+  assert.equal(fixture.native.at(-1).id, lease);
+});
+
+test('polls only the current document and lease without sending text again', async () => {
+  const fixture = background({handler(message) {
+    if (message.kind === 'check') return {pending: true};
+    if (message.kind === 'poll') return {edit: {start: 2, end: 4, original: '留成', replacement: '流程'}};
+    return {granted: true};
+  }});
+  await fixture.click();
+  await fixture.fromField(hold);
+  await fixture.fromField(check);
+  const poll = fixture.native.at(-1);
+  assert.equal(poll.kind, 'poll');
+  assert.equal(poll.id, requestID);
+  assert.equal(poll.lease, lease);
+  assert.equal(poll.document, pageNonce);
+  assert.equal(poll.text, undefined);
+  assert.equal(fixture.commands.at(-1).edit.replacement, '流程');
+});

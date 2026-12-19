@@ -946,7 +946,7 @@ final class LiveProofreadController: ObservableObject {
             rejectFocusedEditor(pause)
             return
         }
-        if usesChromeFieldAdapter(host) {
+        if usesBrowserFieldOwnership(host) {
             guard chromeOwnership.claim(pid: app.processIdentifier, focus: host) else {
                 rejectFocusedEditor(.chromeFieldAdapter)
                 return
@@ -1253,8 +1253,10 @@ final class LiveProofreadController: ObservableObject {
         deferReconciliation(by: 0)
     }
 
-    private func usesChromeFieldAdapter(_ host: ProofreadHost) -> Bool {
-        ProofreadFieldPolicy.usesChromeFieldAdapter(bundleID: host.scope, webArea: host.page != nil)
+    private func usesBrowserFieldOwnership(_ host: ProofreadHost) -> Bool {
+        ProofreadFieldPolicy.usesChromeFieldAdapter(bundleID: host.scope, webArea: host.page != nil) ||
+            (host.scope == "com.apple.Safari" && host.page != nil &&
+             Bundle.main.object(forInfoDictionaryKey: "NCSafariFieldAppGroup") != nil)
     }
 
     private func allowed(_ host: ProofreadHost) -> Bool {
@@ -1262,7 +1264,7 @@ final class LiveProofreadController: ObservableObject {
             !host.app.isTerminated &&
             NSWorkspace.shared.frontmostApplication?.processIdentifier == host.app.processIdentifier &&
             !SelectionAIPanel.shared.isShowingWritingPanel &&
-            (!usesChromeFieldAdapter(host) || chromeOwnership.mayContinue(pid: host.app.processIdentifier))
+            (!usesBrowserFieldOwnership(host) || chromeOwnership.mayContinue(pid: host.app.processIdentifier))
     }
     private func current(_ token: Int, _ host: ProofreadHost) -> Bool {
         !Task.isCancelled && revision == token && allowed(host)

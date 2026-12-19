@@ -37,9 +37,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var updateMenuItem: NSMenuItem?
     private var localizationObserver: AnyCancellable?
     private var regularFeaturesStarted = false
+    private var safariFieldBridge: SafariFieldBridge?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        if startBackgroundServices { FrontmostTracker.shared.start() }
+        if startBackgroundServices {
+            FrontmostTracker.shared.start()
+            safariFieldBridge = SafariFieldBridge.startIfConfigured()
+        }
         buildStatusItem()
         buildPanel()
         if startBackgroundServices { registerHotkey() }
