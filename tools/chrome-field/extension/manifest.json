@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "NotesCopilot for Chrome Fields",
+  "version": "0.1.0",
+  "minimum_chrome_version": "159",
+  "permissions": ["activeTab", "scripting", "nativeMessaging"],
+  "action": {"default_title": "Enable NotesCopilot on this page. Ctrl+Shift+E enables the focused field."},
+  "background": {"service_worker": "worker.js"},
+  "content_security_policy": {"extension_pages": "script-src 'self'; object-src 'none'; connect-src 'none'"}
+}

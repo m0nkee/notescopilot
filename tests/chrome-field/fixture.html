@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-Hans">
+<meta charset="utf-8">
+<title>NotesCopilot Chrome Field Fixture</title>
+<style>
+  body { margin: 24px; font: 16px system-ui }
+  label { display: block; margin: 20px 0 }
+  input, textarea { width: 550px; padding: 4px; font: inherit }
+</style>
+<form id="ordinary-form">
+  <label>Single line <input id="single" value="前。审批留成需要重新确认。后。"></label>
+  <label>Multiline <textarea id="multi" rows="3">前。
+审批留成需要重新确认。
+后。</textarea></label>
+  <label>UTF-16 <input id="emoji" value="前。👩🏽‍💻今天新情很好。后。"></label>
+  <label>No suggestion <input id="clean" value="This is ordinary text."></label>
+  <label>Other field <input id="other" value="其他字段。"></label>
+  <label>Limited input <input id="limited" maxlength="15" value="前。审批留成需要重新确认。后。"></label>
+  <label>Read only <input id="read-only" readonly value="审批留成需要重新确认。"></label>
+</form>
+<form>
+  <label>Password <input id="blocked" type="password" autocomplete="current-password"></label>
+  <label>Account <input id="account"></label>
+</form>
+<script>
+  const activity = [];
+  for (const type of ['beforeinput', 'input', 'submit', 'compositionstart', 'compositionend']) {
+    document.addEventListener(type, (event) => activity.push({type, target: event.target.id,
+      inputType: event.inputType ?? null, trusted: event.isTrusted}), true);
+  }
+</script>
+</html>

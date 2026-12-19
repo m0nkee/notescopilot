@@ -29,7 +29,7 @@ final class ProofreadFeedbackStore {
         let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return try? ProofreadFeedbackStore(directory: root.appendingPathComponent("NotesCopilot/Proofreading", isDirectory: true))
     }()
-    static let initialThreshold = 0.88
+    nonisolated static let initialThreshold = 0.88
     private var db: OpaquePointer?
     private var key: SymmetricKey!
     private let model: String

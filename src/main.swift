@@ -690,6 +690,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 // MARK: - 入口
 
 #if NC_APP && !NC_APP_TEST
+if let result = ChromeFieldNativeHost.runIfRequested() { exit(result) }
 if let result = UpdateInstaller.handleHelperInvocation(preservePreviousModel: ProofreadModelDelivery.preserveUpdateCopy) {
     exit(result)
 }
