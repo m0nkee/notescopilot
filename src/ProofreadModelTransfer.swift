@@ -121,7 +121,11 @@ private final class ProofreadRangeTransfer: NSObject, URLSessionDataDelegate, @u
         do {
             try partial.synchronize()
             if let failure { throw failure }
-            if let error { throw error }
+            if let error {
+                let failure = ProofreadModelFailure.classify(error)
+                // The transport can report a POSIX denial when networking is restricted.
+                throw failure == .unsafeStorage ? ProofreadModelFailure.unavailable : failure
+            }
             guard received == entry.size else { throw ProofreadModelFailure.incomplete }
             continuation?.resume()
         } catch { continuation?.resume(throwing: error) }
