@@ -52,6 +52,13 @@ final class LiveProofreadController: ObservableObject {
     private var changes = ProofreadTextChanges()
     private var pendingAnalysis = ProofreadPendingAnalysis()
     private var notesInput = ProofreadNotesInput()
+    private struct NotesMenu {
+        let element: AXUIElement
+        let opened: TimeInterval
+        var closes: TimeInterval?
+        var pressedItem: AXUIElement?
+    }
+    private var notesMenu: NotesMenu?
     private var lastSample: ProofreadTextSample?
     private let browserAccess = BrowserSelectionAccess()
     private var checkStatus = ProofreadCheckStatus()
@@ -141,6 +148,10 @@ final class LiveProofreadController: ObservableObject {
               process == NSWorkspace.shared.frontmostApplication?.processIdentifier,
               !SelectionAIPanel.shared.isShowingWritingPanel else { return ProofreadCheckReport(phase: .unreadable) }
         if let host, checkStatus.binding?.process == process {
+            if host.isNotesObservation, notesInput.hasPendingChange,
+               [.checked, .checking, .ignored].contains(checkStatus.current?.phase) {
+                return ProofreadCheckReport(phase: .unverified)
+            }
             if revalidate, let phase = checkStatus.current?.phase, [.checked, .checking, .ignored].contains(phase) {
                 var pause: ProofreadInputPause?
                 guard host.same(as: ProofreadHost.focused(host.app, onPause: { pause = $0 }, canRead: { allowed(host) })),
@@ -233,7 +244,8 @@ final class LiveProofreadController: ObservableObject {
             rejectStaleSample(in: host, pause: pause)
             return false
         }
-        if let baseline = lastSample, !sample.sameText(as: baseline) || checkStatus.current?.phase == .settling {
+        if !host.isNotesObservation, let baseline = lastSample,
+           !sample.sameText(as: baseline) || checkStatus.current?.phase == .settling {
             deferReconciliation(by: ProofreadReconciliation.notificationDelay)
             return true
         }
@@ -243,6 +255,11 @@ final class LiveProofreadController: ObservableObject {
         invalidate(reason: nil)
         changes.reset(to: sample)
         lastSample = sample
+        if host.isNotesObservation {
+            notesInput.reset(to: .init(selection: NSRange(location: sample.cursor, length: sample.selectionLength ?? 0),
+                                       length: sample.length))
+            notesMenu = nil
+        }
         checkStatus.newVersion()
         checkStatus.setRange(range)
         check(request, in: host, onlyCurrentSentence: outstanding == nil)
@@ -301,8 +318,9 @@ final class LiveProofreadController: ObservableObject {
         }
         if editor.app.bundleIdentifier == NotesBridge.notesBundleID {
             var pause: ProofreadInputPause?
-            guard editor.same(as: ProofreadHost.focusedEditor(editor.app, onPause: { pause = $0 },
-                                                              canRead: { mayInspect(editor.app) })) else {
+            let readDocument = ProofreadPreferences.allows(NotesBridge.notesBundleID, in: defaults)
+            guard editor.same(as: ProofreadHost.focusedEditor(editor.app, checkNotesDocument: readDocument,
+                        onPause: { pause = $0 }, canRead: { mayInspect(editor.app) })) else {
                 rejectFocusedEditor(pause ?? .focusUnavailable)
                 return
             }
@@ -498,6 +516,7 @@ final class LiveProofreadController: ObservableObject {
         changes.reset(to: nil); lastSample = nil
         pendingAnalysis.clear()
         notesInput.reset()
+        notesMenu = nil
         reconciliation?.cancel(); reconciliation = nil
         schedule = ProofreadReconciliation(); layoutAfter = 0
     }
@@ -558,7 +577,12 @@ final class LiveProofreadController: ObservableObject {
             CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .commonModes)
             _ = watch(element, kAXFocusedUIElementChangedNotification)
             _ = watch(element, kAXFocusedWindowChangedNotification)
-            if id == NotesBridge.notesBundleID { _ = watch(element, kAXSelectedChildrenChangedNotification) }
+            if id == NotesBridge.notesBundleID {
+                for name in [kAXSelectedChildrenChangedNotification, kAXMenuOpenedNotification,
+                             kAXMenuClosedNotification, kAXMenuItemSelectedNotification] {
+                    _ = watch(element, name)
+                }
+            }
         }
         reconcile()
     }
@@ -617,7 +641,11 @@ final class LiveProofreadController: ObservableObject {
     private func input(_ event: NSEvent) {
         guard host != nil || statusEditor != nil else { return }
         if host?.isNotesObservation == true, [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(event.type) {
-            resetNotesSession()
+            if notesMenu == nil {
+                notesInput.reset(to: notesInput.baseline)
+                invalidate()
+                statusPanel.hide()
+            }
             deferReconciliation(by: ProofreadReconciliation.notificationDelay)
             return
         }
@@ -654,6 +682,16 @@ final class LiveProofreadController: ObservableObject {
         }
     }
 
+    func noteNotesMenuPress(_ event: CGEvent) {
+        guard let host, host.isNotesObservation, let menu = notesMenu, menu.closes == nil,
+              event.type == .leftMouseDown, allowed(host) else { return }
+        let pid = event.getIntegerValueField(.eventTargetUnixProcessID)
+        guard pid == 0 || pid == Int64(host.app.processIdentifier) else { return }
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.05
+        notesMenu?.pressedItem = ProofreadNotesAX.system.pressedMenuItem(at: event.location, in: menu.element,
+            canRead: { allowed(host) && ProcessInfo.processInfo.systemUptime < deadline })
+    }
+
     func noteNativeKey(_ event: CGEvent) {
         if let host, host.isNotesObservation {
             let pid = event.getIntegerValueField(.eventTargetUnixProcessID)
@@ -670,11 +708,13 @@ final class LiveProofreadController: ObservableObject {
             let editing = !flags.contains(.maskControl) && (flags.contains(.maskCommand)
                 ? !flags.contains(.maskAlternate) && !flags.contains(.maskShift) && ["v", "x"].contains(layoutCharacter ?? "")
                 : characterKey || key == kVK_ANSI_KeypadEnter || key == kVK_ForwardDelete)
-            if editing {
-                notesInput.key(at: ProcessInfo.processInfo.systemUptime)
-                invalidate(reason: .unverified)
-            } else {
-                resetNotesSession()
+            if notesMenu == nil {
+                if editing, host.notesDocument != nil, !notesInput.sawValueChange {
+                    notesInput.establish(.key, at: ProcessInfo.processInfo.systemUptime)
+                    invalidate(reason: .unverified)
+                } else if !editing {
+                    resetNotesSession()
+                }
             }
             return
         }
@@ -828,8 +868,17 @@ final class LiveProofreadController: ObservableObject {
     private func changed(_ element: AXUIElement, _ name: String) {
         ProofreadTrace.record("ax-event", name)
         if let host, host.isNotesObservation {
+            let now = ProcessInfo.processInfo.systemUptime
+            if [kAXMenuOpenedNotification, kAXMenuClosedNotification, kAXMenuItemSelectedNotification].contains(name) {
+                handleNotesMenu(element, name, in: host, at: now)
+                return
+            }
             let focus = [kAXFocusedUIElementChangedNotification, kAXFocusedWindowChangedNotification,
                          kAXSelectedChildrenChangedNotification].contains(name)
+            if name == kAXFocusedUIElementChangedNotification, let menu = notesMenu,
+               menu.closes == nil, ProofreadNotesAX.system.isMenuFocus(element, in: menu.element, canRead: { allowed(host) }) {
+                return
+            }
             let lifetime = (CFEqual(host.window, element) || CFEqual(host.field, element)) &&
                 [kAXUIElementDestroyedNotification, kAXWindowMiniaturizedNotification, kAXTitleChangedNotification].contains(name)
             if focus || lifetime {
@@ -839,8 +888,17 @@ final class LiveProofreadController: ObservableObject {
                 return
             }
             if CFEqual(host.field, element), [kAXValueChangedNotification, kAXSelectedTextChangedNotification].contains(name) {
-                if !notesInput.hasRecentKey(at: ProcessInfo.processInfo.systemUptime) {
-                    resetNotesSession()
+                if name == kAXValueChangedNotification { notesInput.valueChanged() }
+                else {
+                    notesInput.selectionChanged()
+                    if !notesInput.sawValueChange { invalidate() }
+                }
+                hideMarks()
+                closeCard()
+                summaryButton.orderOut(nil)
+                statusPanel.hide()
+                if host.notesDocument == nil {
+                    resetNotesSession(reason: .notesDocumentUnverified)
                 }
                 deferReconciliation(by: ProofreadReconciliation.notificationDelay)
                 return
@@ -877,6 +935,35 @@ final class LiveProofreadController: ObservableObject {
         // Selecting in the same field is how the user authorizes a replacement.
         // Keep the card available until the text or the binding actually changes.
         deferReconciliation(by: ProofreadReconciliation.notificationDelay)
+    }
+
+    private func handleNotesMenu(_ element: AXUIElement, _ name: String, in host: ProofreadHost, at now: TimeInterval) {
+        guard host.notesDocument != nil, allowed(host) else { return }
+        switch name {
+        case kAXMenuOpenedNotification:
+            guard notesInput.baseline != nil, !notesInput.sawValueChange, notesMenu == nil else { return }
+            notesInput.reset(to: notesInput.baseline)
+            notesMenu = NotesMenu(element: element, opened: now)
+            invalidate()
+            statusPanel.hide()
+            deferReconciliation(by: 8)
+        case kAXMenuClosedNotification:
+            guard let menu = notesMenu, CFEqual(menu.element, element) else { return }
+            notesMenu?.closes = now
+            deferReconciliation(by: ProofreadReconciliation.notificationDelay)
+        case kAXMenuItemSelectedNotification:
+            guard let menu = notesMenu, now < menu.opened + 8,
+                  let pressedItem = menu.pressedItem, CFEqual(pressedItem, element),
+                  menu.closes.map({ now - $0 <= ProofreadReconciliation.notificationDelay }) ?? true else { return }
+            let deadline = now + 0.07
+            guard ProofreadNotesAX.system.acceptsPasteItem(element, in: menu.element,
+                    application: AXUIElementCreateApplication(host.app.processIdentifier),
+                    canRead: { allowed(host) && ProcessInfo.processInfo.systemUptime < deadline }) else { return }
+            notesInput.establish(.menuPaste, at: now)
+            notesMenu?.pressedItem = nil
+            deferReconciliation(by: ProofreadReconciliation.notificationDelay)
+        default: break
+        }
     }
 
     private func deferReconciliation(by delay: TimeInterval) {
@@ -921,9 +1008,12 @@ final class LiveProofreadController: ObservableObject {
             rejectFocusedEditor(reason)
             return
         }
+        if let menu = notesMenu, menu.closes == nil, now < menu.opened + 8 { return }
+        notesMenu = nil
         browserAccess.update(for: app)
         var pause = ProofreadInputPause.focusUnavailable
-        guard let editor = ProofreadHost.focusedEditor(app, onPause: { pause = $0 }, canRead: { mayInspect(app) }) else {
+        guard let editor = ProofreadHost.focusedEditor(app, checkNotesDocument: ProofreadPreferences.allows(id, in: defaults),
+                                                      onPause: { pause = $0 }, canRead: { mayInspect(app) }) else {
             rejectFocusedEditor(pause)
             return
         }
@@ -957,28 +1047,13 @@ final class LiveProofreadController: ObservableObject {
             return
         }
         if !host.same(as: self.host) { bindField(host) }
-        if host.isNotesObservation, !KeywordListener.shared.isRunning {
-            if lastSample != nil || !suggestions.isEmpty || job != nil { resetNotesSession() }
-            reportPause(.notesInputUnavailable)
-            if ProofreadPreferences.showsStatus(in: defaults) {
-                refreshCheckLayout(for: editor, composition: host.composition)
-            }
-            return
-        }
+        if host.isNotesObservation { reconcileNotes(in: host, editor: editor, at: now); return }
         let state = host.compositionState(canRead: { allowed(host) })
         guard state == .committed else {
             pauseForComposition(state)
             return
         }
-        var samplePause: ProofreadInputPause?
-        let sample = host.textSample(onPause: { samplePause = $0 }, canRead: { allowed(host) })
-        if host.isNotesObservation, let samplePause {
-            rejectStaleSample(in: host, pause: samplePause)
-            if samplePause == .textUnavailable, ProofreadPreferences.showsStatus(in: defaults) {
-                refreshCheckLayout(for: editor, composition: state)
-            }
-            return
-        }
+        let sample = host.textSample(canRead: { allowed(host) })
         let afterCapture = host.compositionState(canRead: { allowed(host) })
         guard afterCapture == .committed else {
             pauseForComposition(afterCapture)
@@ -1008,7 +1083,6 @@ final class LiveProofreadController: ObservableObject {
         }
         if suggestions.isEmpty { summaryButton.orderOut(nil) }
         guard let previous = lastSample else {
-            notesInput.reset()
             changes.reset(to: sample)
             lastSample = sample
             ProofreadTrace.record("baseline", "\(host.scope) captured=true")
@@ -1016,27 +1090,6 @@ final class LiveProofreadController: ObservableObject {
             return
         }
         let captured = ProcessInfo.processInfo.systemUptime
-        if host.isNotesObservation {
-            if !previous.sameText(as: sample) && !notesInput.permitsChange(from: previous, to: sample, at: captured) {
-                resetNotesSession()
-                changes.reset(to: sample)
-                lastSample = sample
-                return
-            }
-            if previous.sameText(as: sample), previous != sample, !notesInput.hasRecentKey(at: captured) {
-                resetNotesSession()
-                changes.reset(to: sample)
-                lastSample = sample
-                return
-            }
-            if checkStatus.current?.phase == .settling, checkStatus.current?.changedRange == nil,
-               !notesInput.hasRecentKey(at: captured) {
-                resetNotesSession()
-                changes.reset(to: sample)
-                lastSample = sample
-                return
-            }
-        }
         let observation = changes.observe(sample, at: captured, stableFor: ProofreadReconciliation.stabilityInterval,
                                           composition: state)
         ProofreadTrace.record("reconcile", "\(host.scope) \(observation) ime=\(state)")
@@ -1058,12 +1111,86 @@ final class LiveProofreadController: ObservableObject {
             deferReconciliation(by: max(0, changes.settlesAt - ProcessInfo.processInfo.systemUptime))
             return
         case .committed(let range):
-            if host.isNotesObservation { notesInput.reset() }
             pendingAnalysis.record(range, in: sample, excluding: changes.untrustedRanges)
             publishInput(.committed(utf16Length: range.length), requestedRange: pendingAnalysis.matching(sample)?.range)
         }
         if job == nil, checkStatus.current?.phase == .settling, let request = pendingAnalysis.matching(sample) {
             if !criticalPressure, modelAvailability == .ready { check(request, in: host) }
+        }
+        if now >= layoutAfter { refreshLayout() }
+    }
+
+    private func reconcileNotes(in host: ProofreadHost, editor: ProofreadEditorFocus, at now: TimeInterval) {
+        var markedRange: NSRange?
+        let state = host.compositionState(onMarkedText: { markedRange = $0 }, canRead: { allowed(host) })
+        guard state == .committed else {
+            if state == .composing, host.notesDocument != nil,
+               let markedRange, markedRange.location == notesInput.baseline?.selection.location {
+                notesInput.establish(.markedText, at: now)
+            }
+            pauseForComposition(state)
+            return
+        }
+        defer {
+            if ProofreadPreferences.showsStatus(in: defaults) { refreshCheckLayout(for: editor, composition: state) }
+        }
+        if host.notesDocument == nil {
+            // Manual refresh has its own revision and validates the observed
+            // body before publishing. No watchdog reads from this binding.
+            if checkStatus.current == nil { checkStatus.interrupt(.notesDocumentUnverified) }
+            return
+        }
+        var pause: ProofreadInputPause?
+        guard let extent = host.notesExtent(onPause: { pause = $0 }, canRead: { allowed(host) }) else {
+            rejectStaleSample(in: host, pause: pause)
+            return
+        }
+        let previousExtent = notesInput.baseline
+        switch notesInput.observe(extent, at: ProcessInfo.processInfo.systemUptime,
+                                  settlingFor: ProofreadReconciliation.stabilityInterval) {
+        case .idle: break
+        case .wait(let at):
+            if checkStatus.current?.phase != .settling { checkStatus.newVersion() }
+            deferReconciliation(by: max(0, at - ProcessInfo.processInfo.systemUptime))
+            return
+        case .reselected:
+            resetNotesSession(to: extent)
+            return
+        case .unverified:
+            // A delayed duplicate value notification can follow a completed
+            // receipt. Compare only a previously authorized sample in the
+            // same document, and never start a second check for it.
+            if previousExtent == extent, let previous = lastSample,
+               [.checking, .checked, .ignored].contains(checkStatus.current?.phase),
+               host.textSample(onPause: { pause = $0 }, canRead: { allowed(host) }) == previous {
+                break
+            }
+            if let pause { rejectStaleSample(in: host, pause: pause) }
+            else { resetNotesSession(reason: .notesEditUnverified, to: extent) }
+            return
+        case .commit(let range, let source):
+            // A same-length update can be either a content replacement or
+            // a notification for a style/no-op change. Require a preimage.
+            let previous = lastSample
+            guard previousExtent?.length != extent.length || previous.map({ previousExtent?.matches($0) == true }) == true
+            else { resetNotesSession(reason: .notesEditUnverified, to: extent); return }
+            guard let sample = host.textSample(onPause: { pause = $0 }, canRead: { allowed(host) }),
+                  extent.matches(sample), previous?.sameText(as: sample) != true else {
+                if let pause { rejectStaleSample(in: host, pause: pause) }
+                else { resetNotesSession(reason: .notesEditUnverified, to: extent) }
+                return
+            }
+            invalidate(reason: nil)
+            lastSample = sample
+            pendingAnalysis.record(range, in: sample)
+            publishInput(.committed(utf16Length: range.length), requestedRange: pendingAnalysis.matching(sample)?.range)
+            ProofreadTrace.record("notes-edit", "\(source.rawValue) range=\(range)")
+        }
+        if modelAvailability == .preparing || modelAvailability == .loading ||
+           modelAvailability == .unavailable && ProofreadModelDelivery.shared.phase == .missing { prepareModel() }
+        if job == nil, checkStatus.current?.phase == .settling, let sample = lastSample,
+           let request = pendingAnalysis.matching(sample), !criticalPressure, modelAvailability == .ready {
+            check(request, in: host)
         }
         if now >= layoutAfter { refreshLayout() }
     }
@@ -1077,12 +1204,13 @@ final class LiveProofreadController: ObservableObject {
         if let phase = ProofreadCheckPhase(pause: reason) { status = phase.title }
     }
 
-    private func resetNotesSession() {
+    private func resetNotesSession(reason: ProofreadCheckPhase = .unverified, to extent: ProofreadNotesAX.Extent? = nil) {
         guard let host, host.isNotesObservation else { return }
         invalidate()
         resetObservation()
+        notesInput.reset(to: extent)
         checkStatus.bind(ProofreadCheckBinding(process: host.app.processIdentifier))
-        checkStatus.interrupt(.unverified)
+        checkStatus.interrupt(reason)
         inputEvent = nil
         statusPanel.hide()
     }

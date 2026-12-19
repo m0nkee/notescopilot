@@ -8,8 +8,19 @@ struct ProofreadNotesAX {
     struct Focus {
         let window: AXUIElement
         let field: AXUIElement
+        let document: String?
 
-        func same(as other: Self) -> Bool { CFEqual(window, other.window) && CFEqual(field, other.field) }
+        func sameEditor(as other: Self) -> Bool { CFEqual(window, other.window) && CFEqual(field, other.field) }
+        func same(as other: Self) -> Bool { sameEditor(as: other) && document == other.document }
+    }
+
+    struct Extent: Equatable {
+        let selection: NSRange
+        let length: Int
+
+        func matches(_ sample: ProofreadTextSample) -> Bool {
+            length == sample.length && selection.location == sample.cursor && selection.length == sample.selectionLength
+        }
     }
 
     let attribute: (AXUIElement, String) throws -> CFTypeRef?
@@ -70,10 +81,25 @@ struct ProofreadNotesAX {
         else { throw Failure(.focusUnavailable) }
         _ = AXUIElementSetMessagingTimeout(window, timeout)
         _ = AXUIElementSetMessagingTimeout(field, timeout)
-        return Focus(window: window, field: field)
+        return Focus(window: window, field: field, document: nil)
     }
 
-    func focus(_ app: AXUIElement, timeout: Float, canRead: () -> Bool) throws -> Focus {
+    func document(in window: AXUIElement, canRead: () -> Bool) throws -> String? {
+        guard canRead() else { throw Failure(.focusUnavailable) }
+        let value = try attribute(window, kAXDocumentAttribute)
+        let name = (value as? URL)?.absoluteString ?? value as? String
+        guard let name, name.utf8.count <= 4096, let url = URLComponents(string: name), url.scheme != nil,
+              (!url.path.isEmpty && url.path != "/") || url.query?.isEmpty == false else { return nil }
+        return name
+    }
+
+    func requireCurrent(_ target: Focus, app: AXUIElement, timeout: Float, canRead: () -> Bool) throws {
+        guard try target.sameEditor(as: query(app, timeout: timeout, canRead: canRead)),
+              try document(in: target.window, canRead: canRead) == target.document, canRead()
+        else { throw Failure(.focusUnavailable) }
+    }
+
+    func focus(_ app: AXUIElement, timeout: Float, checkDocument: Bool = true, canRead: () -> Bool) throws -> Focus {
         let target = try query(app, timeout: timeout, canRead: canRead)
         let (field, window) = (target.field, target.window)
         func value(_ element: AXUIElement, _ key: String) throws -> CFTypeRef? {
@@ -120,9 +146,65 @@ struct ProofreadNotesAX {
             node = element(try value(current, kAXParentAttribute))
         }
         guard let node, CFEqual(node, window) else { throw Failure(.focusUnavailable) }
-        guard try target.same(as: query(app, timeout: timeout, canRead: canRead)), canRead()
-        else { throw Failure(.focusUnavailable) }
-        return target
+        guard checkDocument else {
+            guard try target.sameEditor(as: query(app, timeout: timeout, canRead: canRead)), canRead()
+            else { throw Failure(.focusUnavailable) }
+            return target
+        }
+        let identified = Focus(window: window, field: field, document: try document(in: window, canRead: canRead))
+        try requireCurrent(identified, app: app, timeout: timeout, canRead: canRead)
+        return identified
+    }
+
+    func extent(of field: AXUIElement, canRead: () -> Bool) throws -> Extent {
+        guard canRead(), ((try attribute(field, kAXSelectedTextRangesAttribute) as? [Any])?.count ?? 0) <= 1,
+              canRead(), let selection = range(try attribute(field, kAXSelectedTextRangeAttribute)),
+              canRead(), let length = try attribute(field, kAXNumberOfCharactersAttribute) as? NSNumber,
+              ProofreadTextSample.captureRange(length: length.intValue, selection: selection) != nil
+        else { throw Failure(.textUnavailable) }
+        return Extent(selection: selection, length: length.intValue)
+    }
+
+    func acceptsPasteItem(_ item: AXUIElement, in menu: AXUIElement, application: AXUIElement,
+                          canRead: () -> Bool) -> Bool {
+        func read(_ object: AXUIElement, _ name: String) -> CFTypeRef? {
+            guard canRead(), AXUIElementSetMessagingTimeout(object, 0.025) == .success else { return nil }
+            return try? attribute(object, name)
+        }
+        func plainShortcut(_ object: AXUIElement, _ key: String) -> Bool {
+            (read(object, kAXMenuItemCmdCharAttribute) as? String)?.lowercased() == key &&
+                (read(object, kAXMenuItemCmdModifiersAttribute) as? NSNumber)?.intValue == 0
+        }
+        guard read(item, kAXRoleAttribute) as? String == kAXMenuItemRole,
+              let parent = element(read(item, kAXParentAttribute)), CFEqual(parent, menu),
+              read(item, kAXEnabledAttribute) as? Bool == true, plainShortcut(item, "v"),
+              let heading = element(read(menu, kAXParentAttribute)),
+              read(heading, kAXRoleAttribute) as? String == kAXMenuBarItemRole,
+              let root = element(read(heading, kAXParentAttribute)),
+              let bar = element(read(application, kAXMenuBarAttribute)), CFEqual(root, bar),
+              let items = read(menu, kAXChildrenAttribute) as? [AXUIElement], items.count <= 64,
+              items.contains(where: { plainShortcut($0, "c") }) else { return false }
+        return canRead()
+    }
+
+    func pressedMenuItem(at point: CGPoint, in menu: AXUIElement, canRead: () -> Bool) -> AXUIElement? {
+        guard canRead() else { return nil }
+        let screen = AXUIElementCreateSystemWide()
+        guard AXUIElementSetMessagingTimeout(screen, 0.025) == .success else { return nil }
+        defer { AXUIElementSetMessagingTimeout(screen, 0) }
+        var item: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(screen, Float(point.x), Float(point.y), &item) == .success,
+              let item, isMenuFocus(item, in: menu, canRead: canRead), !CFEqual(item, menu) else { return nil }
+        return item
+    }
+
+    func isMenuFocus(_ node: AXUIElement, in menu: AXUIElement, canRead: () -> Bool) -> Bool {
+        guard canRead() else { return false }
+        if CFEqual(node, menu) { return true }
+        guard AXUIElementSetMessagingTimeout(node, 0.025) == .success,
+              (try? attribute(node, kAXRoleAttribute)) as? String == kAXMenuItemRole,
+              canRead(), let parent = element(try? attribute(node, kAXParentAttribute)) else { return false }
+        return CFEqual(parent, menu) && canRead()
     }
 
     func capture(_ target: Focus, app: AXUIElement, timeout: Float, canRead: () -> Bool,
@@ -131,14 +213,6 @@ struct ProofreadNotesAX {
             guard try target.same(as: focus(app, timeout: timeout, canRead: canRead)), canRead()
             else { throw Failure(.focusUnavailable) }
         }
-        func selectionAndLength() throws -> (NSRange, Int) {
-            guard canRead(),
-                  ((try attribute(target.field, kAXSelectedTextRangesAttribute) as? [Any])?.count ?? 0) <= 1,
-                  canRead(), let selection = range(try attribute(target.field, kAXSelectedTextRangeAttribute)),
-                  canRead(), let length = try attribute(target.field, kAXNumberOfCharactersAttribute) as? NSNumber
-            else { throw Failure(.textUnavailable) }
-            return (selection, length.intValue)
-        }
         func requireCommit() throws {
             let state = composition()
             guard state == .committed else {
@@ -146,17 +220,16 @@ struct ProofreadNotesAX {
             }
         }
         try requireFocus()
-        let (selection, length) = try selectionAndLength()
+        let before = try extent(of: target.field, canRead: canRead)
+        let (selection, length) = (before.selection, before.length)
         guard let span = ProofreadTextSample.captureRange(length: length, selection: selection)
         else { throw Failure(.textUnavailable) }
         try requireCommit()
         // Recheck the focused pair immediately before the only body IPC.
-        guard try target.same(as: query(app, timeout: timeout, canRead: canRead)), canRead()
-        else { throw Failure(.focusUnavailable) }
+        try requireCurrent(target, app: app, timeout: timeout, canRead: canRead)
         guard let text = try substring(target.field, span), text.utf16.count == span.length
         else { throw Failure(.textUnavailable) }
-        let (selectionAfter, lengthAfter) = try selectionAndLength()
-        guard selection == selectionAfter, length == lengthAfter else { throw Failure(.focusUnavailable) }
+        guard try extent(of: target.field, canRead: canRead) == before else { throw Failure(.focusUnavailable) }
         try requireFocus()
         try requireCommit()
         guard canRead() else { throw Failure(.focusUnavailable) }
@@ -165,23 +238,70 @@ struct ProofreadNotesAX {
     }
 }
 
-// Local keyboard input is evidence of an edit, never of a note's identity.
-// An AX value change by itself might instead be a reused editor showing a note.
 struct ProofreadNotesInput {
-    private var expires: TimeInterval?
-    private static let grace: TimeInterval = 0.8
+    typealias Extent = ProofreadNotesAX.Extent
+    enum Source: String { case key, menuPaste, markedText }
+    enum Decision { case idle, wait(TimeInterval), reselected, unverified, commit(NSRange, Source) }
 
-    mutating func key(at time: TimeInterval) { expires = time + Self.grace }
-    mutating func reset() { expires = nil }
-    func hasRecentKey(at time: TimeInterval) -> Bool { expires.map { time < $0 } ?? false }
+    private(set) var baseline: Extent?
+    private(set) var sawValueChange = false
+    private var sawSelectionChange = false
+    private var source: Source?
+    private var expires = TimeInterval.zero
+    private var candidate: Extent?
+    private var settleAt = TimeInterval.zero
+    var hasPendingChange: Bool { sawValueChange || sawSelectionChange }
 
-    func permitsChange(from old: ProofreadTextSample, to new: ProofreadTextSample, at time: TimeInterval) -> Bool {
-        guard hasRecentKey(at: time), new.hasCaret, let oldSelection = old.selectionLength,
-              let edit = new.change(from: old, reported: false) else { return false }
-        let replaced = edit.length - (new.length - old.length)
-        guard replaced >= 0 else { return false }
-        return (edit.location...NSMaxRange(edit)).contains(new.cursor) &&
-            edit.location <= old.cursor && old.cursor + oldSelection <= edit.location + replaced
+    mutating func reset(to extent: Extent? = nil) {
+        self = Self()
+        baseline = extent
+    }
+
+    mutating func establish(_ source: Source, at time: TimeInterval) {
+        guard baseline != nil else { return }
+        if self.source == .markedText, source == .key { return }
+        self.source = source
+        expires = time + 0.8
+        candidate = nil
+    }
+
+    mutating func valueChanged() { sawValueChange = true }
+    mutating func selectionChanged() { sawSelectionChange = true }
+
+    mutating func observe(_ live: Extent, at now: TimeInterval, settlingFor interval: TimeInterval) -> Decision {
+        guard let baseline else { reset(to: live); return .idle }
+        guard live != baseline || sawValueChange || sawSelectionChange else { return .idle }
+        guard let source, now < expires else {
+            let selectionOnly = !sawValueChange
+            reset(to: live)
+            return selectionOnly ? .reselected : .unverified
+        }
+        guard sawValueChange else { return .wait(expires) }
+        if candidate != live {
+            candidate = live
+            settleAt = now + interval
+        }
+        guard now >= settleAt else { return .wait(settleAt) }
+        let edit = change(from: baseline, to: live, source: source)
+        reset(to: live)
+        return edit.map { .commit($0, source) } ?? .unverified
+    }
+
+    // The edit receipt supplies provenance. The caret and UTF-16 delta only
+    // limit the range for that receipt, including bounded inserts and deletes.
+    private func change(from old: Extent, to live: Extent, source: Source) -> NSRange? {
+        guard live.selection.length == 0 else { return nil }
+        let delta = live.length - old.length
+        let inserted = delta + old.selection.length
+        if inserted >= 0, live.selection.location == old.selection.location + inserted,
+           inserted > 0 || source == .key && old.selection.length > 0 {
+            return NSRange(location: old.selection.location, length: inserted)
+        }
+        if source == .key, delta < 0, old.selection.length == 0,
+           live.selection.location == old.selection.location || live.selection.location == old.selection.location + delta {
+            return NSRange(location: live.selection.location, length: 0)
+        }
+        return nil
     }
 
     @MainActor

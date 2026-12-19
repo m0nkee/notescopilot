@@ -1044,6 +1044,7 @@ final class KeywordListener {
         switch event.type {
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
             resultInteraction &+= 1
+            MainActor.assumeIsolated { proofreadController.noteNotesMenuPress(event) }
             fallthrough
         case .keyDown:
             MainActor.assumeIsolated { proofreadController.noteHostInteraction() }

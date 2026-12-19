@@ -30,7 +30,7 @@ enum ProofreadCheckPhase: Equatable {
     case waiting, settling, composing, compositionUnknown, checking, checked, ignored
     case merged, superseded, unverified, noEligibleSentence
     case disabled, outsideScope, privacy, paused, permissions, secureInput, protectedField, unreadable, unlocated, chromeFieldAdapter
-    case editorTimedOut, notesReadOnly, notesInputUnavailable
+    case editorTimedOut, notesReadOnly, notesDocumentUnverified, notesEditUnverified
     case preparing, downloading, verifyingModel, loadingModel, modelUnavailable, memoryPressure, feedbackUnavailable, failed, timedOut
 
     var title: String {
@@ -57,7 +57,8 @@ enum ProofreadCheckPhase: Equatable {
         case .unreadable: return L10n.text("Unable to verify the editor or read the current sentence")
         case .editorTimedOut: return L10n.text("The Notes editor did not respond in time")
         case .notesReadOnly: return L10n.text("The focused Notes editor is read-only")
-        case .notesInputUnavailable: return L10n.text("Local typing in Notes cannot be observed")
+        case .notesDocumentUnverified: return L10n.text("Notes did not identify the current document for automatic checking")
+        case .notesEditUnverified: return L10n.text("This Notes change could not be verified as a local edit")
         case .unlocated: return L10n.text("No safe space beside this editor")
         case .preparing: return L10n.text("Preparing the local proofreading model")
         case .downloading: return L10n.text("Downloading the local proofreading model")
@@ -72,7 +73,8 @@ enum ProofreadCheckPhase: Equatable {
     }
 
     var retryable: Bool {
-        [.timedOut, .failed, .feedbackUnavailable, .unverified, .unreadable, .waiting].contains(self)
+        [.timedOut, .failed, .feedbackUnavailable, .unverified, .unreadable, .waiting,
+         .notesDocumentUnverified, .notesEditUnverified].contains(self)
     }
 }
 
@@ -284,7 +286,6 @@ extension ProofreadCheckPhase {
         case .focusUnavailable, .noEditableField, .textUnavailable, .writingPanel: self = .unreadable
         case .editorTimedOut: self = .editorTimedOut
         case .notesReadOnly: self = .notesReadOnly
-        case .notesInputUnavailable: self = .notesInputUnavailable
         case .geometryUnavailable: return nil
         }
     }

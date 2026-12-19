@@ -50,7 +50,8 @@ def run(source, profile, output, pack):
         replace_once(overlay / "ProofreadStatusPanel.swift", "display(badge, at: frame)", "NotesFixture.rendered = report")
         adapter_path = overlay / "ProofreadNotesEditor.swift"
         for name in ("AXUIElementCopyAttributeValue", "AXUIElementCopyParameterizedAttributeValue",
-                     "AXUIElementIsAttributeSettable", "AXUIElementSetMessagingTimeout"):
+                     "AXUIElementIsAttributeSettable", "AXUIElementSetMessagingTimeout",
+                     "AXUIElementCopyElementAtPosition"):
             adapter_path.write_text(adapter_path.read_text().replace(name + "(", "NotesFixture." + name + "("))
         live.write_text(live.read_text().replace("NSWorkspace.shared.frontmostApplication", "Fixture.frontmost"))
     else:
@@ -71,6 +72,9 @@ def run(source, profile, output, pack):
         if profile == "revised":
             before = 'status = Fixture.AXUIElementCopyAttributeValue(field, "AXTextInputMarkedRange"'
             replace_once(note_host_adapter, before, before.replace("Fixture.", "NotesFixture."))
+            bounded_ime = "AXText.chineseCandidateWindowIsAbsent(timeout: 0.04, in:"
+            if bounded_ime in note_host_adapter.read_text():
+                replace_once(note_host_adapter, bounded_ime, "Fixture.candidateAbsent(in:")
     (overlay / "NativeEditor.swift").write_text(native)
     (output / "adapter.json").write_text(json.dumps({"stage": adapter, "profile": profile}, indent=2))
 

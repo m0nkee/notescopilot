@@ -9,11 +9,20 @@ struct ProofreadEditorFocus {
     let field: AXUIElement
     let window: AXUIElement
     let page: AXUIElement?
+    let notesDocument: String?
+
+    init(app: NSRunningApplication, field: AXUIElement, window: AXUIElement, page: AXUIElement?, notesDocument: String? = nil) {
+        self.app = app
+        self.field = field
+        self.window = window
+        self.page = page
+        self.notesDocument = notesDocument
+    }
 
     func same(as other: Self?) -> Bool {
         guard let other else { return false }
         return app.processIdentifier == other.app.processIdentifier && CFEqual(window, other.window) &&
-            CFEqual(field, other.field) && page == other.page
+            CFEqual(field, other.field) && page == other.page && notesDocument == other.notesDocument
     }
 
     private func frame(_ element: AXUIElement) -> CGRect? {
@@ -60,7 +69,19 @@ struct ProofreadHost {
     let page: AXUIElement?
     let document: String?
     let scope: String
+    let notesDocument: String?
     var isNotesObservation: Bool { scope == NotesBridge.notesBundleID }
+
+    init(app: NSRunningApplication, field: AXUIElement, window: AXUIElement, page: AXUIElement?, document: String?,
+         scope: String, notesDocument: String? = nil) {
+        self.app = app
+        self.field = field
+        self.window = window
+        self.page = page
+        self.document = document
+        self.scope = scope
+        self.notesDocument = notesDocument
+    }
 
     private static func notesQuery<T>(_ app: NSRunningApplication, timeout: Float? = nil, canRead: () -> Bool,
                                       onPause: (ProofreadInputPause) -> Void,
@@ -154,7 +175,8 @@ struct ProofreadHost {
     }
 
     static func focusedEditor(_ app: NSRunningApplication, applicationTimeout: Float? = nil,
-                              forManualSelection: Bool = false, onPause: (ProofreadInputPause) -> Void = { _ in },
+                              forManualSelection: Bool = false, checkNotesDocument: Bool = true,
+                              onPause: (ProofreadInputPause) -> Void = { _ in },
                               canRead: () -> Bool = { true }) -> ProofreadEditorFocus? {
         let id = identity(app)
         func reject(_ reason: ProofreadInputPause) -> ProofreadEditorFocus? {
@@ -172,8 +194,9 @@ struct ProofreadHost {
         ProofreadTrace.record("binding-start", id)
         if id == NotesBridge.notesBundleID, !forManualSelection {
             return notesQuery(app, timeout: applicationTimeout, canRead: foreground, onPause: onPause) { ax, timeout, allowed in
-                let target = try ProofreadNotesAX.system.focus(ax, timeout: timeout, canRead: allowed)
-                return ProofreadEditorFocus(app: app, field: target.field, window: target.window, page: nil)
+                let target = try ProofreadNotesAX.system.focus(ax, timeout: timeout, checkDocument: checkNotesDocument, canRead: allowed)
+                return ProofreadEditorFocus(app: app, field: target.field, window: target.window, page: nil,
+                                            notesDocument: target.document)
             }
         }
         let ax = AXUIElementCreateApplication(app.processIdentifier)
@@ -216,8 +239,9 @@ struct ProofreadHost {
         }
         guard foreground() else { onPause(.focusUnavailable); return nil }
         if id == NotesBridge.notesBundleID, !forManualSelection {
-            ProofreadTrace.record("binding", "\(id) bound ax-editor-only")
-            return Self(app: app, field: field, window: window, page: nil, document: nil, scope: id)
+            ProofreadTrace.record("binding", "\(id) bound ax-editor document-reference=\(editor.notesDocument != nil)")
+            return Self(app: app, field: field, window: window, page: nil, document: nil, scope: id,
+                        notesDocument: editor.notesDocument)
         }
         guard ((AXText.attribute(field, kAXSelectedTextRangesAttribute) as? [Any])?.count ?? 0) <= 1 else {
             onPause(.focusUnavailable)
@@ -241,14 +265,18 @@ struct ProofreadHost {
         return editorFocus.same(as: other.editorFocus) && document == other.document
     }
 
-    var editorFocus: ProofreadEditorFocus { ProofreadEditorFocus(app: app, field: field, window: window, page: page) }
+    var editorFocus: ProofreadEditorFocus {
+        ProofreadEditorFocus(app: app, field: field, window: window, page: page, notesDocument: notesDocument)
+    }
     var composition: ProofreadComposition { compositionState() }
 
-    func compositionState(input: HostShortcutInputSource = .current, canRead: () -> Bool = { true }) -> ProofreadComposition {
-        Self.composition(of: editorFocus, input: input, canRead: canRead)
+    func compositionState(input: HostShortcutInputSource = .current, onMarkedText: (NSRange) -> Void = { _ in },
+                          canRead: () -> Bool = { true }) -> ProofreadComposition {
+        Self.composition(of: editorFocus, input: input, onMarkedText: onMarkedText, canRead: canRead)
     }
 
     static func composition(of editor: ProofreadEditorFocus, input: HostShortcutInputSource = .current,
+                            onMarkedText: (NSRange) -> Void = { _ in },
                             canRead: () -> Bool = { true }) -> ProofreadComposition {
         let (app, field) = (editor.app, editor.field)
         let scope = identity(app)
@@ -265,7 +293,7 @@ struct ProofreadHost {
         } else {
             candidateWindowIsAbsent = true
         }
-        if candidateWindowIsAbsent == false {
+        if candidateWindowIsAbsent == false, scope != NotesBridge.notesBundleID {
             ProofreadTrace.record("ime", "\(scope) candidate-present")
             return .composing
         }
@@ -288,6 +316,9 @@ struct ProofreadHost {
             guard AXValueGetValue(raw as! AXValue, .cfRange, &range), range.length >= 0 else { return .unknown }
             ProofreadTrace.record("ime", "\(scope) marked-length=\(range.length)")
             markedLength = range.length
+            if range.length > 0, range.location >= 0, range.location != NSNotFound, canRead() {
+                onMarkedText(NSRange(location: range.location, length: range.length))
+            }
         default: markedLength = nil
         }
         if scope != NotesBridge.notesBundleID, markedLength == nil, canRead(),
@@ -305,7 +336,7 @@ struct ProofreadHost {
                     canRead: () -> Bool = { true }) -> ProofreadTextSample? {
         ProofreadTrace.record("capture-start", scope)
         if isNotesObservation {
-            let target = ProofreadNotesAX.Focus(window: window, field: field)
+            let target = ProofreadNotesAX.Focus(window: window, field: field, document: notesDocument)
             return Self.notesQuery(app, canRead: canRead, onPause: onPause) { ax, timeout, allowed in
                 let sample = try ProofreadNotesAX.system.capture(target, app: ax, timeout: timeout, canRead: allowed) {
                     compositionState(canRead: allowed)
@@ -332,6 +363,16 @@ struct ProofreadHost {
         ProofreadTrace.record("capture", "\(scope) bounded offset=\(span.location) span=\(span.length) caret=\(cursor) length=\(length)")
         return ProofreadTextSample(cursor: cursor, length: length, offset: span.location, text: text,
                                    selectionLength: selection?.length)
+    }
+
+    func notesExtent(onPause: (ProofreadInputPause) -> Void, canRead: () -> Bool) -> ProofreadNotesAX.Extent? {
+        let target = ProofreadNotesAX.Focus(window: window, field: field, document: notesDocument)
+        return Self.notesQuery(app, canRead: canRead, onPause: onPause) { ax, timeout, allowed in
+            try ProofreadNotesAX.system.requireCurrent(target, app: ax, timeout: timeout, canRead: allowed)
+            let extent = try ProofreadNotesAX.system.extent(of: field, canRead: allowed)
+            try ProofreadNotesAX.system.requireCurrent(target, app: ax, timeout: timeout, canRead: allowed)
+            return extent
+        }
     }
 
     var textLength: Int? { (AXText.attribute(field, kAXNumberOfCharactersAttribute) as? NSNumber)?.intValue }
