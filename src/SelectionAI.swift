@@ -635,9 +635,10 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
     func checkResultDraft() {
         guard phase == .review, reviewMode == .edit, !writing,
-              let panel, let editor = panel.resultEditor,
+              let panel, let editor = panel.resultEditor, panel.firstResponder === editor,
               editor.string.utf16.elementsEqual(result.utf16) else { return }
-        draftProofreading.check(in: editor, window: panel)
+        panel.retainResultUndoBinding(for: editor)
+        draftProofreading.check(in: editor, window: panel) { [weak self] in self?.updateResult($0) }
     }
     var diffLines: [SelectionDiffLine] { SelectionDiff.lines(original: original, result: result) }
     var needsConfiguration: Bool { request.needsConfiguration }
@@ -1293,6 +1294,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
             window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
             window.delegate = self
             window.draftProofreading = draftProofreading
+            window.acceptsMouseMovedEvents = true
             window.dismiss = { [weak self] in self?.dismiss() }
             window.performToolKey = { [weak self] key in self?.performToolKey(key) == true }
             window.performResultKey = { [weak self] intent in self?.performResultKey(intent) == true }

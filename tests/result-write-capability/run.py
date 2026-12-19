@@ -24,7 +24,7 @@ previous = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(previous)
 
 
-def stage(sources, overlay, draft=False):
+def stage(sources, overlay, draft=False, gestures=False, real_model=False):
     changes = previous.stage(sources, overlay, PREVIOUS)
 
     def adapt(name, swaps, optional=()):
@@ -107,16 +107,78 @@ def stage(sources, overlay, draft=False):
     }
 }
 """)
-        adapt("ResultDraftProofreading.swift", {
+        draft_swaps = {
             "window.isKeyWindow": "DraftFixture.keyWindow === window",
             "ProcessInfo.processInfo.systemUptime": "DraftFixture.now",
-            'ProofreadManual.edits(sentence.text, scope: Bundle.main.bundleIdentifier ?? "local.notescopilot.app")':
-                "DraftFixture.edits(sentence.text)",
+        }
+        if not real_model:
+            draft_swaps['ProofreadManual.edits(sentence.text, scope: Bundle.main.bundleIdentifier ?? "local.notescopilot.app")'] = \
+                "DraftFixture.edits(sentence.text)"
+        adapt("ResultDraftProofreading.swift", draft_swaps)
+        native_hover = "func pointerMoved(" in (overlay / "ResultDraftProofreading.swift").read_text()
+        adapt("SelectionToolsView.swift", {
+            "    override var canBecomeKey: Bool { acceptsKeyboard }":
+                "    override var canBecomeKey: Bool { acceptsKeyboard }\n"
+                "    override var mouseLocationOutsideOfEventStream: NSPoint { DraftFixture.mouseLocation }",
+            'Text(verbatim: suggestion.edit.old + " → " + suggestion.edit.new)':
+                'Text(verbatim: suggestion.edit.old + " → " + suggestion.edit.new)'
+                '.background(DraftFixture.Bounds(id: "suggestion"))',
         })
+        hover = ("""trial.move(to: "suggestion")""" if native_hover else "trial.draft.hover(edit.id, entered: true)")
+        (overlay / "DraftHoverFixture.swift").write_text("""
+@MainActor extension DraftTrial {
+    func enterSuggestion(_ edit: ResultDraftProofreading.Suggestion) {
+        let trial = self
+        """ + hover + """
+    }
+}
+""")
         adapt("SelectionToolsView.swift", {
             "event.type == .keyDown, isKeyWindow, acceptsKeyboard": "event.type == .keyDown, DraftFixture.keyWindow === self, acceptsKeyboard",
-            "super.sendEvent(event)": "DraftFixture.deliverNative(event, to: self)",
+            "super.sendEvent(event)": ("if event.type == .keyDown { DraftFixture.deliverNative(event, to: self) } "
+                                       "else { super.sendEvent(event) }" if gestures else "DraftFixture.deliverNative(event, to: self)"),
         })
+        if gestures:
+            adapt("SelectionAI.swift", {
+                "func checkResultDraft() {": "func checkResultDraft() {\n        print(\"TRACE draft check clicked\")",
+                "func updateResult(_ text: String) {": "func updateResult(_ text: String) {\n        print(\"TRACE model binding \\(text)\")",
+            })
+            adapt("SelectionToolsView.swift", {
+                "    override var canBecomeKey: Bool { acceptsKeyboard }":
+                    "    override var canBecomeKey: Bool { acceptsKeyboard }\n"
+                    "    override var isKeyWindow: Bool { DraftFixture.keyWindow === self }\n"
+                    "    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }",
+                'Button(L10n.text("Proofread Draft Text"), action: check).focusable(false)':
+                    'Button(L10n.text("Proofread Draft Text"), action: check).focusable(false)'
+                    '.background(DraftFixture.Bounds(id: "check"))',
+                ".help(action.shortcut)": ".help(action.shortcut).background(DraftFixture.Bounds(id: action.rawValue))",
+                '.background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 4))':
+                    '.background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 4))'
+                    '.background(DraftFixture.Bounds(id: "row"))',
+                'Text(verbatim: "Tab").font(.caption.monospaced())':
+                    'Text(verbatim: "Tab").font(.caption.monospaced()).background(DraftFixture.Bounds(id: "tab"))',
+                "override func sendEvent(_ event: NSEvent) {":
+                    "override func sendEvent(_ event: NSEvent) {\n"
+                    '        print("TRACE window event \\(event.type.rawValue) \\(event.locationInWindow)")',
+            })
+            adapt("ResultDraftProofreading.swift", {
+                "#selector(draftChanged)": "#selector(tracedDraftChanged(_:))",
+                "\n        editor.setSelectedRange(selection)":
+                    '\n        print("TRACE native commit \\(editor.string) undo=\\(undo.canUndo)")\n'
+                    "        editor.setSelectedRange(selection)",
+            })
+            trace = overlay / "ResultDraftProofreading.swift"
+            trace.write_text(trace.read_text() + """
+extension ResultDraftProofreading {
+    @objc private func tracedDraftChanged(_ note: Notification) {
+        let view = editor
+        let edited = (note.object as? NSTextStorage)?.editedMask.rawValue ?? 0
+        print("TRACE draft observer \\(note.name.rawValue) \\(view?.string ?? "nil") mask=\\(edited)"
+              + " selection=\\(String(describing: view?.selectedRange())) same=\\(source?.text.isEqual(to: view?.attributedString() ?? NSAttributedString()) ?? false)")
+        draftChanged()
+    }
+}
+""")
     fixture = (PREVIOUS / "Oracle.swift").read_text().partition("@main @MainActor")[0]
     old = '''requests.append("\\(key) \\(String(describing: range(value)))")
                 return .cannotComplete'''
@@ -132,7 +194,7 @@ def stage(sources, overlay, draft=False):
     return changes
 
 
-def run(output, commit, draft):
+def run(output, commit, draft, gestures, model_pack):
     output.mkdir(parents=True, exist_ok=False)
     runtime = output / "runtime"
     home = runtime / "home"
@@ -162,25 +224,33 @@ def run(output, commit, draft):
         sources = ROOT / "src"
         resources = ROOT / "resources"
         if commit:
-            archive = subprocess.check_output(["git", "archive", commit, "src", "resources/zh-Hans.lproj"], cwd=ROOT)
+            archive = subprocess.check_output(["git", "archive", commit, "src", "resources/zh-Hans.lproj",
+                                               "resources/proofread-model-index.json"], cwd=ROOT)
             with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
                 tar.extractall(staging, filter="data")
             sources = staging / "src"
             resources = staging / "resources"
         shutil.copytree(resources / "zh-Hans.lproj", bundle / "Resources" / "zh-Hans.lproj")
+        if model_pack:
+            shutil.copy2(resources / "proofread-model-index.json", bundle / "Resources")
+            model_root = home / "Library/Application Support/NotesCopilot/ProofreadingModels"
+            model_root.mkdir(mode=0o700, parents=True)
+            shutil.copytree(model_pack, model_root / model_pack.name)
         overlay = staging / "overlay"
         overlay.mkdir()
-        changes = stage(sources, overlay, draft)
+        changes = stage(sources, overlay, draft, gestures, model_pack is not None)
         hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(sources.glob("*.swift"))}
         (output / "source-adapter.json").write_text(json.dumps({"source": commit, "hashes": hashes, "adapter": changes}, indent=2))
         with (output / "compile.log").open("w") as log:
-            subprocess.run(["xcrun", "swiftc", "-parse-as-library", "-D", "NC_APP", "-D", "NC_APP_TEST", "-target",
+            subprocess.run(["xcrun", "swiftc", "-whole-module-optimization", "-parse-as-library", "-D", "NC_APP", "-D", "NC_APP_TEST", "-target",
                             "arm64-apple-macos13", "-module-cache-path", staging / "cache", "-o", executable,
                             *sorted(overlay.glob("*.swift")), HERE / "Oracle.swift",
-                            *([HERE / "DraftOracle.swift", "-D", "DRAFT_ORACLE"] if draft else [])], check=True, timeout=240,
+                            *([HERE / "DraftOracle.swift", "-D", "DRAFT_ORACLE"] if draft else []),
+                            *(["-D", "DRAFT_GESTURES"] if gestures else [])], check=True, timeout=240,
                            stdout=log, stderr=subprocess.STDOUT)
     env = {"HOME": str(home), "CFFIXED_USER_HOME": str(home), "TMPDIR": str(runtime),
-           "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "en_US.UTF-8"}
+           "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "en_US.UTF-8",
+           "NC_DRAFT_TEST_REAL_MODEL": "1" if model_pack else "0"}
     with (output / "oracle.log").open("w") as log:
         result = subprocess.run(["/usr/bin/sandbox-exec", "-f", sandbox, executable], cwd=runtime, env=env,
                                 stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=35)
@@ -197,5 +267,10 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--source", help="Read src from this Git object")
     parser.add_argument("--draft", action="store_true", help="Exercise the mounted draft editor")
+    parser.add_argument("--gestures", action="store_true", help="Send mouse events to a hidden draft panel")
+    parser.add_argument("--model-pack", type=Path, help="Use this verified installed model directory in the gesture test")
     args = parser.parse_args()
-    raise SystemExit(run(args.output.resolve(), args.source, args.draft))
+    if args.model_pack and not args.gestures:
+        parser.error("--model-pack requires --gestures")
+    raise SystemExit(run(args.output.resolve(), args.source, args.draft or args.gestures, args.gestures,
+                         args.model_pack.resolve() if args.model_pack else None))

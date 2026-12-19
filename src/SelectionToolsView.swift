@@ -47,7 +47,7 @@ final class SelectionKeyPanel: NSPanel {
         retainResultUndoBinding(for: resultEditor)
     }
 
-    private func retainResultUndoBinding(for editor: NSTextView) {
+    func retainResultUndoBinding(for editor: NSTextView) {
         guard resultUndoEditor !== editor || resultUndoManager !== editor.undoManager else { return }
         let center = NotificationCenter.default
         center.removeObserver(self, name: .NSUndoManagerDidUndoChange, object: resultUndoManager)
@@ -74,6 +74,13 @@ final class SelectionKeyPanel: NSPanel {
     }
 
     override func sendEvent(_ event: NSEvent) {
+        switch event.type {
+        case .mouseMoved:
+            draftProofreading?.pointerMoved(event, in: self)
+        case .scrollWheel, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            draftProofreading?.clearHover()
+        default: break
+        }
         if event.type == .keyUp, consumedKey == event.keyCode {
             consumedKey = nil
             return
@@ -83,7 +90,11 @@ final class SelectionKeyPanel: NSPanel {
         if !event.isARepeat { consumedKey = nil }
         guard !event.isARepeat else { super.sendEvent(event); return }
         let editor = firstResponder as? NSTextView
-        if editor?.hasMarkedText() == true { super.sendEvent(event); return }
+        if editor?.hasMarkedText() == true {
+            draftProofreading?.invalidate()
+            super.sendEvent(event)
+            return
+        }
         if draftProofreading?.routeKey(event) == true {
             markHandled(event.keyCode)
             return
@@ -635,15 +646,39 @@ private struct DraftProofreadControls: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(4)
                 .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 4))
-                .onHover { draft.hover(suggestion.id, entered: $0) }
+                .background(DraftHoverRegion(draft: draft, id: suggestion.id))
+                .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { _ in
+                    draft.regionMoved(suggestion.id)
+                }
+                .onHover { if !$0 { draft.pointerLeft(suggestion.id) } }
+                .onDisappear { draft.pointerLeft(suggestion.id) }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func action(_ action: ResultDraftProofreading.Action, suggestion: ResultDraftProofreading.Suggestion) -> some View {
-        Button(action.title) { draft.apply(action, to: suggestion.id) }
-            .focusable(false)
-            .help(action.shortcut)
+        Button(action.title) {
+            // SwiftUI is still handling the button's update transaction here.
+            // Revalidate and commit at the next main-queue turn.
+            DispatchQueue.main.async { draft.apply(action, to: suggestion.id) }
+        }
+        .focusable(false)
+        .help(action.shortcut)
+    }
+}
+
+private struct DraftHoverRegion: NSViewRepresentable {
+    let draft: ResultDraftProofreading
+    let id: UUID
+
+    final class RegionView: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    func makeNSView(context: Context) -> RegionView { RegionView() }
+
+    func updateNSView(_ view: RegionView, context: Context) {
+        draft.registerRegion(view, for: id, mountedAt: ProcessInfo.processInfo.systemUptime)
     }
 }
