@@ -377,6 +377,7 @@ struct ProofreadSnapshot {
 
     func replacement(_ edit: ProofreadEdit, forPresentation: Bool = false, timeout: Float? = nil,
                      canRead: () -> Bool = { true }) -> Replacement? {
+        guard InputFieldBridge.hasHostBoundWriteTransaction else { return nil }
         guard let source = Range(edit.range, in: sentence.text),
               sentence.text[source].utf16.elementsEqual(edit.old.utf16), !edit.old.isEmpty, !edit.new.isEmpty,
               !edit.old.utf16.elementsEqual(edit.new.utf16), sample.isComplete,

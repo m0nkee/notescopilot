@@ -239,7 +239,7 @@ struct SelectionToolsView: View {
                 .frame(maxWidth: .infinity, alignment: .trailing)
                 .disabled(model.writing)
             }
-            if (model.phase == .review || model.isComposingFollowUp) && model.hasInsertionTarget {
+            if (model.phase == .review || model.isComposingFollowUp) && model.showsWriteControls {
                 Text(verbatim: "\(ResultWriteAction.insert.labeledHint)  ·  \(ResultWriteAction.replace.labeledHint)")
                     .font(.caption2).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .trailing)
@@ -524,7 +524,7 @@ struct SelectionToolsView: View {
                     shortcutButton(L10n.text("Follow Up"), key: SelectionReviewKey.followUp.rawValue,
                                    symbol: compact ? "bubble.left" : nil, action: model.beginFollowUp)
                 }
-                if model.hasInsertionTarget {
+                if model.showsWriteControls {
                     shortcutButton(L10n.text("Insert"), key: SelectionReviewKey.insert.rawValue, primary: model.canInsert && !model.canWrite,
                                    symbol: compact ? "arrow.down.to.line" : nil, action: model.insertResult)
                         .disabled(!model.canInsert)

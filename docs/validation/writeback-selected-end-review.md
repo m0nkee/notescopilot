@@ -1,26 +1,22 @@
-# 选区写回与迟到范围操作
+# 选区写回与宿主事务门槛
 
-本轮以 `87512a53dc64b6cfd1a4e4f039af173992231890` 为基线。原验收记录继续保留。[2.17.0 快捷键验收](writeback-shortcuts-2.17.0.md)
+本增量以 `87512a53dc64b6cfd1a4e4f039af173992231890` 为基线。原验收和失败记录保留。[历史快捷键验收](writeback-shortcuts-2.17.0.md)
 
-| 操作 | 当前行为 |
+| 操作 | 默认行为 |
 | --- | --- |
-| 普通结果的 `I`、`A` 或 `⌃⇧⌘I` | 在核验过的原光标插入。原文仍被选中时，先将光标放到原选区末尾，保持当前结果打开，再按 `⌃⇧⌘I`。字段、窗口、文档、正文或插入位置不匹配时可以复制结果。 |
-| 普通结果的 `R` 或 `⌃⇧⌘R` | 只针对仍与原快照相符的精确选区。 |
-| 实时校对 | `⌃⇧⌘R` 和卡片替换要求精确选中标记的文字。TextEdit 悬停 Tab 同样需要精确选中。无选区和浏览器的 Tab 都保留宿主行为。保存的改法以建议显示。 |
-| 撤销 | 插入使用宿主原生撤销。校对卡片撤销要求精确选中更正后的词，写回前复核正文、样式和原字段。 |
+| 写作结果的 `I`、`A`、`R` | 结果面板命令态显示复制及手动粘贴提示。在原字段里，组合快捷键交回宿主。反复按键不会发出写请求。 |
+| 插入或追加 | 复制结果，在原应用把光标放到插入处或原选区末尾，再用宿主原生粘贴。 |
+| 替换或撤销 | 复制结果或建议，在原应用精确选中待替换的文字，再用宿主原生粘贴。撤销使用宿主原生撤销。 |
+| 实时校对 | 悬停和列表仍提供建议，可复制替换词或修正句。保存的改法显示为建议。Tab 继续交给宿主，卡片直接替换与逆向写入暂停。 |
 
-Apple Notes、TextEdit、其他外部 AppKit 控件、Safari／Chrome 地址栏和网页输入框、Electron 编辑器及富文本控件均未获得选中后一次写入的能力。macOS 26.5.2（25F84）的离屏 AppKit 文本视图公布了 `AXReplaceRangeWithText`，但对非空选区末尾的零长度请求返回成功且正文未改变。同进程 AppKit 的 `performValidatedReplacement` 可正确写入并一次撤销。该方法需要实际的 `NSTextView`，Apple 的跨应用 AX 消息 API 没有文档版本条件或撤销已提交请求的契约。其他 macOS 版本未实测范围能力。[AppKit 编辑接口](https://developer.apple.com/documentation/macos-release-notes/appkit-release-notes-for-macos-10_14?changes=l_9) · [AX 消息超时接口](https://developer.apple.com/documentation/applicationservices/1459345-axuielementsetmessagingtimeout?changes=l_4)
+Apple Notes、TextEdit、其他外部 AppKit 控件、Safari 和 Chrome 地址栏与网页输入框、Electron 编辑器及富文本控件均未启用跨进程写回。macOS 26.5.2（25F84）的离屏 AppKit 公布了 `AXReplaceRangeWithText`，对非空选区末尾的零长度请求报告成功，但正文无变化。同进程 AppKit 的 `performValidatedReplacement` 可写入并一次撤销，需要实际持有 `NSTextView`。系统 AX 接口未提供执行时比较文档版本、选区和原文的条件事务。其他 macOS 版本未实测。[AppKit 编辑接口](https://developer.apple.com/documentation/macos-release-notes/appkit-release-notes-for-macos-10_14?changes=l_9) · [AX 消息超时接口](https://developer.apple.com/documentation/applicationservices/1459345-axuielementsetmessagingtimeout?changes=l_4)
 
-纯文本网页控件也可能因 `maxlength` 等编辑限制裁剪“原选中文字加结果”的替换载荷。一组离屏 WebKit 对照在已有内容超出字段上限时，原选中的文字被平台删掉或裁剪。产品未启用这种重放。富文本不会借这一途径转换为纯文本。
+生产校对移除绝对范围派发。独立的自建 AppKit 双进程还复现了 `AXSelectedText` 在客户端超时后才第一次进入 setter，并按随后选区修改正文，或修改已经失焦的源字段。隔离命名剪贴板与自建粘贴按钮复现了迟到后写到另一输入框。后者没有验证系统菜单自身。它们分别构成已选文本写入和应用级 Paste 的宿主执行风险，默认路径均在派发前停用。读回只用于报告已发生的结果。
 
-生产校对移除了绝对范围派发。正文前缀变化、同长度词替换以及换窗后都不会有这类待执行请求。原有选择相对的 AX 写入和宿主 Paste 仍有独立的传输风险。当宿主延迟处理时，已选文本使用执行时的选区，应用级 Paste 还可使用执行时的焦点和剪贴板。离屏注入对照复现了这些顺序，未推断其在实际宿主的发生率。超时只能报告无法核验，不能取消已发送的动作。
-
-本增量供安全复验。现有选择相对写回和 Paste 的迟到风险仍阻断发布验收。需要避免该传输链路时，复制结果后在原应用中定位，并用宿主原生粘贴和撤销。
+离屏 WebKit 的普通 `input` 在已有文字超出 `maxlength` 时，可拒绝或截断“原选中文字加结果”的替换载荷。产品未启用选区重放，富文本保留在原应用中，手动粘贴与撤销由编辑器处理。
 
 ## English
 
-`I` and `A` share Insert. `R` requires the verified original selection. If the source remains selected, place the caret at its original selection end and press `Control–Shift–Command–I` with the result still open, or copy the result. When live proofreading has several suggestions, reopen the list and choose the intended row if moving the caret dismissed the card.
+In result-panel command mode, `I`, `A` and `R` show copy and paste instructions. Copy the result and paste in the original editor. To append, place the caret at the original selection’s end. To replace, select the exact text and paste over it. Undo in the original editor. Live proofreading retains its suggestions and copy actions. Host shortcuts and Tab keep their native behavior.
 
-Live Replace and TextEdit hover Tab require the exact marked text to be selected. With an empty caret, Tab stays native. Browsers retain native Tab. Saved corrections appear as suggestions. Use the original editor’s Undo for an insertion, or select the exact corrected word before choosing **Undo correction** in the proofreading card.
-
-One-key insertion from an existing selection remains unavailable in Notes, TextEdit, browser address bars and web fields, Electron editors, and other external fields. macOS 26.5.2 testing confirmed a host-local AppKit insertion with Undo and a separate accessibility acknowledgment that left the editor unchanged. Other macOS releases were outside the test run. Late selected-text and Paste delivery were reproduced as injected controls and remain release blockers. Copy the result and use the original editor’s Paste and Undo to avoid remote dispatch.
+External writeback is disabled for the current macOS hosts, including Notes, TextEdit, browser address bars, web fields and Electron editors. The macOS 26.5.2 AppKit fixtures confirmed host-local insertion with Undo and a separate AX acknowledgment that left the field unchanged. A separate two-process AppKit check demonstrated that a timed-out selected-text write could execute against a changed selection or an unfocused field. The named-pasteboard control demonstrated a late custom paste button reaching a second field. System Paste menu timing and other macOS versions remain unverified.

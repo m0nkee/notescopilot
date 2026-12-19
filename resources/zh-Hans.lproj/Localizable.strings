@@ -848,6 +848,7 @@
 "Place the caret where you want to insert, then reopen the writing tool." = "请将光标放到插入位置，再重新打开写作工具。";
 "Place the caret where you want to insert, then try again." = "请将光标放到插入位置，再试一次。";
 "Place the caret at the end of the original selection, then press %@. You can also copy the result." = "请将光标放到原选区末尾，再按 %@。也可复制结果。";
+"Copy the result, then paste it in the original app at the caret or over the text you select." = "请复制结果，然后回原应用，在光标处粘贴或选中文字后粘贴替换。";
 "Save correction for “%@” in this app" = "为此应用保存「%@」的改法";
 "Select “%@”, then click Undo correction." = "选中「%@」后，点击「撤销本次校对」。";
 "Select the exact corrected text in the original field to undo it." = "请在原输入框准确选中改后的文字，再撤销。";

@@ -652,7 +652,8 @@ final class LiveProofreadController: ObservableObject {
                 deferReconciliation(by: ProofreadReconciliation.notificationDelay)
             }
         }
-        guard ProofreadConfirmation.isPlainTab(event), case .inline = card,
+        guard InputFieldBridge.hasHostBoundWriteTransaction,
+              ProofreadConfirmation.isPlainTab(event), case .inline = card,
               let item = keyboardSuggestion else { return false }
         let host = item.snapshot.host
         guard ProofreadConfirmation.supportsTab(in: host.scope, hasWebArea: host.page != nil),
@@ -740,7 +741,8 @@ final class LiveProofreadController: ObservableObject {
 
     func routeResultKey(_ action: ResultWriteAction, in app: NSRunningApplication,
                         isEventValid: @escaping () -> Bool) -> Bool {
-        guard confirmation.applying == nil, let item = keyboardSuggestion,
+        guard InputFieldBridge.hasHostBoundWriteTransaction,
+              confirmation.applying == nil, let item = keyboardSuggestion,
               canRouteKeyboard(for: item, in: app, isEventValid: isEventValid) else { return false }
         if action == .replace {
             let host = item.snapshot.host
@@ -1159,7 +1161,7 @@ final class LiveProofreadController: ObservableObject {
             help = L10n.text("Replacement is unavailable for this field or formatting. You can copy the suggestion.")
         }
         if let help { view.addArrangedSubview(row([NSTextField(wrappingLabelWithString: help)], buttons: [])) }
-        if insertable, (item.snapshot.host.selectedRange?.length ?? 0) > 0 {
+        if insertable, InputFieldBridge.hasHostBoundWriteTransaction, (item.snapshot.host.selectedRange?.length ?? 0) > 0 {
             let hint = L10n.format(ResultWriteAction.selectionEndHelp, ResultWriteAction.insert.hint)
             view.addArrangedSubview(row([NSTextField(wrappingLabelWithString: hint)], buttons: []))
         }
@@ -1369,7 +1371,7 @@ final class LiveProofreadController: ObservableObject {
                 }
             }), at: 0)
         }
-        if insertable {
+        if insertable && InputFieldBridge.hasHostBoundWriteTransaction {
             buttons.append((keyboard ? ResultWriteAction.insert.labeledHint : L10n.text("Insert"),
                             { [weak self] in self?.insertSuggestion(item) }))
         }

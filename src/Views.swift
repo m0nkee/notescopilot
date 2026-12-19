@@ -629,8 +629,10 @@ struct PanelView: View {
                 .help(L10n.text("Discard Result"))
             }
             HStack(spacing: 8) {
-                resultWriteButton(.insert)
-                resultWriteButton(.replace)
+                if InputFieldBridge.hasHostBoundWriteTransaction {
+                    resultWriteButton(.insert)
+                    resultWriteButton(.replace)
+                }
                 Button {
                     let pb = NSPasteboard.general
                     pb.clearContents()
@@ -657,7 +659,9 @@ struct PanelView: View {
     private func resultWriteButton(_ intent: ResultWriteAction) -> some View {
         let target = engine.outputWriteTarget
         let help: String
-        if intent == .replace && target?.canReplace == false {
+        if !InputFieldBridge.hasHostBoundWriteTransaction {
+            help = L10n.text(ResultWriteAction.manualWrite)
+        } else if intent == .replace && target?.canReplace == false {
             help = L10n.text(ResultWriteAction.selectFirst)
         } else if intent == .insert && target?.originallySelected == true {
             help = L10n.format(ResultWriteAction.selectionEndHelp, intent.hint)
@@ -726,7 +730,7 @@ struct PanelView: View {
     private var footerBar: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
-                if engine.pendingResult.isEmpty {
+                if engine.pendingResult.isEmpty && InputFieldBridge.hasHostBoundWriteTransaction {
                     resultWriteButton(.insert)
                     resultWriteButton(.replace)
                 }

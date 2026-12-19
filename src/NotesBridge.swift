@@ -363,6 +363,7 @@ final class NotesBridge {
     @MainActor
     func writeInstruction(_ text: String, action: ResultWriteAction, anchor: CFRange?, html: String?,
                           into target: InstructionCaret, isValid: () -> Bool) async -> InstructionWriteResult {
+        guard InputFieldBridge.hasHostBoundWriteTransaction else { return .manual }
         let stale = L10n.text("Writing was canceled because the original note, cursor, or text changed.")
         let original = target.snapshot
         let editor = original.element

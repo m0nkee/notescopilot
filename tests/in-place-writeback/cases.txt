@@ -38,3 +38,6 @@ no-range-dispatch-focus-loss
 negative-control-late-selected-text-uses-host-selection
 foreground-selected-ack-without-write
 negative-control-late-menu-paste-resolves-new-focus
+product-live-select-and-caret-keys-pass-native
+product-result-disables-selected-text
+product-result-disables-menu-paste

@@ -56,6 +56,8 @@ def stage(sources, dest, harness):
                 "on: .general, isReady:": "on: Fixture.board, isReady:",
                 'app.bundleIdentifier == "com.apple.TextEdit"': 'Fixture.scope == "com.apple.TextEdit"',
                 "ProcessInfo.processInfo.operatingSystemVersion": "Fixture.osVersion",
+                "static let hasHostBoundWriteTransaction = false":
+                    "static var hasHostBoundWriteTransaction: Bool { Fixture.referenceTransportEnabled }",
             })
         if path.name == "LiveProofread.swift":
             panel = "private func panel(_ view: NSView, at anchor: CGRect, in window: ProofreadPanel) {"
@@ -135,8 +137,12 @@ def run(output, commit):
     behavior = [case for case in cases if not case.get("risk_control")]
     risk_controls = [case for case in cases if case.get("risk_control")]
     expected_behavior = sum(not name.startswith("negative-control-") for name in expected)
-    print(f"{sum(case['passed'] for case in behavior)}/{expected_behavior} behavior checks passed. "
-          f"{sum(case['passed'] for case in risk_controls)}/{len(expected) - expected_behavior} negative controls reproduced. "
+    for reference in (False, True):
+        subset = [case for case in behavior if bool(case.get("reference_transport")) == reference]
+        if subset:
+            label = "Enabled-transport reference" if reference else "Default behavior"
+            print(f"{label}: {sum(case['passed'] for case in subset)}/{len(subset)} passed.")
+    print(f"Negative controls: {sum(case['passed'] for case in risk_controls)}/{len(expected) - expected_behavior} reproduced. "
           f"Results in {output}")
     return 0 if correct else 1
 

@@ -101,6 +101,7 @@ enum Fixture {
     @MainActor static var deferSelectedText: ((Editor, String) -> Void)?
     @MainActor static var deferPaste: (() -> Void)?
     @MainActor static var selectedTextDoesNotWrite = false
+    @MainActor static var referenceTransportEnabled = false
     @MainActor static var secure = false
     private static let menuBar = AXUIElementCreateApplication(43001)
     private static let heading = AXUIElementCreateApplication(43002)
@@ -445,6 +446,7 @@ final class Trial {
         check(Fixture.writes.count == writes, "expected \(writes) dispatched writes, got \(Fixture.writes.count)")
         let result: [String: Any] = ["case": label, "passed": errors.isEmpty, "errors": errors, "requests": Fixture.requests,
                                      "risk_control": label.hasPrefix("negative-control-"),
+                                     "reference_transport": Fixture.referenceTransportEnabled,
                                      "writes": Fixture.writes, "gestures": gestures, "mark_orders": Fixture.markOrders,
                                      "labels": Fixture.labels, "text": a.body.string, "cursor": [a.selection.location, a.selection.length],
                                      "status": controller.status, "browser_navigation": Fixture.navigationCount]
@@ -462,14 +464,15 @@ struct Oracle {
         UserDefaults.standard.set(true, forKey: ProofreadPreferences.enabled)
         UserDefaults.standard.set(false, forKey: ProofreadPreferences.edgeStatus)
         var passed = true
-        func run(_ label: String, web: Bool = false, text: String = Editor.text, writes: Int = 0,
+        func run(_ label: String, web: Bool = false, text: String = Editor.text, writes: Int = 0, reference: Bool = true,
                  _ check: (Trial) async -> Void) async {
             let trial = Trial(label, web: web, text: text)
+            Fixture.referenceTransportEnabled = reference
             await check(trial)
             passed = trial.finish(writes: writes) && passed
         }
         let command = ResultWriteAction.cgModifiers
-        await run("unarmed-native-tab-and-letter") { t in
+        await run("unarmed-native-tab-and-letter", reference: false) { t in
             t.check(t.press(48) == [false, false], "native Tab must pass")
             t.check(t.press(7, typedText: "x") == [false, false], "native x must pass")
             t.check(t.a.body.string == Editor.text + "\tx" && t.a.selection == t.a.end, "native text or caret differs")
@@ -812,7 +815,7 @@ struct Oracle {
             t.check(changed.message?.contains("changed") == true && t.a.body.string == Editor.text + "。", "changed text was treated as original")
         }
         for change in ["prefix-before-readback", "prefix-after-timeout", "same-length-replacement", "focus-loss"] {
-            await run("no-range-dispatch-\(change)") { t in
+            await run("no-range-dispatch-\(change)", reference: false) { t in
                 Fixture.advertisesRange = true
                 Fixture.loseWriteAcknowledgment = true
                 var delayed: (() -> Void)?
@@ -880,6 +883,38 @@ struct Oracle {
             delayed?()
             t.check(t.a.body == t.a.original && t.c.body.string == "审批fixture clipboard需要重新确认。",
                     "control did not reproduce late menu resolution and clipboard restoration race")
+        }
+        await run("product-live-select-and-caret-keys-pass-native", reference: false) { t in
+            Fixture.advertisesRange = true
+            t.seed()
+            t.check(Fixture.clicks["Copy replacement"] != nil && Fixture.clicks["Replace marked text"] == nil &&
+                    Fixture.clicks[ResultWriteAction.insert.labeledHint] == nil, "a disabled mutation is still advertised")
+            t.select(Editor.target)
+            t.check(t.press(15, flags: command, deliverNative: false) == [false, false], "R intercepted a native gesture")
+            t.check(t.press(34, flags: command, deliverNative: false) == [false, false], "I intercepted a native gesture")
+            t.check(t.press(48, repeatKey: true, deliverNative: false) == [false, false, false], "Tab intercepted a selected native gesture")
+            t.check(t.a.body == t.a.original && t.a.selection == Editor.target, "disabled correction changed the field")
+        }
+        for web in [false, true] {
+            await run(web ? "product-result-disables-menu-paste" : "product-result-disables-selected-text", web: web, reference: false) { t in
+                t.select(Editor.target)
+                guard let target = InstructionInsertionTarget.capture(in: .current) else {
+                    t.check(false, "could not bind a readable selection"); return
+                }
+                let prompt = L10n.text(ResultWriteAction.manualWrite)
+                t.check(!target.canRouteHostShortcut(), "a disabled result would intercept a host key")
+                let insert = await target.write(.insert, text: "新", isValid: { true })
+                let replace = await target.write(.replace, text: "新", isValid: { true })
+                t.check(insert.message == prompt && replace.message == prompt, "selected result lacks manual guidance")
+                t.select(NSRange(location: NSMaxRange(Editor.target), length: 0))
+                let caret = await target.write(.insert, text: "新", isValid: { true })
+                var wouldDispatch = false
+                let paste = await InputFieldBridge.writeVerified("新", into: .current,
+                    at: CFRange(location: NSMaxRange(Editor.target), length: 0), isReady: { _ in true },
+                    willDispatch: { wouldDispatch = true }, readBack: { .verified })
+                t.check(caret.message == prompt && paste == prompt && !wouldDispatch, "the clipboard transaction bypassed the gate")
+                t.check(t.a.body == t.a.original && Fixture.board.string(forType: .string) == "fixture clipboard", "disabled result changed the editor or clipboard")
+            }
         }
         exit(passed ? 0 : 1)
     }

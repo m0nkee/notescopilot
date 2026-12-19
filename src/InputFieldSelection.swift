@@ -12,6 +12,7 @@ enum ResultWriteAction: String {
     static let relevantCGModifiers: CGEventFlags = [.maskControl, .maskShift, .maskCommand, .maskAlternate, .maskSecondaryFn, .maskHelp]
     static let selectFirst = "Select the text you want to replace, then reopen the writing tool."
     static let selectionEndHelp = "Place the caret at the end of the original selection, then press %@. You can also copy the result."
+    static let manualWrite = "Copy the result, then paste it in the original app at the caret or over the text you select."
     static let unavailable = "Writing is unavailable in this field. You can still copy the result."
 
     var hint: String { Self.modifierHint + rawValue.uppercased() }
@@ -60,7 +61,7 @@ enum ResultWriteAction: String {
 }
 
 enum InstructionWriteResult {
-    case written, needsSelectionEnd, failed(String)
+    case written, needsSelectionEnd, manual, failed(String)
 
     init(_ error: String?) { self = error.map(Self.failed) ?? .written }
 
@@ -68,6 +69,7 @@ enum InstructionWriteResult {
         switch self {
         case .written: return nil
         case .needsSelectionEnd: return L10n.format(ResultWriteAction.selectionEndHelp, ResultWriteAction.insert.hint)
+        case .manual: return L10n.text(ResultWriteAction.manualWrite)
         case .failed(let message): return message
         }
     }
@@ -524,7 +526,8 @@ struct InstructionInsertionTarget {
     }
 
     func canRouteHostShortcut() -> Bool {
-        guard !foreground.switchedAway, NSWorkspace.shared.frontmostApplication?.processIdentifier == application.processIdentifier else {
+        guard InputFieldBridge.hasHostBoundWriteTransaction, !foreground.switchedAway,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == application.processIdentifier else {
             return false
         }
         let app = AXUIElementCreateApplication(application.processIdentifier)
@@ -560,6 +563,7 @@ struct InstructionInsertionTarget {
                isValid: @escaping () -> Bool) async -> InstructionWriteResult {
         guard isValid(), !Task.isCancelled else { return .failed(L10n.text("Operation canceled.")) }
         guard !text.isEmpty else { return .written }
+        guard InputFieldBridge.hasHostBoundWriteTransaction else { return .manual }
         guard action != .replace || canReplace else { return .failed(L10n.text(ResultWriteAction.selectFirst)) }
         guard !foreground.switchedAway else { return .failed(L10n.text("The original app, text field, or selection changed.")) }
         guard ResultWriteClaim.begin() else { return .failed(L10n.text("Another write is in progress.")) }
@@ -597,6 +601,11 @@ struct InstructionInsertionTarget {
 
 @MainActor
 enum InputFieldBridge {
+    // AXSelectedText and application-menu Paste can execute after a timeout with a different
+    // selection or first responder. Current external hosts supply no transaction that checks
+    // the captured document and target at execution time.
+    static let hasHostBoundWriteTransaction = false
+
     struct InstructionFieldSnapshot {
         let value: String
         let range: CFRange
@@ -1033,6 +1042,7 @@ enum InputFieldBridge {
     static func pasteText(_ text: String, html: String? = nil, into app: NSRunningApplication,
                           isReady: () -> Bool, willDispatch: () -> Void = {},
                           verify: () async -> String?) async -> String? {
+        guard hasHostBoundWriteTransaction else { return L10n.text(ResultWriteAction.manualWrite) }
         guard !pasteInProgress, let item = pasteItem(in: app, retainingStyle: html != nil) else {
             return L10n.text("Paste is unavailable in this app.")
         }
@@ -1095,6 +1105,7 @@ enum InputFieldBridge {
 
     static func writeInstruction(_ text: String, action: ResultWriteAction, anchor: CFRange?, into target: InstructionCaret,
                                  isValid: () -> Bool) async -> InstructionWriteResult {
+        guard hasHostBoundWriteTransaction else { return .manual }
         let stale = L10n.text("The original app, text field, or selection changed.")
         let app = target.host.application
         let field = target.field

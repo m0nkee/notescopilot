@@ -651,7 +651,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
             (reviewMode == .preview || reviewMode == .edit) && !IsSecureEventInputEnabled()
     }
     var canWrite: Bool {
-        hasWritableResult && hasReplacementTarget && permitsWriteTarget && !staleSelection
+        hasWritableResult && showsWriteControls && hasReplacementTarget && permitsWriteTarget && !staleSelection
     }
 
     func showLauncher(at anchor: TextSelectionAnchor, onNewDrag: @escaping () -> Void = {}) {
@@ -1068,7 +1068,8 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         guard isSourceAllowed else { hide(); return }
         status = request.lastError.map {
             result.isEmpty ? $0 : L10n.format("The previous result is still available. %@", $0)
-        } ?? (!result.isEmpty && !hasInsertionTarget ? L10n.text(ResultWriteAction.unavailable) : "")
+        } ?? (!result.isEmpty && !showsWriteControls
+              ? L10n.text(hasInsertionTarget ? ResultWriteAction.manualWrite : ResultWriteAction.unavailable) : "")
         resultVersion = UUID()
         if hasInsertionTarget && !result.isEmpty && request.lastError == nil {
             switch request.selection {
@@ -1121,13 +1122,19 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     var hasInsertionTarget: Bool { insertionTarget != nil || (notes.hasInjectedWriteback && hasNotesTarget) }
+    var showsWriteControls: Bool {
+        (insertionTarget != nil && InputFieldBridge.hasHostBoundWriteTransaction) || (notes.hasInjectedWriteback && hasNotesTarget)
+    }
     var insertHint: String {
-        insertionTarget?.originallySelected == true
+        if insertionTarget != nil, !InputFieldBridge.hasHostBoundWriteTransaction {
+            return L10n.text(ResultWriteAction.manualWrite)
+        }
+        return insertionTarget?.originallySelected == true
             ? L10n.format(ResultWriteAction.selectionEndHelp, ResultWriteAction.insert.hint)
             : ResultWriteAction.insert.labeledHint
     }
     var canInsert: Bool {
-        hasWritableResult && hasInsertionTarget && permitsWriteTarget && !staleSelection
+        hasWritableResult && showsWriteControls && permitsWriteTarget && !staleSelection
     }
     var canFollowUp: Bool {
         phase == .review && !writing && !result.isEmpty
@@ -1137,6 +1144,10 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     @discardableResult
     func performResultKey(_ intent: ResultWriteAction, isEventValid: @escaping () -> Bool = { true }) -> Bool {
         guard hasWritableResult else { return false }
+        if insertionTarget != nil, !InputFieldBridge.hasHostBoundWriteTransaction {
+            status = L10n.text(ResultWriteAction.manualWrite)
+            return true
+        }
         if intent == .replace && hasInsertionTarget && !hasReplacementTarget {
             status = L10n.text(ResultWriteAction.selectFirst)
             return true
@@ -1184,7 +1195,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
             guard self.sessionID == session else { return }
             self.writing = false
             switch outcome {
-            case .needsSelectionEnd:
+            case .needsSelectionEnd, .manual:
                 self.status = outcome.message ?? ""
                 self.present(before)
             case .failed(let error):

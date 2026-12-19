@@ -621,6 +621,10 @@ final class ChatEngine: ObservableObject {
     @discardableResult
     func performResultKey(_ action: ResultWriteAction, isEventValid: @escaping () -> Bool = { true }) -> Bool {
         guard canInsertOutput, let target = outputWriteTarget, !IsSecureEventInputEnabled() else { return false }
+        guard InputFieldBridge.hasHostBoundWriteTransaction else {
+            lastError = L10n.text(ResultWriteAction.manualWrite)
+            return true
+        }
         if action == .replace && !target.canReplace {
             lastError = L10n.text(ResultWriteAction.selectFirst)
             return true
@@ -650,7 +654,10 @@ final class ChatEngine: ObservableObject {
             }
             guard operationGeneration == generation, pendingReviewID == reviewID else { return }
             lastError = outcome.message
-            if case .needsSelectionEnd = outcome { return }
+            switch outcome {
+            case .needsSelectionEnd, .manual: return
+            default: break
+            }
             outputWriteTarget = nil
             if case .written = outcome {
                 nextWriteTarget = nil
