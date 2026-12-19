@@ -14,6 +14,11 @@ enum ResultWriteAction: String {
     static let selectionEndHelp = "Place the caret at the end of the original selection, then press %@. You can also copy the result."
     static let manualWrite = "Copy the result, then paste it in the original app at the caret or over the text you select."
     static let unavailable = "Writing is unavailable in this field. You can still copy the result."
+    static let noOutput = "There’s no result available to write."
+
+    static func hasOutput(_ text: String) -> Bool {
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     var hint: String { Self.modifierHint + rawValue.uppercased() }
     var title: String { L10n.text(self == .insert ? "Insert" : "Replace") }
@@ -562,7 +567,7 @@ struct InstructionInsertionTarget {
     func write(_ action: ResultWriteAction, text: String, html: String? = nil,
                isValid: @escaping () -> Bool) async -> InstructionWriteResult {
         guard isValid(), !Task.isCancelled else { return .failed(L10n.text("Operation canceled.")) }
-        guard !text.isEmpty else { return .written }
+        guard ResultWriteAction.hasOutput(text) else { return .failed(L10n.text(ResultWriteAction.noOutput)) }
         guard InputFieldBridge.hasHostBoundWriteTransaction else { return .manual }
         guard action != .replace || canReplace else { return .failed(L10n.text(ResultWriteAction.selectFirst)) }
         guard !foreground.switchedAway else { return .failed(L10n.text("The original app, text field, or selection changed.")) }
@@ -1105,6 +1110,7 @@ enum InputFieldBridge {
 
     static func writeInstruction(_ text: String, action: ResultWriteAction, anchor: CFRange?, into target: InstructionCaret,
                                  isValid: () -> Bool) async -> InstructionWriteResult {
+        guard ResultWriteAction.hasOutput(text) else { return .failed(L10n.text(ResultWriteAction.noOutput)) }
         guard hasHostBoundWriteTransaction else { return .manual }
         let stale = L10n.text("The original app, text field, or selection changed.")
         let app = target.host.application

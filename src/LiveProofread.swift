@@ -1382,7 +1382,7 @@ final class LiveProofreadController: ObservableObject {
 
     private func insertSuggestion(_ item: Suggestion, isEventValid: @escaping () -> Bool = { true }) {
         let host = item.snapshot.host
-        guard isEventValid(), valid(item) else { return }
+        guard InputFieldBridge.hasHostBoundWriteTransaction, isEventValid(), valid(item) else { return }
         guard host.selectedRange?.length == 0 else {
             status = L10n.format(ResultWriteAction.selectionEndHelp, ResultWriteAction.insert.hint)
             return
@@ -1590,6 +1590,7 @@ final class LiveProofreadController: ObservableObject {
     }
 
     private func showUndo(_ item: Suggestion, after: ProofreadSnapshot, visible: NSRange?, viewport: CGRect?) {
+        guard InputFieldBridge.hasHostBoundWriteTransaction else { undoPanel.orderOut(nil); return }
         let edit = ProofreadEdit(old: item.edit.new, new: item.edit.old,
                                  range: NSRange(location: item.edit.range.location, length: item.edit.new.utf16.count),
                                  confidence: 1, source: item.edit.source)

@@ -479,7 +479,7 @@ final class ChatEngine: ObservableObject {
     @Published var tokensEstimated = false
     @Published var totalPromptTokens = 0
     @Published var totalCompletionTokens = 0
-    /// 全局斜杠命令置位：本轮完成后自动把结果回写到 Notes 光标处
+    /// 全局斜杠命令置位：本轮完成后在主面板展示结果评审。
     var autoInsertNext = false
     /// 斜杠命令完成后待确认的结果（review 制：不自动插入，用户在面板确认后回写）
     @Published var pendingResult = "" {
@@ -612,30 +612,42 @@ final class ChatEngine: ObservableObject {
     }
 
     var resultToWrite: String { pendingResult.isEmpty ? output : pendingResult }
-    var canInsertOutput: Bool {
-        guard !busy, !writingOutput, !resultToWrite.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+    private var hasResultToWrite: Bool {
+        !busy && !writingOutput && ResultWriteAction.hasOutput(resultToWrite)
+    }
+    var hasCompletedResultToInsert: Bool { responseState == .completed && hasResultToWrite }
+
+    func canPerformResultKey(_ action: ResultWriteAction) -> Bool {
+        guard InputFieldBridge.hasHostBoundWriteTransaction, hasResultToWrite, !IsSecureEventInputEnabled(),
               let target = outputWriteTarget else { return false }
-        return SelectionScope.allowsResultWrite(in: target.application)
+        return SelectionScope.allowsResultWrite(in: target.application) && (action != .replace || target.canReplace)
     }
 
     @discardableResult
     func performResultKey(_ action: ResultWriteAction, isEventValid: @escaping () -> Bool = { true }) -> Bool {
-        guard canInsertOutput, let target = outputWriteTarget, !IsSecureEventInputEnabled() else { return false }
-        guard InputFieldBridge.hasHostBoundWriteTransaction else {
-            lastError = L10n.text(ResultWriteAction.manualWrite)
-            return true
-        }
-        if action == .replace && !target.canReplace {
-            lastError = L10n.text(ResultWriteAction.selectFirst)
-            return true
-        }
+        guard canPerformResultKey(action), let target = outputWriteTarget, isEventValid() else { return false }
         writeOutput(action, target: target, isEventValid: isEventValid)
         return true
     }
 
-    func insertOutput(at target: InstructionInsertionTarget) {
-        guard responseState == .completed, !busy, !writingOutput else { return }
-        writeOutput(.insert, target: target)
+    func insertOutputFromPrompt() {
+        guard !performResultKey(.insert) else { return }
+        lastError = L10n.text(promptInsertionUnavailable)
+    }
+
+    var promptInsertionUnavailable: String {
+        guard hasResultToWrite else { return ResultWriteAction.noOutput }
+        return InputFieldBridge.hasHostBoundWriteTransaction ? ResultWriteAction.unavailable : ResultWriteAction.manualWrite
+    }
+
+    var canSaveOutput: Bool { !busy && ResultWriteAction.hasOutput(output) }
+
+    func saveOutputAsNote() {
+        guard canSaveOutput else {
+            lastError = L10n.text("There’s no result available to save.")
+            return
+        }
+        lastError = NotesBridge.shared.createNewNote(output, html: MarkdownDocument.html(output))
     }
 
     private func writeOutput(_ action: ResultWriteAction, target: InstructionInsertionTarget,

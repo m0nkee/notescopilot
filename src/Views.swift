@@ -82,6 +82,7 @@ struct PromptTextView: NSViewRepresentable {
     var onSuggestions: ([SlashCommand], Int?) -> Void
     var onMove: (Int) -> Void
     var onAccept: (SlashCommand) -> Void
+    var canAcceptWithKey: (SlashCommand) -> Bool = { _ in true }
     var onRun: () -> Void
     var onCancelSuggestions: () -> Void
     var selectedIndex: () -> Int
@@ -202,8 +203,7 @@ struct PromptTextView: NSViewRepresentable {
                     parent.onMove(1)
                     return true
                 case #selector(NSResponder.insertTab(_:)):
-                    acceptCurrent()
-                    return true
+                    return acceptCurrent()
                 case #selector(NSResponder.cancelOperation(_:)):
                     parent.onCancelSuggestions()
                     suggestionsDismissed = true
@@ -220,21 +220,22 @@ struct PromptTextView: NSViewRepresentable {
                     return true
                 }
                 if active && !suggestions.isEmpty {
-                    acceptCurrent()
-                    return true
+                    return acceptCurrent()
                 }
             }
             return false
         }
 
-        private func acceptCurrent() {
+        private func acceptCurrent() -> Bool {
             let idx = parent.selectedIndex()
-            guard suggestions.indices.contains(idx) else { return }
+            guard suggestions.indices.contains(idx) else { return true }
             let cmd = suggestions[idx]
+            guard parent.canAcceptWithKey(cmd) else { return false }
             suggestionsDismissed = true
             active = false
             suggestions = []
             parent.onAccept(cmd)
+            return true
         }
     }
 }
@@ -467,7 +468,7 @@ struct PanelView: View {
                                 .font(.system(size: 11, design: .monospaced))
                                 .foregroundColor(.purple)
                                 .frame(minWidth: 70, alignment: .leading)
-                            Text(cmd.detail)
+                            Text(commandDetail(cmd))
                                 .font(.caption).foregroundColor(.secondary)
                                 .lineLimit(1)
                             Spacer()
@@ -512,6 +513,13 @@ struct PanelView: View {
                                        : (selectedIdx + delta + suggestions.count) % suggestions.count
                                },
                                onAccept: { cmd in perform(cmd) },
+                               canAcceptWithKey: { cmd in
+                                   switch cmd.action {
+                                   case .insertOutput: return engine.canPerformResultKey(.insert)
+                                   case .saveAsNote: return engine.canSaveOutput
+                                   default: return true
+                                   }
+                               },
                                onRun: {
                                    suggestions = []
                                    engine.run(prompt: prompt)
@@ -609,14 +617,14 @@ struct PanelView: View {
         }
     }
 
-    // MARK: AI 结果 review 横幅（斜杠命令完成后确认再写回，防误写）
+    // MARK: 斜杠命令结果评审
 
     private var reviewBanner: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: "wand.and.stars")
                     .foregroundStyle(.purple)
-                Text(L10n.text("Review the AI result before writing"))
+                Text(L10n.text("Review the AI result"))
                     .font(.system(size: 12, weight: .medium))
                 Spacer()
                 Button {
@@ -629,10 +637,7 @@ struct PanelView: View {
                 .help(L10n.text("Discard Result"))
             }
             HStack(spacing: 8) {
-                if InputFieldBridge.hasHostBoundWriteTransaction {
-                    resultWriteButton(.insert)
-                    resultWriteButton(.replace)
-                }
+                resultWriteControls
                 Button {
                     let pb = NSPasteboard.general
                     pb.clearContents()
@@ -656,26 +661,22 @@ struct PanelView: View {
         .transition(.move(edge: .top).combined(with: .opacity))
     }
 
+    @ViewBuilder private var resultWriteControls: some View {
+        if engine.canPerformResultKey(.insert) { resultWriteButton(.insert) }
+        if engine.canPerformResultKey(.replace) { resultWriteButton(.replace) }
+    }
+
     private func resultWriteButton(_ intent: ResultWriteAction) -> some View {
-        let target = engine.outputWriteTarget
-        let help: String
-        if !InputFieldBridge.hasHostBoundWriteTransaction {
-            help = L10n.text(ResultWriteAction.manualWrite)
-        } else if intent == .replace && target?.canReplace == false {
-            help = L10n.text(ResultWriteAction.selectFirst)
-        } else if intent == .insert && target?.originallySelected == true {
-            help = L10n.format(ResultWriteAction.selectionEndHelp, intent.hint)
-        } else {
-            help = intent.labeledHint
-        }
+        let help = intent == .insert && engine.outputWriteTarget?.originallySelected == true
+            ? L10n.format(ResultWriteAction.selectionEndHelp, intent.hint)
+            : intent.labeledHint
         return Button {
             engine.performResultKey(intent)
         } label: {
-            Text(verbatim: "\(intent.title)  \(intent.rawValue.uppercased()) / \(intent.hint)")
+            Text(verbatim: intent.labeledHint)
         }
         .help(help)
         .controlSize(.small)
-        .disabled(!engine.canInsertOutput)
     }
 
     // MARK: 输出区
@@ -730,10 +731,7 @@ struct PanelView: View {
     private var footerBar: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
-                if engine.pendingResult.isEmpty && InputFieldBridge.hasHostBoundWriteTransaction {
-                    resultWriteButton(.insert)
-                    resultWriteButton(.replace)
-                }
+                if engine.pendingResult.isEmpty { resultWriteControls }
                 Button(L10n.text("Copy")) {
                     let pb = NSPasteboard.general
                     pb.clearContents()
@@ -741,13 +739,11 @@ struct PanelView: View {
                 }
                 .disabled(engine.output.isEmpty || engine.busy)
                 Button {
-                    if let err = NotesBridge.shared.createNewNote(engine.output, html: MarkdownDocument.html(engine.output)) {
-                        engine.lastError = err
-                    }
+                    engine.saveOutputAsNote()
                 } label: {
                     Label(L10n.text("Save as New Note"), systemImage: "doc.badge.plus")
                 }
-                .disabled(engine.output.isEmpty || engine.busy)
+                .disabled(!engine.canSaveOutput)
                 Spacer()
                 if !axTrusted {
                     Button(L10n.text("Grant Accessibility Access")) { NotesBridge.shared.requestTrust() }
@@ -795,6 +791,12 @@ struct PanelView: View {
         engine.run(prompt: prompt)
     }
 
+    private func commandDetail(_ cmd: SlashCommand) -> String {
+        guard case .insertOutput = cmd.action else { return cmd.detail }
+        return L10n.text(engine.canPerformResultKey(.insert)
+                         ? "Insert the current result at the Notes cursor" : engine.promptInsertionUnavailable)
+    }
+
     private func perform(_ cmd: SlashCommand) {
         suggestions = []
         switch cmd.action {
@@ -807,11 +809,9 @@ struct PanelView: View {
         case .newSession:
             engine.beginSession()
         case .insertOutput:
-            if !engine.performResultKey(.insert) { engine.lastError = L10n.text(ResultWriteAction.unavailable) }
+            engine.insertOutputFromPrompt()
         case .saveAsNote:
-            if let err = NotesBridge.shared.createNewNote(engine.output, html: MarkdownDocument.html(engine.output)) {
-                engine.lastError = err
-            }
+            engine.saveOutputAsNote()
         case .openSettings:
             NotificationCenter.default.post(name: .init("nc.openSettings"), object: nil)
         case .format(let style):
@@ -2088,20 +2088,20 @@ struct SettingsView: View {
                         Text(L10n.text("An allowlist restricts selection tools to listed apps. A blocklist excludes listed apps. Running an AI action sends the selected text to the active model. These settings store app identifiers only."))
                             .font(.caption).foregroundColor(.orange)
                     } else {
-                        Text(L10n.text("Select text in a note to proofread, polish, or enter an instruction. Review the result before replacing the selection or appending it."))
+                        Text(L10n.text("Select text in a note to proofread, polish, or enter an instruction. You can review and copy the result."))
                             .font(.caption).foregroundColor(.secondary)
                     }
                 }
-                Text(L10n.text("The automatic button requires Accessibility access. Writing back to Notes also requires Notes Automation access. You can open the tools manually from the macOS Services menu."))
+                Text(L10n.text("The automatic button requires Accessibility access. You can open the tools manually from the macOS Services menu."))
                     .font(.caption).foregroundColor(.secondary)
             }
             card("slash.circle", L10n.text("Notes Slash Commands")) {
                 Toggle(L10n.text("Show the command menu when you type / in a note"), isOn: $slashGlobal)
                     .toggleStyle(.switch)
                 if slashGlobal {
-                    Text(L10n.text("Type / to click a command, or type an alias such as /polish, /summarize, or /translate followed by a space. Commands use the selection or current paragraph. Review AI results before writing them back. Accessibility and Notes Automation access are required to identify the note and write to it."))
+                    Text(L10n.text("Type / to choose a command, or type an alias such as /polish, /summarize, or /translate followed by a space. AI results open for review. Notes slash commands require Accessibility and Notes Automation access."))
                         .font(.caption).foregroundColor(.secondary)
-                    Text(L10n.text("Filter by command name or alias. With Accessibility access, use ↑↓ to select, Return to run, and Esc to close. You can also click a command."))
+                    Text(L10n.text("Filter by command name or alias. With Accessibility access, use ↑↓ to select, Return to run an available command, and Esc to close."))
                         .font(.caption2).foregroundColor(.secondary)
                 }
             }

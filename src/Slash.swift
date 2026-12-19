@@ -364,7 +364,7 @@ func buildUncachedSlashCommands() -> [SlashCommand] {
         SlashCommand(name: "新会话", titleKey: "New Chat", alias: "new",
                      detail: L10n.text("Clear the chat history and result"), action: .newSession),
         SlashCommand(name: "插入笔记", titleKey: "Insert into Note", alias: "insert",
-                     detail: L10n.text("Insert the current result at the Notes cursor"), action: .insertOutput),
+                     detail: L10n.text("In-place result insertion is unavailable in the note body"), action: .insertOutput),
         SlashCommand(name: "存为新笔记", titleKey: "Save as New Note", alias: "savenote",
                      detail: L10n.text("Save the current result as a new note"), action: .saveAsNote),
         SlashCommand(name: "停止", titleKey: "Stop", alias: "stop",
@@ -1152,7 +1152,7 @@ final class KeywordListener {
         return prefix.count == 1 ? prefix[0] : nil  // 前缀歧义则不触发
     }
 
-    /// 在捕获的 Notes 目标执行斜杠；验证删除完成后再读取上下文和运行命令。
+    /// 在捕获的 Notes 目标执行斜杠。独立动作在清理命令并验证目标后运行。
 @MainActor
 static func performGlobalSlash(_ cmd: SlashCommand, deleteCount: Int,
                                target: NotesBridge.SelectionSnapshot? = nil, expectedToken: String? = nil,
@@ -1163,8 +1163,41 @@ static func performGlobalSlash(_ cmd: SlashCommand, deleteCount: Int,
     let token = (target.documentText as NSString).substring(with: NSRange(location: range.location, length: range.length))
     let normalized = token.replacingOccurrences(of: "／", with: "/")
     guard normalized.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/"),
-          expectedToken.map({ $0.replacingOccurrences(of: "／", with: "/") == normalized }) ?? true,
-          NotesCommandExecution.shared.claim(target, allowRepeat: isExplicitSelection) else { return }
+          expectedToken.map({ $0.replacingOccurrences(of: "／", with: "/") == normalized }) ?? true else { return }
+    #if NC_APP
+    let engine = (NSApp.delegate as? AppDelegate)?.engine
+    let failure: String?
+    switch cmd.action {
+    case .insertOutput:
+        // This action needs a single host transaction that replaces the command range
+        // with the result. The external Notes bridge cannot commit that operation.
+        failure = engine?.hasCompletedResultToInsert == true
+            ? "In-place insertion is unavailable in Notes. The command was kept."
+            : "There’s no completed result to insert. The command was kept."
+    case .saveAsNote:
+        failure = engine?.canSaveOutput == true ? nil : "There’s no result available to save. The command was kept."
+    default:
+        failure = nil
+    }
+    switch cmd.action {
+    case .insertOutput, .saveAsNote:
+        guard let app = NSWorkspace.shared.frontmostApplication,
+              AXText.hasCommittedWritingInput(target.element, in: AXUIElementCreateApplication(app.processIdentifier)),
+              NotesBridge.shared.isCurrent(target) else { return }
+    default:
+        break
+    }
+    if let failure {
+        guard NotesCommandExecution.shared.claim(target, allowRepeat: isExplicitSelection) else { return }
+        defer { NotesCommandExecution.shared.release(suppressUnchangedTarget: true, commandRange: range) }
+        SlashSuggestPanel.shared.showFailure(L10n.text(failure), at: target.bounds)
+        return
+    }
+    #else
+    if case .insertOutput = cmd.action { return }
+    if case .saveAsNote = cmd.action { return }
+    #endif
+    guard NotesCommandExecution.shared.claim(target, allowRepeat: isExplicitSelection) else { return }
     SlashSuggestPanel.shared.hide()
     if case .insertTemplate(let template) = cmd.action {
         // 一次替换命令与内容，避免清空新笔记标题时 Notes 暂时撤掉空草稿的身份。
@@ -1239,18 +1272,10 @@ private static func executeGlobalSlash(_ cmd: SlashCommand, target: NotesBridge.
         (NSApp.delegate as? AppDelegate)?.engine.setContext("", source: "", noteID: target.noteID)
         #endif
     case .insertOutput:
-        #if NC_APP
-        guard let engine = (NSApp.delegate as? AppDelegate)?.engine else { return }
-        guard let app = NSWorkspace.shared.frontmostApplication, SelectionScope.allowsResultWrite(in: app),
-              let source = InstructionInsertionTarget.capture(in: app, notesSelection: target) else {
-            engine.lastError = L10n.text(ResultWriteAction.unavailable); return
-        }
-        engine.insertOutput(at: source)
-        #endif
+        break // A result insertion never enters the command cleanup path.
     case .saveAsNote:
         #if NC_APP
-        guard let engine = (NSApp.delegate as? AppDelegate)?.engine, !engine.output.isEmpty else { return }
-        engine.lastError = NotesBridge.shared.createNewNote(engine.output, html: MarkdownDocument.html(engine.output))
+        (NSApp.delegate as? AppDelegate)?.engine.saveOutputAsNote()
         #endif
     case .fill:
         #if NC_APP
@@ -1274,20 +1299,20 @@ final class NotesCommandExecution {
     private(set) var isBusy = false
     private var previous: NotesBridge.SelectionSnapshot?
     private var suppressedUntil = Date.distantPast
-    private struct TemplateSuppression {
+    private struct CommandSuppression {
         let target: NotesBridge.SelectionSnapshot
         let range: CFRange
         let token: String
     }
-    private var templateSuppressions: [TemplateSuppression] = []
-    var hasSuppressedTemplates: Bool { !templateSuppressions.isEmpty }
+    private var commandSuppressions: [CommandSuppression] = []
+    var hasSuppressedCommands: Bool { !commandSuppressions.isEmpty }
 
     func claim(_ target: NotesBridge.SelectionSnapshot, allowRepeat: Bool = false) -> Bool {
         guard !isBusy else { return false }
         observe(target)
-        guard allowRepeat || (!templateSuppressions.contains { $0.target.matches(target) }
+        guard allowRepeat || (!commandSuppressions.contains { $0.target.matches(target) }
             && !(previous?.matches(target) == true && Date() < suppressedUntil)) else { return false }
-        if allowRepeat { templateSuppressions.removeAll { $0.target.matches(target) } }
+        if allowRepeat { commandSuppressions.removeAll { $0.target.matches(target) } }
         isBusy = true
         previous = target
         suppressedUntil = Date().addingTimeInterval(1)
@@ -1296,7 +1321,7 @@ final class NotesCommandExecution {
 
     func observe(_ target: NotesBridge.SelectionSnapshot) {
         let document = target.documentText as NSString
-        templateSuppressions.removeAll { entry in
+        commandSuppressions.removeAll { entry in
             guard entry.target.noteID == target.noteID, CFEqual(entry.target.element, target.element) else { return false }
             guard entry.range.location >= 0, entry.range.length > 0,
                   entry.range.location <= document.length,
@@ -1312,11 +1337,11 @@ final class NotesCommandExecution {
         let document = previous.documentText as NSString
         guard range.location >= 0, range.length > 0, range.location <= document.length,
               range.length <= document.length - range.location else { return }
-        suppressedUntil = .distantPast // 模板由独立记录抑制，编辑命令后可立即重新输入。
-        templateSuppressions.removeAll { $0.target.matches(previous) }
-        templateSuppressions.append(TemplateSuppression(target: previous, range: range,
+        suppressedUntil = .distantPast // Retained commands can run again once the token is edited.
+        commandSuppressions.removeAll { $0.target.matches(previous) }
+        commandSuppressions.append(CommandSuppression(target: previous, range: range,
             token: document.substring(with: NSRange(location: range.location, length: range.length))))
-        if templateSuppressions.count > 32 { templateSuppressions.removeFirst(templateSuppressions.count - 32) }
+        if commandSuppressions.count > 32 { commandSuppressions.removeFirst(commandSuppressions.count - 32) }
     }
 }
 
@@ -1391,7 +1416,7 @@ final class AXSlashWatcher {
         }
         guard !cooldown, !NotesCommandExecution.shared.isBusy else { return }
         guard !SlashSuggestPanel.isIMEComposing else { return }
-        if NotesCommandExecution.shared.hasSuppressedTemplates, let target = NotesBridge.shared.readTextSnapshot() {
+        if NotesCommandExecution.shared.hasSuppressedCommands, let target = NotesBridge.shared.readTextSnapshot() {
             NotesCommandExecution.shared.observe(target)
         }
         guard let tail = NotesBridge.shared.textBeforeCursor(maxLength: 8192) else {
@@ -1422,7 +1447,6 @@ final class AXSlashWatcher {
         if slashGlobal, let hit = Self.matchAXSlashTail(tail),
            let target = NotesBridge.shared.readTextSnapshot() {
             cooldown = true
-            SlashSuggestPanel.shared.hide()
             pollDiagAt = nil
             NCLog.log("AX 通道命中斜杠：\(String(tail.suffix(24))) → \(hit.cmd.name)")
             KeywordListener.performGlobalSlash(hit.cmd, deleteCount: hit.deleteCount, target: target,

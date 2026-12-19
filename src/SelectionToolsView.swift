@@ -239,8 +239,8 @@ struct SelectionToolsView: View {
                 .frame(maxWidth: .infinity, alignment: .trailing)
                 .disabled(model.writing)
             }
-            if (model.phase == .review || model.isComposingFollowUp) && model.showsWriteControls {
-                Text(verbatim: "\(ResultWriteAction.insert.labeledHint)  ·  \(ResultWriteAction.replace.labeledHint)")
+            if !model.modifiedWriteHints.isEmpty {
+                Text(verbatim: model.modifiedWriteHints.joined(separator: "  ·  "))
                     .font(.caption2).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .trailing)
             }
@@ -524,15 +524,15 @@ struct SelectionToolsView: View {
                     shortcutButton(L10n.text("Follow Up"), key: SelectionReviewKey.followUp.rawValue,
                                    symbol: compact ? "bubble.left" : nil, action: model.beginFollowUp)
                 }
-                if model.showsWriteControls {
-                    shortcutButton(L10n.text("Insert"), key: SelectionReviewKey.insert.rawValue, primary: model.canInsert && !model.canWrite,
+                if model.canInsert {
+                    shortcutButton(L10n.text("Insert"), key: SelectionReviewKey.insert.rawValue, primary: !model.canWrite,
                                    symbol: compact ? "arrow.down.to.line" : nil, action: model.insertResult)
-                        .disabled(!model.canInsert)
                         .help(model.insertHint)
+                }
+                if model.canWrite {
                     shortcutButton(L10n.text("Replace"), key: SelectionReviewKey.replace.rawValue,
-                                   primary: model.canWrite && model.action?.group == .edit,
+                                   primary: model.action?.group == .edit,
                                    symbol: compact ? "arrow.left.arrow.right" : nil) { model.writeResult(append: false) }
-                        .disabled(!model.canWrite && (!model.canInsert || model.hasReplacementTarget))
                 }
                 let copyTitle = model.reviewMode == .original ? "Copy Original" : "Copy Result"
                 shortcutButton(L10n.text(copyTitle), key: SelectionReviewKey.copy.rawValue,

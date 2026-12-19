@@ -533,7 +533,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func routeHostResult(_ action: ResultWriteAction, in app: NSRunningApplication,
                          isEventValid: @escaping () -> Bool) -> Bool {
-        guard panel?.isVisible == true, panel?.isKeyWindow != true, engine.canInsertOutput,
+        guard panel?.isVisible == true, panel?.isKeyWindow != true, engine.canPerformResultKey(action),
               let target = engine.outputWriteTarget, target.application.processIdentifier == app.processIdentifier,
               target.canRouteHostShortcut() else { return false }
         let generation = engine.operationGeneration

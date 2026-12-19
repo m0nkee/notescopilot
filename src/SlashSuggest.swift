@@ -64,6 +64,7 @@ final class SlashSuggestPanel: NSObject, NSWindowDelegate {
     static let cmdRowHeight: CGFloat = 42
 
     private var panel: NSPanel?
+    private var failurePanel: NSPanel?
     private var tableView: NSTableView?
     private weak var keyboardHint: NSTextField?
     private var items: [SlashCommand] = []
@@ -141,17 +142,43 @@ final class SlashSuggestPanel: NSObject, NSWindowDelegate {
 
     func hide() {
         panel?.orderOut(nil)
+        failurePanel?.close()
+        failurePanel = nil
         target = nil
     }
 
-    /// 点选/回车执行：删除已输入的 /xxx 段，走统一触发（含删除落地时序）
+    func showFailure(_ message: String, at bounds: CGRect) {
+        hide()
+        let width: CGFloat = 300
+        let label = NSTextField(wrappingLabelWithString: message)
+        label.preferredMaxLayoutWidth = width - 24
+        let height = ceil(label.fittingSize.height) + 20
+        let notice = NSPanel(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        notice.isReleasedWhenClosed = false
+        notice.level = .floating
+        notice.hasShadow = true
+        notice.ignoresMouseEvents = true
+        notice.contentView?.addSubview(label)
+        label.frame = NSRect(x: 12, y: 10, width: width - 24, height: height - 20)
+        failurePanel = notice
+        place(cursorRect: bounds, width: width, height: height, in: notice)
+        notice.orderFront(nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self, weak notice] in
+            guard let notice, self?.failurePanel === notice else { return }
+            notice.close()
+            self?.failurePanel = nil
+        }
+    }
+
+    /// 点选/回车执行捕获的命令，是否清理由统一执行入口决定。
     private func perform(_ cmd: SlashCommand) {
         guard NotesBridge.isFrontmostNotes(), Self.slashEnabled,
               let target, NotesBridge.shared.isCurrent(target) else { hide(); return }
         let deleteCount = query.count
         hide()
         suppressUntil = Date().addingTimeInterval(1.5)
-        NCLog.log("建议面板执行：\(cmd.name)，删除 \(deleteCount) 字符")
+        NCLog.log("建议面板执行：\(cmd.name)")
         KeywordListener.performGlobalSlash(cmd, deleteCount: deleteCount, target: target, expectedToken: query,
                                           isExplicitSelection: true)
     }
@@ -190,6 +217,10 @@ final class SlashSuggestPanel: NSObject, NSWindowDelegate {
             moveSelection(-1); return true
         case 36:    // ⏎
             if let selectedRow, rows.indices.contains(selectedRow), case .cmd(let c) = rows[selectedRow] {
+                if case .insertOutput = c.action { return false }
+                #if NC_APP
+                if case .saveAsNote = c.action, (NSApp.delegate as? AppDelegate)?.engine.canSaveOutput != true { return false }
+                #endif
                 DispatchQueue.main.async { self.perform(c) }
                 return true
             }
@@ -318,7 +349,7 @@ final class SlashSuggestPanel: NSObject, NSWindowDelegate {
     /// 旧 fallback 直接放鼠标点但不夹取屏幕。
     /// 现策略：光标矩形换算后做「合理性校验」——面板须落在鼠标所在屏附近；
     /// 不合理（换算 bug / 窗口跨屏）则改用鼠标位置（打字时鼠标大概率就在 Notes 附近）。
-    private func place(cursorRect: CGRect?, width: CGFloat, height: CGFloat) {
+    private func place(cursorRect: CGRect?, width: CGFloat, height: CGFloat, in window: NSPanel? = nil) {
         // 面板最终放置点（AppKit 全局坐标）
         var origin = NSEvent.mouseLocation   // 默认：鼠标位置（含夹取）
         if let qRect = cursorRect {
@@ -362,7 +393,7 @@ final class SlashSuggestPanel: NSObject, NSWindowDelegate {
         }
         if y < screen.visibleFrame.minY + 4 { y = screen.visibleFrame.minY + 4 }
         if y + height > screen.visibleFrame.maxY - 4 { y = screen.visibleFrame.maxY - height - 4 }
-        panel?.setFrame(NSRect(x: x, y: y, width: width, height: height), display: true)
+        (window ?? panel)?.setFrame(NSRect(x: x, y: y, width: width, height: height), display: true)
     }
 
     /// NSScreen 的 Quartz 全局 frame（左上原点）

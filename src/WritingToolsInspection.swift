@@ -72,7 +72,8 @@ enum WritingToolsInspection {
         let anchor = isNotes ? notes.selectionAnchor() : InputFieldBridge.anchor(in: app, allowPointerLookup: false)
         if let anchor, let text = anchor.extent.text(in: anchor.element), !text.isEmpty {
             let status = L10n.format("Selected: %lld characters.", Int64(text.count))
-            if let target = InstructionInsertionTarget.capture(in: app, matchingSelection: text),
+            if InputFieldBridge.hasHostBoundWriteTransaction,
+               let target = InstructionInsertionTarget.capture(in: app, matchingSelection: text),
                target.canReplace, CFEqual(target.fieldElement, anchor.element) {
                 return status + " " + L10n.text("Press M twice to open tools. I inserts after the selection, R replaces it, and A also inserts.")
             }
@@ -80,12 +81,13 @@ enum WritingToolsInspection {
                 || [kAXStaticTextRole, "AXWebArea"].contains(AXText.attribute(anchor.element, kAXRoleAttribute) as? String ?? "") {
                 return status + " " + L10n.text("Read-only selection. Press M twice, then copy the result with C.")
             }
-            return status + " " + L10n.text("Write-back could not be verified. Copy the result with C.")
+            return status + " " + L10n.text("The selection is readable. Open the writing tools and press C to copy the result.")
         }
         guard let field, AXText.range(of: field)?.length == 0, InputFieldBridge.selection(in: field) == nil else { return unknown }
-        if (!isNotes || notes.canIdentifyNoteWithoutPrompt), InstructionInsertionTarget.capture(in: app) != nil {
+        if InputFieldBridge.hasHostBoundWriteTransaction,
+           (!isNotes || notes.canIdentifyNoteWithoutPrompt), InstructionInsertionTarget.capture(in: app) != nil {
             return L10n.text("No selection. Editable cursor verified. Press M twice to draft, then I to insert here.")
         }
-        return L10n.text("No selection. Insertion is unconfirmed. Try the document body or a standard text field.")
+        return L10n.text("No selection. You can draft an instruction and copy the result.")
     }
 }
