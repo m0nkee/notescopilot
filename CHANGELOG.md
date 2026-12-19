@@ -5,6 +5,9 @@
 
 ## [Unreleased]
 
+- Refine 可在所有符合条件的编辑器中运行，也可限定应用。支持经宿主核实的输入法上屏、粘贴、听写和文本扩展。编辑器边缘和菜单栏显示逐次检查结果。红线建议可悬停查看，写回及撤销依赖宿主核验。
+- 本地校对模型独立分发。支持下载续传、离线导入和复用经过校验的旧版模型。升级前请阅读迁移说明。[使用说明](docs/LOCAL-PROOFREADING.md) · [English upgrade guide](docs/LOCAL-PROOFREADING.md#english-usage-and-upgrade)
+
 ## [2.16.3] - 2026-12-13
 
 - Refine 预览可在支持的编辑字段中用红线标记疑似错词。悬停查看建议，文本编辑的普通文本或样式一致且可核验的富文本可按 Tab 替换。Chrome 和 Safari 的普通网页文本框可点击应用，Tab 保留网页导航。

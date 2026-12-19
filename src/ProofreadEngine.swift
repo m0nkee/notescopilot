@@ -78,10 +78,10 @@ enum ProofreadFailure: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .unavailable: return L10n.text("The local proofreading model is missing.")
-        case .mismatch: return "模型或词表的版本、摘要或输出不匹配。"
-        case .tooLong: return "每次本地校对支持 1 至 160 个字符，请缩短选区。"
-        case .reviewUnavailable: return "本机离线复核未就绪或超时。"
-        case .memoryPressure: return "内存不足，已暂停快检"
+        case .mismatch: return L10n.text("The proofreading model or vocabulary failed verification, or returned incompatible output.")
+        case .tooLong: return L10n.text("Local proofreading accepts 1 to 160 characters. Shorten the selection and try again.")
+        case .reviewUnavailable: return L10n.text("Offline review is unavailable or timed out.")
+        case .memoryPressure: return L10n.text("Waiting for memory to become available")
         }
     }
 }

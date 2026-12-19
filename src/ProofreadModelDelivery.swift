@@ -32,7 +32,8 @@ final class ProofreadModelDelivery: ObservableObject {
 
     func probe() {
         guard cached == nil, running == nil else { return }
-        Task { _ = try? await wait(for: start(downloads: false)) }
+        let operation = start(downloads: false)
+        Task { _ = try? await wait(for: operation) }
     }
 
     func requireModel() async throws -> Location {
@@ -78,14 +79,14 @@ final class ProofreadModelDelivery: ObservableObject {
     private func start(downloads: Bool, selected: URL? = nil) -> Operation {
         if let running { return running }
         let id = UUID()
+        let (updates, continuation) = AsyncStream.makeStream(of: ProofreadModelPhase.self)
         let task = Task.detached(priority: .utility) { () throws -> Location? in
+            defer { continuation.finish() }
             let store = try ProofreadModelStore.standard()
             let sources = selected.map(ProofreadModelSources.selected) ?? .local(index: store.index, includeDownloads: downloads)
             let path = try await store.resolve(sources: sources.directories, archives: sources.archives,
                                                diskImages: sources.diskImages, endpoint: downloads ? store.index.endpoint : nil) { phase in
-                Task { @MainActor in
-                    if self.running?.id == id { self.phase = phase }
-                }
+                continuation.yield(phase)
             }
             if selected != nil && path == nil { throw ProofreadModelFailure.invalid }
             return path.map { Location(directory: $0, manifestSHA256: store.index.modelManifestSHA256) }
@@ -93,6 +94,12 @@ final class ProofreadModelDelivery: ObservableObject {
         let operation = Operation(id: id, task: task, downloads: downloads)
         running = operation
         phase = .checking
+        Task {
+            for await update in updates {
+                guard running?.id == id else { return }
+                phase = update
+            }
+        }
         return operation
     }
 

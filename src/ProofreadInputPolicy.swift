@@ -1,0 +1,48 @@
+import Foundation
+
+enum ProofreadComposition: String {
+    case composing = "组词中"
+    case committed = "已提交"
+    case chineseFallback = "未检测到候选窗，组词状态未核实"
+    case unknown = "输入法状态未知"
+
+    var permitsSampling: Bool { self == .committed || self == .chineseFallback }
+}
+
+// This vocabulary carries no editor content and can be consumed by a status recorder.
+enum ProofreadInputPause: String, Equatable {
+    case disabled, paused, privacyExcluded, outsideScope, accessibilityUnavailable
+    case focusUnavailable, privateField, noEditableField, compositionActive, compositionUnverifiable
+    case textUnavailable, geometryUnavailable, writingPanel, memoryPressure
+}
+
+enum ProofreadInputEvent: Equatable {
+    case paused(ProofreadInputPause)
+    case committed(utf16Length: Int)
+}
+
+enum ProofreadFieldPolicy {
+    static func isPrivate(role: String?, subrole: String?, identifier: String?,
+                          protected: Bool, secureEntry: Bool, toolbar: Bool) -> Bool {
+        if protected || secureEntry || toolbar { return true }
+        let privateKinds = ["securetext", "protected", "private", "sensitive", "password", "passcode", "searchfield",
+                            "searchbox", "omnibox", "addressbar", "urlbar", "urlfield", "creditcard", "cardnumber",
+                            "onetimecode", "verificationcode", "securitycode", "username", "emailaddress", "phonenumber"]
+        return [role, subrole, identifier].compactMap { $0 }.contains { value in
+            let normalized = value.lowercased().filter(\.isLetter)
+            return privateKinds.contains(where: normalized.contains)
+        }
+    }
+
+    static func canObserve(textRole: Bool, editable: Bool?, enabled: Bool?, settableValue: Bool) -> Bool {
+        guard enabled != false, editable != false else { return false }
+        return editable == true || (textRole && settableValue)
+    }
+
+    static func composition(isKeyboardLayout: Bool, markedLength: Int?, markedUnavailable: Bool,
+                            candidatePresent: Bool) -> ProofreadComposition {
+        if candidatePresent || markedLength.map({ $0 > 0 }) == true { return .composing }
+        if markedLength == 0 || (isKeyboardLayout && markedUnavailable) { return .committed }
+        return .unknown
+    }
+}

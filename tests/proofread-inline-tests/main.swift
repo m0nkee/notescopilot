@@ -23,6 +23,16 @@ check(changes.observe(first) == .unchanged, "a delayed duplicate value signal ne
 check(changes.observe(sample(first.text, cursor: 2)) == .unchanged, "cursor-only changes never trigger inference")
 
 changes.reset(to: initial)
+check(changes.observe(first, at: 0, stableFor: 0.09) == .settle &&
+      changes.observe(sample(first.text, cursor: 2), at: 0.10, stableFor: 0.09) ==
+        .committed(NSRange(location: 5, length: 7)),
+      "selection movement within one capture does not create a second text version or restart settlement")
+let firstWindow = ProofreadTextSample(cursor: 2100, length: 3000, offset: 2080, text: "相同片段")
+let otherWindow = ProofreadTextSample(cursor: 2400, length: 3000, offset: 2380, text: "相同片段")
+check(!firstWindow.sameText(as: otherWindow),
+      "matching bytes in a different long-document window do not prove the same text version")
+
+changes.reset(to: initial)
 changes.reportValueChange()
 check(changes.observe(first) == .settle, "the first reported change starts settlement")
 for index in 1...5 {
@@ -48,6 +58,63 @@ check(!reconciliation.isDue(at: 149) && reconciliation.isDue(at: 150), "the firs
 check(reconciliation.schedule(at: 150, after: 90) && !reconciliation.schedule(at: 160, after: 150),
       "settlement keeps its own deadline under subsequent notices")
 check(reconciliation.isDue(at: 240) && reconciliation.isDue(at: 280), "settlement and the no-event watchdog both run")
+
+check(ProofreadFieldPolicy.canObserve(textRole: true, editable: nil, enabled: true, settableValue: true),
+      "an ordinary text field is observable through AXValue capability")
+check(ProofreadFieldPolicy.canObserve(textRole: false, editable: true, enabled: nil, settableValue: false),
+      "an explicitly editable custom role can provide a read-only proofreading route")
+check(!ProofreadFieldPolicy.canObserve(textRole: true, editable: false, enabled: true, settableValue: true) &&
+      !ProofreadFieldPolicy.canObserve(textRole: true, editable: nil, enabled: false, settableValue: true) &&
+      !ProofreadFieldPolicy.canObserve(textRole: true, editable: nil, enabled: true, settableValue: false),
+      "disabled and readonly controls remain outside automatic capture")
+for (subrole, identifier, secure, toolbar) in [
+    ("AXSecureTextField", "", false, false), ("AXSearchField", "", false, false),
+    ("", "one-time-code", false, false), ("", "creditCardField", false, false),
+    ("", "address-bar", false, false), ("", "", true, false), ("", "", false, true)
+] {
+    check(ProofreadFieldPolicy.isPrivate(role: "AXTextField", subrole: subrole, identifier: identifier,
+                                         protected: false, secureEntry: secure, toolbar: toolbar),
+          "private or navigation metadata excludes the field before any text read")
+}
+check(!ProofreadFieldPolicy.isPrivate(role: "AXTextArea", subrole: nil, identifier: "fixture-draft",
+                                      protected: false, secureEntry: false, toolbar: false),
+      "ordinary private-policy metadata allows inspection")
+check(ProofreadFieldPolicy.composition(isKeyboardLayout: false, markedLength: nil, markedUnavailable: true,
+                                        candidatePresent: false) == .unknown,
+      "a missing candidate or marked-range capability never proves IME commitment")
+check(ProofreadFieldPolicy.composition(isKeyboardLayout: false, markedLength: 2, markedUnavailable: false,
+                                        candidatePresent: false) == .composing,
+      "marked Han from an arbitrary input method is still provisional")
+check(ProofreadFieldPolicy.composition(isKeyboardLayout: false, markedLength: 0, markedUnavailable: false,
+                                        candidatePresent: false) == .committed,
+      "an independently exposed empty marked range allows any input source")
+check(ProofreadFieldPolicy.composition(isKeyboardLayout: false, markedLength: 0, markedUnavailable: false,
+                                        candidatePresent: true) == .composing,
+      "a visible candidate list blocks a falsely empty marked range")
+check(ProofreadTextSample.captureRange(length: 80, selection: nil) == NSRange(location: 0, length: 80) &&
+      ProofreadTextSample.captureRange(length: 3_000, selection: nil) == nil,
+      "no-caret capture is limited to fields with a known small length")
+check(ProofreadTextSample.captureRange(length: 3_000, selection: NSRange(location: 2_000, length: 4)) ==
+      NSRange(location: 1_360, length: 800) &&
+      ProofreadTextSample.captureRange(length: 80, selection: NSRange(location: 78, length: 3)) == nil,
+      "a large editor is sampled around the selection, and invalid selected ranges are rejected")
+
+let beforeSilent = sample("前言。\n审批留成。\n现以经确认。", cursor: 0)
+let afterSilent = sample("前言。\n审批流程。\n现已经确认。", cursor: 0)
+changes.reset(to: beforeSilent)
+check(changes.observe(afterSilent, at: 1, stableFor: 0.09) == .settle, "a same-length edit away from the caret settles without keys")
+if case .committed(let range) = changes.observe(afterSilent, at: 1.1, stableFor: 0.09) {
+    check(ProofreadSentence.changed(in: afterSilent, range: range).map(\.text) == ["审批流程。", "现已经确认。"],
+          "text expansion or dictation can change multiple sentences without changing the caret")
+} else {
+    check(false, "the silently changed sample commits")
+}
+let previousSelection = ProofreadTextSample(cursor: 3, length: 4, offset: 0, text: "重开会议", selectionLength: 1)
+let replacementSelection = ProofreadTextSample(cursor: 3, length: 4, offset: 0, text: "重开会期", selectionLength: 1)
+changes.reset(to: previousSelection)
+check(changes.observe(replacementSelection) == .settle &&
+      changes.observe(replacementSelection) == .committed(NSRange(location: 3, length: 1)) &&
+      !replacementSelection.hasCaret, "a non-empty selection can observe a committed change without authorizing a write")
 
 let committedFixture = sample("NCProofreadFixture。👩🏽‍💻审批留成真好")
 let fixtureBeforeCommit = sample("NCProofreadFixture。👩🏽‍💻审批留成真")
@@ -303,6 +370,14 @@ check(pending.matching(fixtureBeforeCommit) == nil && pending.matching(committed
 pending.record(fixtureChange, in: committedFixture)
 pending.clear()
 check(pending.matching(committedFixture) == nil, "changing the source binding drops the old request")
+let batch = sample("审批留成。\n一段未改的文字。\n已经提交。")
+pending.record(NSRange(location: 2, length: 2), in: batch)
+let batchUpdate = sample("审批留成。\n一段未改的文字。\n以经提交。")
+pending.record((batchUpdate.text as NSString).range(of: "以经"), in: batchUpdate)
+let batchAtStart = sample(batchUpdate.text, cursor: 0)
+check(pending.matching(batchAtStart)?.sentences.map(\.text) == ["审批留成。", "以经提交。"],
+      "pending commits coalesce across revisions without including unrelated sentences or dropping on a caret move")
+pending.clear()
 
 let tabTarget = NSRange(location: 28, length: 2)
 let tabCaret = NSRange(location: 37, length: 0)

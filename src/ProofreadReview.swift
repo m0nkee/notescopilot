@@ -19,10 +19,10 @@ actor ProofreadReview {
     private var generation = 0
     private var busy = false
     private var session: URLSession?
-    private(set) var status = "未启用 Qwen 复核"
+    private(set) var status = L10n.text("Qwen review is off")
     private(set) var requests = 0, completed = 0, timeouts = 0
 
-    var statistics: String { "\(status) · 完成 \(completed)/\(requests)，超时 \(timeouts)" }
+    var statistics: String { L10n.format("%@ · %d/%d completed, %d timed out", status, completed, requests, timeouts) }
 
     private struct Layer: Decodable { let digest: String; let size: Int }
     private struct Manifest: Decodable { let config: Layer; let layers: [Layer] }
@@ -74,7 +74,7 @@ actor ProofreadReview {
         preparing = true
         defer { preparing = false }
         let token = generation
-        status = "校验本地 Qwen 权重"
+        status = L10n.text("Verifying local review weights")
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent("nc-review-" + UUID().uuidString)
         do {
             let binary = try Self.ownedBinary()
@@ -103,14 +103,14 @@ actor ProofreadReview {
                     config.httpShouldSetCookies = false
                     config.urlCache = nil
                     session = URLSession(configuration: config, delegate: ProofreadNoRedirect(), delegateQueue: nil)
-                    status = "Qwen3.5 9B · 已核验独立离线进程"
+                    status = L10n.text("Qwen3.5 9B · verified offline process")
                     return
                 }
                 try await Task.sleep(nanoseconds: 100_000_000)
             }
             throw ProofreadFailure.reviewUnavailable
         } catch {
-            if generation == token { stop(); status = "Qwen 复核不可用，保留快检" }
+            if generation == token { stop(); status = L10n.text("Qwen review is unavailable. Fast checks remain available.") }
             try? FileManager.default.removeItem(at: temp)
         }
     }
@@ -129,7 +129,7 @@ actor ProofreadReview {
         if let root { try? FileManager.default.removeItem(at: root) }
         root = nil
         port = 0
-        status = "Qwen 已释放"
+        status = L10n.text("Qwen review was unloaded")
     }
 
     private struct Response: Decodable {

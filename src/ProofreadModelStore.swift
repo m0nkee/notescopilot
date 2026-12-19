@@ -78,14 +78,19 @@ enum ProofreadModelFailure: Error, LocalizedError, Equatable, Sendable {
 enum ProofreadModelPhase: Equatable, Sendable {
     case idle, checking, missing, importing, downloading(UInt64, UInt64), verifying, available, failed(ProofreadModelFailure)
 
+    var downloadProgress: Double? {
+        guard case .downloading(let bytes, let total) = self, total > 0 else { return nil }
+        return min(1, Double(bytes) / Double(total))
+    }
+
     var message: String {
         switch self {
         case .idle: return L10n.text("Local proofreading model has not been checked.")
         case .checking: return L10n.text("Checking for a verified local proofreading model…")
         case .missing: return L10n.text("Local proofreading model is missing. Enable live proofreading or run a manual check to download it.")
         case .importing: return L10n.text("Importing a local proofreading model…")
-        case .downloading(let bytes, let total):
-            let percent = total > 0 ? Int(Double(bytes) * 100 / Double(total)) : 0
+        case .downloading:
+            let percent = Int((downloadProgress ?? 0) * 100)
             return L10n.format("Downloading local proofreading model… %lld%%", percent)
         case .verifying: return L10n.text("Verifying the local proofreading model…")
         case .available: return L10n.text("Local proofreading model verified and available offline.")
