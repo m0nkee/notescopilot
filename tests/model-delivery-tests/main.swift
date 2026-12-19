@@ -119,10 +119,25 @@ func runTests() async throws {
     try require(readRequests(requests).isEmpty, "Verified offline migration made a network request")
     log(String(format: "legacy transaction preservation and deletion; committed in %.3fs, zero model bytes", elapsed))
 
-    let manual = store("manual")
-    let manualImport = try await manual.resolve(sources: [legacy], archives: [], endpoint: endpoint())
-    try require(manualImport != nil && (try readRequests(requests)).isEmpty, "Existing local bundle was re-downloaded")
-    log("existing local bundle discovered and reused with zero model bytes")
+    let applications = temp.appendingPathComponent("Applications", isDirectory: true)
+    let activeApp = applications.appendingPathComponent("NotesCopilot.app", isDirectory: true)
+    let retainedApp = applications.appendingPathComponent("NotesCopilot-previous.app", isDirectory: true)
+    let embedded = ProofreadModelSources.inside(activeApp)
+    try files.createDirectory(at: embedded.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try files.copyItem(at: legacy, to: embedded)
+    try files.moveItem(at: activeApp, to: retainedApp)
+    try files.createDirectory(at: embedded.deletingLastPathComponent(), withIntermediateDirectories: true)
+    func replacementSources() -> [URL] {
+        ProofreadModelSources.local(index: index, includeDownloads: false, bundle: activeApp).directories
+            .filter { $0.path.hasPrefix(applications.path + "/") }
+    }
+
+    let manual = store("manual-replacement")
+    try require(replacementSources().contains(ProofreadModelSources.inside(retainedApp)), "Retained sibling app was not discovered")
+    let manualImport = try await manual.resolve(sources: replacementSources(), archives: [], endpoint: endpoint())
+    try require(manualImport == manual.installed && (try manual.verify(manual.installed))
+                && (try readRequests(requests)).isEmpty, "Retained sibling app was re-downloaded")
+    log("manual replacement with a retained old app reused its model with zero model bytes")
 
     if args.count >= 6 {
         let diskImage = store("disk-image")
@@ -131,15 +146,28 @@ func runTests() async throws {
         log("published legacy DMG imported using the read-only private mount")
     }
 
-    let fresh = store("fresh")
+    try files.removeItem(at: retainedApp)
+    let fresh = store("manual-replacement-without-backup")
+    let remainingSources = replacementSources()
+    try require(!remainingSources.contains { files.fileExists(atPath: $0.path) }, "A legacy model survived the replacement")
+    let afterReplacement = try await fresh.resolve(sources: remainingSources, archives: [], endpoint: nil)
+    try require(afterReplacement == nil && (try readRequests(requests)).isEmpty, "Missing local model was marked usable")
+    log("manual replacement without any surviving model reports a missing local model")
     do {
-        _ = try await fresh.resolve(sources: [], archives: [], endpoint: endpoint("interrupt"))
+        _ = try await fresh.resolve(sources: remainingSources, archives: [], endpoint: endpoint("interrupt"))
         throw CheckFailure(description: "Interrupted transfer was exposed as installed")
     } catch is CheckFailure { throw CheckFailure(description: "Interrupted transfer was exposed as installed") }
     catch { }
     try require(!files.fileExists(atPath: fresh.installed.path), "Partial install was published")
-    async let first = fresh.resolve(sources: [], archives: [], endpoint: endpoint())
-    async let second = fresh.resolve(sources: [], archives: [], endpoint: endpoint())
+    let interrupted = try readRequests(requests).first(where: \.cut)
+    guard let interrupted, let interruptedEntry = index.modelEntries.first(where: { $0.offset == interrupted.start }) else {
+        throw CheckFailure(description: "The server did not interrupt the first range for a model file")
+    }
+    let partialFile = fresh.root.appendingPathComponent(index.directoryName + ".transfers/\(interruptedEntry.sha256)")
+    let savedBytes = try ProofreadModelFile.size(ProofreadModelFile.openExternal(partialFile))
+    try require(savedBytes > 0 && savedBytes <= interrupted.sent, "The interrupted transfer retained \(savedBytes) of \(interrupted.sent) sent bytes")
+    async let first = fresh.resolve(sources: remainingSources, archives: [], endpoint: endpoint())
+    async let second = fresh.resolve(sources: remainingSources, archives: [], endpoint: endpoint())
     let verified = try await (first, second)
     try require(verified.0 == fresh.installed && verified.1 == fresh.installed && (try fresh.verify(fresh.installed)),
                 "Concurrent retry did not publish the same verified pack")
@@ -147,16 +175,18 @@ func runTests() async throws {
     let byDigest = Dictionary(grouping: index.modelEntries, by: \.sha256)
     let modelBytes = byDigest.values.reduce(UInt64(0)) { $0 + $1[0].size }
     let actualBytes = initial.reduce(UInt64(0)) { $0 + $1.sent }
-    let interrupted = initial.first { $0.cut }!
-    try require(initial.contains { $0.start == interrupted.start + interrupted.sent && $0.end == interrupted.end }, "Retry did not resume the interrupted suffix")
-    try require(actualBytes == modelBytes, "Redundant bytes: expected \(modelBytes) got \(actualBytes)")
-    log("interrupted transfer resumed with concurrent deduplication; \(initial.count) range requests, \(actualBytes) model bytes")
+    try require(initial.contains { $0.start == interrupted.start + savedBytes && $0.end == interrupted.end }, "Retry did not resume at the saved prefix")
+    let unreceivedBytes = interrupted.sent - savedBytes
+    try require(actualBytes == modelBytes + unreceivedBytes,
+                "Redundant bytes: expected \(modelBytes + unreceivedBytes) got \(actualBytes)")
+    log("automatic download after replacement resumed with concurrent deduplication; \(initial.count) range requests, \(actualBytes) sent bytes, \(unreceivedBytes) lost before persistence")
 
     for _ in 0..<2 {
         if genuine {
             try checkCachedModelInChildProcess(root: fresh.root, index: args[3], endpoint: endpoint())
         } else {
-            let reused = try await store("fresh").resolve(sources: [], archives: [], endpoint: endpoint())
+            let reopened = ProofreadModelStore(root: fresh.root, index: index)
+            let reused = try await reopened.resolve(sources: remainingSources, archives: [], endpoint: endpoint())
             try require(reused == fresh.installed, "Verified install did not survive another resolver")
         }
     }
