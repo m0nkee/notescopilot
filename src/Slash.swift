@@ -639,6 +639,7 @@ final class KeywordListener {
     #if NC_APP_TEST
     var hostShortcutTestPanel: SelectionAIPanel?
     var proofreadTabTestRoute: ((CGEvent) -> Bool)?
+    var proofreadTestController: LiveProofreadController?
 
     func handleTestEvent(_ event: CGEvent) -> Bool { handle(event) == nil }
     #endif
@@ -647,6 +648,14 @@ final class KeywordListener {
     private var hostShortcutPanel: SelectionAIPanel {
         #if NC_APP_TEST
         if let hostShortcutTestPanel { return hostShortcutTestPanel }
+        #endif
+        return .shared
+    }
+
+    @MainActor
+    private var proofreadController: LiveProofreadController {
+        #if NC_APP_TEST
+        if let proofreadTestController { return proofreadTestController }
         #endif
         return .shared
     }
@@ -750,7 +759,10 @@ final class KeywordListener {
         #if NC_APP
         resultInteraction &+= 1
         consumedResultKeys.removeAll()
-        MainActor.assumeIsolated { LiveProofreadController.shared.noteHostInteraction() }
+        MainActor.assumeIsolated {
+            proofreadController.noteHostInteraction()
+            proofreadController.relinquishTabRestoration()
+        }
         replayHostShortcut()
         #endif
         guard accessibilityTrusted() else {
@@ -1028,6 +1040,7 @@ final class KeywordListener {
         if event.getIntegerValueField(.eventSourceUserData) == Self.replayTag {
             return Unmanaged.passUnretained(event)
         }
+        MainActor.assumeIsolated { proofreadController.beforeTabRecoveryInput(event) }
         if routeHostShortcut(event, proxy: proxy) { return nil }
         if MainActor.assumeIsolated({ routeResultShortcut(event) }) { return nil }
         switch event.type {
@@ -1035,7 +1048,7 @@ final class KeywordListener {
             resultInteraction &+= 1
             fallthrough
         case .keyDown:
-            MainActor.assumeIsolated { LiveProofreadController.shared.noteHostInteraction() }
+            MainActor.assumeIsolated { proofreadController.noteHostInteraction() }
         default: break
         }
         #endif
@@ -1046,7 +1059,7 @@ final class KeywordListener {
             #if NC_APP_TEST
             if let proofreadTabTestRoute { return proofreadTabTestRoute(event) }
             #endif
-            return LiveProofreadController.shared.routeKey(event)
+            return proofreadController.routeKey(event)
         }) {
             // Keep repeats and the release of the consumed press away from
             // the host even if focus or the input source changes after down.

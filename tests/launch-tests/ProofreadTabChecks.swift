@@ -13,13 +13,27 @@ extension LaunchTests {
         let otherEditor = NSTextView(frame: editor.frame)
         editor.isRichText = true
         otherEditor.isRichText = true
+        let app = NSRunningApplication.current
+        let window = AXUIElementCreateApplication(100)
+        let host = ProofreadHost(app: app, field: AXUIElementCreateApplication(101), window: window,
+                                 page: nil, document: nil, scope: "com.apple.TextEdit")
+        let sample = ProofreadTextSample(cursor: caret.location, length: caret.location, offset: 0,
+                                         text: source, selectionLength: 0)
+        func pendingSelection() -> ProofreadTabSelection {
+            ProofreadTabSelection(host: host, sample: sample, target: CFRange(location: target.location, length: target.length),
+                                  inputSource: "synthetic", anchor: .zero)
+        }
 
-        func tab(_ down: Bool, repeatKey: Bool = false, pid: Int64 = 101) -> CGEvent {
-            let event = CGEvent(keyboardEventSource: nil, virtualKey: 48, keyDown: down)!
-            event.flags = []
+        func key(_ down: Bool, repeatKey: Bool = false, pid: Int64 = 0, code: CGKeyCode = 48,
+                 flags: CGEventFlags = []) -> CGEvent {
+            let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)!
+            event.flags = flags
             event.setIntegerValueField(.keyboardEventAutorepeat, value: repeatKey ? 1 : 0)
             event.setIntegerValueField(.eventTargetUnixProcessID, value: pid)
             return event
+        }
+        func tab(_ down: Bool, repeatKey: Bool = false, pid: Int64 = 0) -> CGEvent {
+            key(down, repeatKey: repeatKey, pid: pid)
         }
 
         let noSuggestion = KeywordListener()
@@ -46,9 +60,14 @@ extension LaunchTests {
             let beforeOther = NSAttributedString(attributedString: otherEditor.attributedString())
             let beforeOtherSelection = otherEditor.selectedRange()
             let listener = KeywordListener()
+            let controller = LiveProofreadController()
+            listener.proofreadTestController = controller
+            controller.tabRecoveryFixture = .init(app: app, focus: { host.editorFocus }, documentMatches: { true },
+                range: { editor.selectedRange() }, selectedText: { (editor.string as NSString).substring(with: editor.selectedRange()) },
+                restore: { _ in .notDispatched }, hint: {})
             var selectionRequests = 0, restoreRequests = 0, productWrites = 0, hostTabs = 0, transactions = 0
             var disposition = ProofreadTabWrite.Disposition.pass
-            listener.proofreadTabTestRoute = { event in
+            controller.tabAttemptFixture = { event in
                 guard ProofreadConfirmation.isPlainTab(event), transactions == 0 else { return false }
                 transactions += 1
                 disposition = ProofreadTabWrite.run {
@@ -82,6 +101,7 @@ extension LaunchTests {
                     editor.setSelectedRange(caret)
                     return scenario != "write acknowledgment lost"
                 }
+                if disposition == .selectionUncertain { controller.rememberTabSelection(pendingSelection()) }
                 return disposition.consumesOriginalPress
             }
 
@@ -98,7 +118,7 @@ extension LaunchTests {
             let passes = scenario == "restored" || scenario == "no AX request"
             let writes = scenario == "valid hover replacement" || scenario == "write acknowledgment lost"
             let repeatConsumed = passes ? false : deliver(tab(true, repeatKey: true, pid: 202), to: otherEditor)
-            let up = deliver(tab(false, pid: passes ? 101 : 202), to: otherEditor)
+            let up = deliver(tab(false, pid: passes ? 0 : 202), to: otherEditor)
             let final = NSAttributedString(attributedString: editor.attributedString())
             let expected = NSMutableAttributedString(attributedString: original)
             if writes { expected.replaceCharacters(in: target, with: NSAttributedString(string: "流程", attributes: style)) }
@@ -120,13 +140,213 @@ extension LaunchTests {
                   restoreRequests == (["restored", "restore timed out"].contains(scenario) ? 1 : 0),
                   "proofread Tab keeps the press and the host in sync after \(scenario)")
             if scenario == "layout changed", down {
+                let residual = editor.selectedRange()
+                let beforeFresh = editor.string
+                let freshDown = deliver(tab(true), to: editor)
+                let freshUp = deliver(tab(false), to: editor)
+                print("FRESH-TAB before=\(String(reflecting: beforeFresh)) residual=\(residual) " +
+                      "consumed=\(freshDown)/\(freshUp) after=\(String(reflecting: editor.string))")
+                check(freshDown && freshUp && editor.attributedString().isEqual(to: original),
+                      "a new Tab must preserve the original rich text while product selection remains")
+                editor.textStorage?.setAttributedString(final)
+                hostTabs = 0
                 editor.setSelectedRange(caret)
                 let recovery = deliver(tab(true), to: editor)
                 _ = deliver(tab(false), to: editor)
                 check(!recovery && editor.string == source + "\t" && hostTabs == 1,
                       "after manually placing the caret, a fresh native Tab preserves the source")
             }
+            controller.tabAttemptFixture = nil
         }
+
+        // Inject AX I/O only. The same listener, controller, recovery proof
+        // and press handling run here as on the product's real event path.
+        let listenerRecovery = KeywordListener()
+        let controller = LiveProofreadController()
+        listenerRecovery.proofreadTestController = controller
+        let otherHost = ProofreadEditorFocus(app: app, field: AXUIElementCreateApplication(102), window: window, page: nil)
+        var focus: ProofreadEditorFocus? = host.editorFocus
+        var layoutAndCompositionOK = true, documentMatch: Bool? = true, canReadRange = true
+        var restoreAcknowledged = true, restoreApplies = true
+        var staleSelectedText: String?
+        var restoreAttempts = 0, hints = 0
+        func selectedText() -> String {
+            staleSelectedText ?? (editor.string as NSString).substring(with: editor.selectedRange())
+        }
+        controller.tabRecoveryFixture = .init(app: app, focus: { focus }, documentMatches: { documentMatch },
+            range: { canReadRange ? editor.selectedRange() : nil }, selectedText: selectedText, restore: { pending in
+                pending.restoreCaret(using: .init(bound: { host.editorFocus.same(as: focus) && documentMatch == true },
+                    committed: { layoutAndCompositionOK }, range: { canReadRange ? editor.selectedRange() : nil },
+                    text: { editor.string },
+                    selectedText: selectedText, submit: {
+                        restoreAttempts += 1
+                        if restoreApplies { editor.setSelectedRange(pending.caret) }
+                        return restoreAcknowledged
+                    }))
+            }, hint: { hints += 1 })
+        @discardableResult
+        func newPress(_ editor: NSTextView, repeatKey: Bool = false, pid: Int64 = 0, navigation: (() -> Void)? = nil)
+            -> [Bool] {
+            func deliver(_ event: CGEvent) -> Bool {
+                let blocked = listenerRecovery.handleTestEvent(event)
+                if !blocked, event.type == .keyDown {
+                    if let navigation { navigation() } else { editor.insertTab(nil) }
+                }
+                return blocked
+            }
+            let down = deliver(tab(true, pid: pid))
+            let held = repeatKey ? [deliver(tab(true, repeatKey: true, pid: pid))] : []
+            return [down] + held + [deliver(tab(false, pid: pid))]
+        }
+        @discardableResult
+        func arm(_ range: NSRange) -> ProofreadTabSelection {
+            editor.textStorage?.setAttributedString(original)
+            editor.setSelectedRange(range)
+            let pending = pendingSelection()
+            controller.rememberTabSelection(pending)
+            return pending
+        }
+        arm(caret)
+        let atOldCaret = newPress(editor)
+        editor.setSelectedRange(target)
+        let late = newPress(editor, repeatKey: true)
+        print("TAB-RECOVERY old-caret=\(atOldCaret) late=\(late) restores=\(restoreAttempts) " +
+              "after=\(String(reflecting: editor.string)) selection=\(editor.selectedRange())")
+        check(atOldCaret == [true, true] && late == [false, false, false] && restoreAttempts == 1 &&
+              editor.string == source + "\t\t" &&
+              editor.attributedString().attributedSubstring(from: NSRange(location: 0, length: original.length)).isEqual(to: original),
+              "old caret does not discharge a delayed select and verified rollback restores native press, repeat and release")
+
+        arm(target)
+        layoutAndCompositionOK = false
+        controller.expireTabFixture()
+        let rapid = (0..<4).map { _ in newPress(editor, repeatKey: true) }
+        try? await Task.sleep(nanoseconds: 5_100_000_000)
+        let spaced = newPress(editor)
+        print("TAB-RECOVERY rapid=\(rapid) spaced=\(spaced) hints=\(hints) selection=\(editor.selectedRange()) " +
+              "after=\(String(reflecting: editor.string))")
+        check(rapid.allSatisfy { $0 == [true, true, true] } && spaced == [true, true] && hints >= 5 &&
+              restoreAttempts == 1 && editor.attributedString().isEqual(to: original),
+              "IME or changed layout keeps exact-target protection across rapid and spaced physical presses")
+        focus = otherHost
+        otherEditor.textStorage?.setAttributedString(original)
+        otherEditor.setSelectedRange(caret)
+        let other = newPress(otherEditor)
+        focus = host.editorFocus
+        layoutAndCompositionOK = true
+        let back = newPress(editor)
+        check(other == [false, false] && otherEditor.string == source + "\t" && back == [true, true] &&
+              restoreAttempts == 1 && editor.attributedString().isEqual(to: original),
+              "same text in another field gets native Tab and returning protects the original without a late restore")
+        focus = otherHost
+        let repeatStartedElsewhere = listenerRecovery.handleTestEvent(tab(true))
+        if !repeatStartedElsewhere { otherEditor.insertTab(nil) }
+        focus = host.editorFocus
+        let repeatReturned = listenerRecovery.handleTestEvent(tab(true, repeatKey: true))
+        if !repeatReturned { editor.insertTab(nil) }
+        let repeatReleased = listenerRecovery.handleTestEvent(tab(false))
+        check(!repeatStartedElsewhere && repeatReturned && repeatReleased && editor.attributedString().isEqual(to: original),
+              "an unconsumed Tab started elsewhere cannot auto-repeat over the original residual selection")
+
+        focus = nil
+        var navigation = 0
+        let away = newPress(otherEditor, pid: 202, navigation: { navigation += 1 })
+        focus = host.editorFocus
+        canReadRange = false
+        let unreadable = newPress(editor)
+        canReadRange = true
+        editor.setSelectedRange(NSRange(location: 4, length: 0))
+        let moved = newPress(editor)
+        check(away == [false, false] && navigation == 1 && unreadable == [true, true] && moved == [false, false] &&
+              editor.string == "审批留成\t需要重新确认。" && restoreAttempts == 1,
+              "other process navigation passes, AX range failure stays scoped, and moving the caret restores native Tab")
+
+        let manual = arm(target)
+        canReadRange = false
+        focus = otherHost
+        controller.releaseTabSelection(manual)
+        focus = host.editorFocus
+        let stillGuarded = newPress(editor)
+        editor.setSelectedRange(movedSelection)
+        controller.releaseTabSelection(manual)
+        canReadRange = true
+        let takenOver = newPress(editor)
+        check(stillGuarded == [true, true] && takenOver == [false, false] && editor.string == "审批留成需要\t确认。",
+              "explicit takeover requires the original field and permits native input on the user's selection")
+
+        arm(target)
+        restoreAcknowledged = false
+        restoreApplies = false
+        let beforeTimeout = restoreAttempts
+        let timedOut = newPress(editor)
+        let retriedPress = newPress(editor)
+        check(timedOut == [true, true] && retriedPress == [true, true] && restoreAttempts == beforeTimeout + 1 &&
+              editor.attributedString().isEqual(to: original), "AX restore timeout sends only one caret request and protects later presses")
+        editor.setSelectedRange(caret)
+        staleSelectedText = "留成"
+        let contradictoryCaret = newPress(editor)
+        staleSelectedText = nil
+        let afterTimeout = newPress(editor)
+        check(contradictoryCaret == [true, true] && afterTimeout == [false, false] && editor.string == source + "\t",
+              "range and selected-text readback must agree before releasing protection after an AX restore timeout")
+        restoreAcknowledged = true
+        restoreApplies = true
+
+        arm(target)
+        documentMatch = false
+        var differentDocument = 0
+        _ = newPress(otherEditor, navigation: { differentDocument += 1 })
+        documentMatch = true
+        let afterDocument = newPress(editor)
+        check(differentDocument == 1 && afterDocument == [true, true] && editor.attributedString().isEqual(to: original),
+              "another document passes Tab and cannot authorize a restore when the original target returns")
+
+        arm(target)
+        editor.textStorage?.replaceCharacters(in: NSRange(location: 5, length: 1), with: "得")
+        editor.setSelectedRange(target)
+        let changedText = editor.string
+        let attemptsBeforeChange = restoreAttempts
+        check(newPress(editor) == [true, true] && restoreAttempts == attemptsBeforeChange && editor.string == changedText,
+              "matching binding and range cannot authorize caret restoration over changed source")
+
+        for action in ["type", "delete", "paste"] {
+            arm(target)
+            let event = key(true, code: action == "delete" ? 51 : action == "paste" ? 9 : 0,
+                            flags: action == "paste" ? .maskCommand : [])
+            let consumed = listenerRecovery.handleTestEvent(event)
+            let restored = editor.selectedRange() == caret
+            if !consumed {
+                switch action {
+                case "delete": editor.deleteBackward(nil)
+                case "paste":
+                    let board = NSPasteboard(name: .init("local.notescopilot.tab-fixture.\(UUID().uuidString)"))
+                    board.declareTypes([.string], owner: nil)
+                    board.setString("贴", forType: .string)
+                    _ = editor.readSelection(from: board, type: .string)
+                    board.releaseGlobally()
+                default: editor.insertText("字", replacementRange: editor.selectedRange())
+                }
+            }
+            let expected = action == "delete" ? String(source.dropLast()) : source + (action == "paste" ? "贴" : "字")
+            print("TAB-NATIVE \(action) restored=\(restored) consumed=\(consumed) after=\(String(reflecting: editor.string))")
+            check(!consumed && restored && editor.string == expected, "owned residual is removed before native \(action)")
+        }
+
+        arm(target)
+        controller.relinquishTabRestoration()
+        let nativeDelete = listenerRecovery.handleTestEvent(key(true, code: 51))
+        if !nativeDelete { editor.deleteBackward(nil) }
+        print("TAB-UNVERIFIED delete consumed=\(nativeDelete) after=\(String(reflecting: editor.string))")
+        check(!nativeDelete, "when ownership is lost, Delete still belongs to the native editor")
+
+        arm(target)
+        controller.relinquishTabRestoration()
+        controller.stop()
+        let afterStop = newPress(editor)
+        editor.setSelectedRange(movedSelection)
+        let deliberate = newPress(editor)
+        check(afterStop == [true, true] && deliberate == [false, false] && editor.string == "审批留成需要\t确认。",
+              "teardown preserves a scoped claim and verified reselection clears it even without a suggestion")
 
         // The AppKit responder receives two distinct, eligible replacements,
         // and the product's selection-write transaction reverses each once.

@@ -411,7 +411,8 @@ struct ProofreadSnapshot {
     enum Outcome { case verified(ProofreadSnapshot), notWritten, uncertain }
 
     func dispatchTab(_ edit: ProofreadEdit, prepared: Replacement, timeout: Float,
-                     canWrite: () -> Bool, canRestore: () -> Bool) -> ProofreadTabWrite.Disposition {
+                     recovery: inout ProofreadTabSelection, canWrite: () -> Bool,
+                     canRestore: () -> Bool) -> ProofreadTabWrite.Disposition {
         typealias Readback = ProofreadTabWrite.Readback
         typealias SelectionRequest = ProofreadTabWrite.SelectionRequest
         let target = prepared.target
@@ -525,6 +526,7 @@ struct ProofreadSnapshot {
             guard canWrite() else { return missingBinding(step) }
             let text = textMatches(attribute(kAXSelectedTextAttribute, step), step)
             guard text == .verified else { return text }
+            recovery.sawTarget = true
             for name in [kAXSelectedTextRangeAttribute, kAXSelectedTextAttribute] {
                 guard canWrite() else { return missingBinding(step) }
                 var writable = DarwinBoolean(false)
@@ -644,8 +646,11 @@ struct ProofreadSnapshot {
             guard rangeMatches(range, target, "no-write") == .verified, canRestore(),
                   lengthMatches(attribute(kAXNumberOfCharactersAttribute, "restore"), "restore") == .verified,
                   exactSource("restore", canRestore) == .verified, focusProof("restore", canRestore) == .verified,
-                  selected("restore", canRestore),
-                  setSelection(original, "restore-select", canRestore) == .acknowledged else { return .unresolved }
+                  selected("restore", canRestore) else { return .unresolved }
+            recovery.sawTarget = true
+            let request = setSelection(original, "restore-select", canRestore)
+            recovery.restoreSent = request != .notDispatched
+            guard request == .acknowledged else { return .unresolved }
             let restored = originalReadback("restored")
             ProofreadTrace.record("selection", "\(host.scope) tab-restoration verified=\(restored)")
             return restored ? .restored : .unresolved
@@ -657,7 +662,9 @@ struct ProofreadSnapshot {
         return ProofreadTabWrite.run(select: {
             setSelection(target, "select", canWrite)
         }, ready: {
-            ProofreadTabWrite.verify(canRead: canWrite, read: finalRead)
+            let proof = ProofreadTabWrite.verify(canRead: canWrite, read: finalRead)
+            if proof == .changed { recovery.mayRestore = false }
+            return proof
         }, resolveWithoutWrite: resolveWithoutWrite, write: {
             guard canWrite() else { trace("write", "not-dispatched"); return nil }
             let started = ProcessInfo.processInfo.systemUptime * 1_000

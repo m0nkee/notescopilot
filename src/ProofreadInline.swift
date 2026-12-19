@@ -461,8 +461,11 @@ struct ProofreadConfirmation {
     }
 
     static func isPlainTab(_ event: CGEvent) -> Bool {
+        isUnmodifiedTab(event) && event.getIntegerValueField(.keyboardEventAutorepeat) == 0
+    }
+
+    static func isUnmodifiedTab(_ event: CGEvent) -> Bool {
         event.type == .keyDown && event.getIntegerValueField(.keyboardEventKeycode) == 48 &&
-            event.getIntegerValueField(.keyboardEventAutorepeat) == 0 &&
             event.flags.intersection([.maskShift, .maskControl, .maskAlternate, .maskCommand, .maskSecondaryFn, .maskAlphaShift, .maskHelp]).isEmpty
     }
 

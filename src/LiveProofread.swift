@@ -84,6 +84,22 @@ final class LiveProofreadController: ObservableObject {
     private var hoveredAt: CGPoint?
     private var confirmation = ProofreadConfirmation()
     private var tabReplacement: ProofreadSnapshot.Replacement?
+    private var tabSelections: [ProofreadTabSelection] = []
+    private lazy var tabFailurePanel = ProofreadPanel.make()
+    #if NC_APP_TEST
+    struct TabRecoveryFixture {
+        let app: NSRunningApplication
+        let focus: () -> ProofreadEditorFocus?
+        let documentMatches: () -> Bool?
+        let range: () -> NSRange?
+        let selectedText: () -> String?
+        let restore: (ProofreadTabSelection) -> ProofreadTabSelection.Restore
+        let hint: () -> Void
+    }
+    var tabRecoveryFixture: TabRecoveryFixture?
+    var tabAttemptFixture: ((CGEvent) -> Bool)?
+    func expireTabFixture() { invalidate() }
+    #endif
     private var hostInteraction = 0
     private var prewriteSelection: (caret: Int, target: NSRange)?
     private var copyOnly = Set<UUID>()
@@ -335,6 +351,7 @@ final class LiveProofreadController: ObservableObject {
             ) { [weak self] _ in MainActor.assumeIsolated {
                 guard let self else { return }
                 self.noteHostInteraction()
+                self.relinquishTabRestoration()
                 self.suspendObservation()
                 self.deferReconciliation(by: 0.12)
             } }
@@ -468,6 +485,9 @@ final class LiveProofreadController: ObservableObject {
 
     private func detach() {
         hostInteraction &+= 1
+        relinquishTabRestoration()
+        tabFailure?.cancel(); tabFailure = nil
+        tabFailurePanel.orderOut(nil)
         invalidate()
         if let observer { CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes) }
         observer = nil; host = nil; observedField = nil
@@ -575,6 +595,7 @@ final class LiveProofreadController: ObservableObject {
 
     private func clearField() {
         hostInteraction &+= 1
+        relinquishTabRestoration()
         invalidate(); resetObservation()
         if let observer, let observedField {
             for name in fieldNotifications {
@@ -596,6 +617,7 @@ final class LiveProofreadController: ObservableObject {
             deferLayout()
         case .leftMouseDragged:
             noteHostInteraction()
+            relinquishTabRestoration()
             statusPanel.hide()
         case .mouseMoved:
             updateHover()
@@ -621,7 +643,125 @@ final class LiveProofreadController: ObservableObject {
         deferReconciliation(by: 0.09)
     }
 
+    func rememberTabSelection(_ selection: ProofreadTabSelection) {
+        tabSelections.removeAll { $0.host.app.isTerminated || $0.host.same(as: selection.host) }
+        tabSelections.append(selection)
+    }
+
+    func relinquishTabRestoration() {
+        for index in tabSelections.indices { tabSelections[index].mayRestore = false }
+    }
+
+    func beforeTabRecoveryInput(_ event: CGEvent) {
+        guard !tabSelections.isEmpty else { return }
+        switch event.type {
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            relinquishTabRestoration()
+        case .keyDown where event.getIntegerValueField(.keyboardEventKeycode) != 48:
+            // The event still goes to its original destination. Try to
+            // remove a selection we own before it can replace that range.
+            let code = event.getIntegerValueField(.keyboardEventKeycode)
+            if ![53, 115, 116, 119, 121, 123, 124, 125, 126].contains(code),
+               tabSelections.contains(where: { $0.mayRestore && !$0.restoreSent && $0.writtenRange == nil }) {
+                _ = recoverTabSelection(targetPID: event.getIntegerValueField(.eventTargetUnixProcessID))
+            }
+            relinquishTabRestoration()
+        default: break
+        }
+    }
+
+    // Nil means there is no claim on this focused editor. A recovered editor
+    // receives the physical Tab without starting another proofreading write.
+    private func recoverTabSelection(targetPID: Int64 = 0, showHint: Bool = false) -> ProofreadTabSelection.Decision? {
+        guard !tabSelections.isEmpty else { return nil }
+        tabSelections.removeAll { $0.host.app.isTerminated }
+        #if NC_APP_TEST
+        let fixture = tabRecoveryFixture
+        let app = fixture?.app ?? NSWorkspace.shared.frontmostApplication
+        #else
+        let app = NSWorkspace.shared.frontmostApplication
+        #endif
+        guard let app, targetPID == 0 || targetPID == Int64(app.processIdentifier) else { return nil }
+        guard tabSelections.contains(where: { $0.host.app.processIdentifier == app.processIdentifier }) else {
+            relinquishTabRestoration()
+            return nil
+        }
+        let timeout: Float = 0.012
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.068
+        let system = AXUIElementCreateSystemWide()
+        guard AXUIElementSetMessagingTimeout(system, timeout) == .success else { return nil }
+        defer { AXUIElementSetMessagingTimeout(system, 0) }
+        func permitted() -> Bool {
+            ProcessInfo.processInfo.systemUptime < deadline
+                && AXIsProcessTrusted() && !IsSecureEventInputEnabled()
+                && SelectionScope.passesAppList(ProofreadHost.identity(app), in: defaults)
+                && NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
+        }
+        let focus: ProofreadEditorFocus?
+        #if NC_APP_TEST
+        if let fixture { focus = fixture.focus() }
+        else { focus = ProofreadHost.focusedTabEditor(app, timeout: timeout, permitted: permitted) }
+        #else
+        focus = ProofreadHost.focusedTabEditor(app, timeout: timeout, permitted: permitted)
+        #endif
+        // A focus change ends permission to restore, but the original field
+        // may still carry our selection when the user returns.
+        for index in tabSelections.indices where !tabSelections[index].host.editorFocus.same(as: focus) {
+            tabSelections[index].mayRestore = false
+        }
+        for index in tabSelections.indices where tabSelections[index].host.editorFocus.same(as: focus) {
+            var pending = tabSelections[index]
+            func verifiedRange(_ range: () -> NSRange?, selectedText: () -> String?) -> NSRange? {
+                guard let current = range() else { return nil }
+                if current.length != 0 { return current }
+                // AX can report the caret before its selected-text readback
+                // agrees. A contradictory read cannot restore native Tab.
+                return selectedText() == "" && range() == current ? current : nil
+            }
+            func readSelection() -> (Bool?, NSRange?) {
+            #if NC_APP_TEST
+                if let fixture { return (fixture.documentMatches(), verifiedRange(fixture.range, selectedText: fixture.selectedText)) }
+            #endif
+                guard permitted() else { return (nil, nil) }
+                let documentMatches = pending.host.tabDocumentMatches()
+                guard documentMatches == true else { return (documentMatches, nil) }
+                return (documentMatches, verifiedRange({ permitted() ? pending.host.selectedRange : nil },
+                    selectedText: { permitted() ? pending.host.tabSelectedText() : nil }))
+            }
+            let (documentMatches, range) = readSelection()
+            if documentMatches == false {
+                tabSelections[index].mayRestore = false
+                continue
+            }
+            let decision = pending.resolve(documentMatches == true ? range : nil) { selection in
+                guard confirmation.applying == nil, ResultWriteClaim.begin() else { return .notDispatched }
+                defer { ResultWriteClaim.end() }
+                #if NC_APP_TEST
+                if let fixture { return fixture.restore(selection) }
+                #endif
+                return selection.restoreCaret(timeout: timeout, permitted: { permitted() && self.allowed(selection.host) })
+            }
+            if decision == .clear {
+                tabSelections.remove(at: index)
+                tabFailurePanel.orderOut(nil)
+            } else {
+                tabSelections[index] = pending
+                if showHint { showTabFailure(pending) }
+            }
+            ProofreadTrace.record("tab-recovery", "scoped decision=\(decision) range-readable=\(range != nil)")
+            return decision
+        }
+        return nil
+    }
+
     func routeKey(_ event: CGEvent) -> Bool {
+        if ProofreadConfirmation.isUnmodifiedTab(event),
+           let recovery = recoverTabSelection(targetPID: event.getIntegerValueField(.eventTargetUnixProcessID), showHint: true) {
+            return recovery == .protect
+        }
+        #if NC_APP_TEST
+        if let tabAttemptFixture { return tabAttemptFixture(event) }
+        #endif
         guard event.type == .keyDown, confirmation.applying == nil else { return false }
         let key = event.getIntegerValueField(.keyboardEventKeycode)
         let target = event.getIntegerValueField(.eventTargetUnixProcessID)
@@ -684,7 +824,9 @@ final class LiveProofreadController: ObservableObject {
         }
         // Finish the single native AX dispatch or prove a clean rollback before
         // returning from the tap. Never synthesize another Tab.
-        let disposition = item.snapshot.dispatchTab(item.edit, prepared: prepared, timeout: timeout,
+        var pending = ProofreadTabSelection(host: item.snapshot.host, sample: item.snapshot.sample,
+                                           target: prepared.target, inputSource: inputSourceID, anchor: overlay.frame)
+        let disposition = item.snapshot.dispatchTab(item.edit, prepared: prepared, timeout: timeout, recovery: &pending,
                                                     canWrite: { permitted(until: 0.100) },
                                                     canRestore: { permitted(until: 0.145) })
         let elapsed = (ProcessInfo.processInfo.systemUptime - started) * 1000
@@ -695,13 +837,15 @@ final class LiveProofreadController: ObservableObject {
             confirmation.finish()
             closeCard()
         case .selectionUncertain:
-            let anchor = overlay.frame
             ResultWriteClaim.end()
             confirmation.finish()
             invalidate()
-            status = L10n.text("Tab was stopped. No correction was sent. Click to place the caret in the original editor before pressing Tab again.")
-            showTabFailure(status, in: item.snapshot.host, at: anchor)
+            rememberTabSelection(pending)
+            showTabFailure(pending)
         case .dispatched(let acknowledged):
+            pending.writtenRange = NSRange(location: prepared.target.location, length: item.edit.new.utf16.count)
+            pending.sawTarget = true
+            rememberTabSelection(pending)
             finishConfirmation(item, replacement: prepared, automatic: false, tabAcknowledged: acknowledged,
                                isEventValid: sameKeyboardLayout)
         }
@@ -787,6 +931,11 @@ final class LiveProofreadController: ObservableObject {
     private func changed(_ element: AXUIElement, _ name: String) {
         ProofreadTrace.record("ax-event", name)
         if [kAXFocusedUIElementChangedNotification, kAXFocusedWindowChangedNotification, kAXUIElementDestroyedNotification].contains(name) {
+            relinquishTabRestoration()
+            tabFailurePanel.orderOut(nil)
+            if name == kAXUIElementDestroyedNotification {
+                tabSelections.removeAll { CFEqual($0.host.field, element) || CFEqual($0.host.window, element) }
+            }
             if name == kAXUIElementDestroyedNotification, let observedField, CFEqual(observedField, element) {
                 clearField()
             } else {
@@ -815,6 +964,9 @@ final class LiveProofreadController: ObservableObject {
         }
         if name == kAXValueChangedNotification {
             changes.reportValueChange()
+            for index in tabSelections.indices where tabSelections[index].host.same(as: host) {
+                tabSelections[index].mayRestore = false
+            }
         }
         deferLayout()
         deferReconciliation(by: ProofreadReconciliation.notificationDelay)
@@ -834,6 +986,9 @@ final class LiveProofreadController: ObservableObject {
     }
 
     private func reconcile(trigger: String = "watchdog") {
+        if confirmation.applying == nil, tabSelections.contains(where: { $0.mayRestore && $0.writtenRange == nil }) {
+            _ = recoverTabSelection()
+        }
         guard enabled || ProofreadPreferences.showsStatus(in: defaults) else { return }
         let foreground = NSWorkspace.shared.frontmostApplication.flatMap { FrontmostTracker.isHost($0) ? $0 : nil }
         if foreground?.processIdentifier != trackedApp?.processIdentifier || AXIsProcessTrusted() != trackedTrust {
@@ -1325,7 +1480,6 @@ final class LiveProofreadController: ObservableObject {
 
     private func closeCard() {
         hoverExit?.cancel(); hoverExit = nil
-        tabFailure?.cancel(); tabFailure = nil
         if case .inline = card { hoveredAt = NSEvent.mouseLocation }
         cardVersion &+= 1
         card = nil; confirmation.activate(nil); tabReplacement = nil
@@ -1335,21 +1489,48 @@ final class LiveProofreadController: ObservableObject {
         overlay.ignoresMouseEvents = false
     }
 
-    private func showTabFailure(_ message: String, in source: ProofreadHost, at anchor: CGRect) {
+    private func showTabFailure(_ selection: ProofreadTabSelection) {
+        let message = L10n.text("Tab was stopped. Click in the original text to move the caret before typing, deleting or pasting. If you have set the selection yourself, choose Resume Tab.")
+        status = message
+        #if NC_APP_TEST
+        if let tabRecoveryFixture { tabRecoveryFixture.hint(); return }
+        #endif
         // Render outside the event tap, where an AX or window-server delay
         // cannot affect the decision to consume the physical press.
-        let version = cardVersion
+        tabFailure?.cancel()
         tabFailure = Task { [weak self] in
-            guard let self, !Task.isCancelled, self.cardVersion == version, self.allowed(source),
-                  source.editorFocus.same(as: ProofreadHost.focusedEditor(source.app, applicationTimeout: 0.012,
-                                                                        canRead: { self.allowed(source) })) else { return }
+            guard let self, !Task.isCancelled, self.tabSelectionIsFocused(selection) else { return }
             let label = NSTextField(wrappingLabelWithString: message)
             label.preferredMaxLayoutWidth = 300
-            self.overlay.ignoresMouseEvents = true
-            self.panel(self.row([label], buttons: []), at: anchor, in: self.overlay)
-            do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { return }
-            self.closeCard()
+            let view = self.row([label], buttons: [(L10n.text("Resume Tab"), { [weak self] in
+                self?.releaseTabSelection(selection)
+            })])
+            self.panel(view, at: selection.anchor, in: self.tabFailurePanel)
+            do { try await Task.sleep(nanoseconds: 8_000_000_000) } catch { return }
+            self.tabFailurePanel.orderOut(nil)
         }
+    }
+
+    private func tabSelectionIsFocused(_ selection: ProofreadTabSelection) -> Bool {
+        guard tabSelections.contains(where: { $0.id == selection.id }) else { return false }
+        #if NC_APP_TEST
+        if let fixture = tabRecoveryFixture {
+            return selection.host.editorFocus.same(as: fixture.focus()) && fixture.documentMatches() != false
+        }
+        #endif
+        let host = selection.host
+        func permitted() -> Bool {
+            AXIsProcessTrusted() && !IsSecureEventInputEnabled() && SelectionScope.passesAppList(host.scope, in: defaults)
+        }
+        return permitted() && host.editorFocus.same(as: ProofreadHost.focusedEditor(host.app, applicationTimeout: 0.012,
+                                                                                   canRead: permitted))
+            && host.tabDocumentMatches() != false
+    }
+
+    func releaseTabSelection(_ selection: ProofreadTabSelection) {
+        guard tabSelectionIsFocused(selection) else { return }
+        tabSelections.removeAll { $0.id == selection.id }
+        tabFailurePanel.orderOut(nil)
     }
 
     private func markContainsPointer(_ rect: CGRect) -> Bool {
@@ -1634,6 +1815,7 @@ final class LiveProofreadController: ObservableObject {
                     seedObservation(in: item.snapshot.host)
                 }
             case .verified(let after):
+                if tabAcknowledged != nil { tabSelections.removeAll { $0.host.same(as: after.host) } }
                 if sameRevision { invalidate() }
                 status = L10n.text("Correction verified.")
                 if !automatic { feedback(.accepted, item.id, item.edit, item.snapshot) }
