@@ -317,10 +317,13 @@ enum ProofreadEditFormatting {
 enum ProofreadTabWrite {
     enum Disposition: Equatable {
         case pass, selectionUncertain, dispatched(acknowledged: Bool)
+
+        // A selection can still be active when no text write was sent.
+        var consumesOriginalPress: Bool { self != .pass }
     }
     enum SelectionRequest { case notDispatched, acknowledged, unconfirmed }
     enum Readback { case verified, unavailable, rejected, changed }
-    enum NoWriteEvidence { case original, restored, unresolved }
+    enum NoWriteEvidence { case restored, unresolved }
 
     static func matchRange(_ actual: NSRange, expected: NSRange, pendingAt original: NSRange?) -> Readback {
         if actual == expected { return .verified }
@@ -342,21 +345,13 @@ enum ProofreadTabWrite {
     static func run(select: () -> SelectionRequest, ready: () -> Readback,
                     resolveWithoutWrite: (SelectionRequest) -> NoWriteEvidence, write: () -> Bool?) -> Disposition {
         let request = select()
-        if request != .notDispatched {
-            let proof = ready()
-            guard proof != .changed else { return .selectionUncertain }
-            if proof == .verified, let acknowledged = write() {
-                return .dispatched(acknowledged: acknowledged)
-            }
+        guard request != .notDispatched else { return .pass }
+        let proof = ready()
+        guard proof != .changed else { return .selectionUncertain }
+        if proof == .verified, let acknowledged = write() {
+            return .dispatched(acknowledged: acknowledged)
         }
-        switch resolveWithoutWrite(request) {
-        case .original where request != .unconfirmed:
-            return .pass
-        case .restored where request != .notDispatched:
-            return .pass
-        default:
-            return .selectionUncertain
-        }
+        return resolveWithoutWrite(request) == .restored ? .pass : .selectionUncertain
     }
 }
 

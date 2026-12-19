@@ -102,9 +102,10 @@ struct LaunchTests {
             Task { @MainActor in
                 do {
                     try configure(true)
+                    await checkProofreadTab()
                     try await checkResultPreview()
                 } catch { check(false, error.localizedDescription) }
-                print("Result preview: \(passed) passed, \(failed) failed")
+                print("Offscreen preview and Tab: \(passed) passed, \(failed) failed")
                 exit(failed == 0 ? 0 : 1)
             }
             app.run()
@@ -806,6 +807,7 @@ struct LaunchTests {
             settle()
             check(settingsOffscreen && reachable(settings), "unconfigured reopen restores offscreen settings")
             try await checkWritingTools()
+            await checkProofreadTab()
             try await checkResultPreview()
             await checkStandaloneInstruction()
             if ProcessInfo.processInfo.environment["NC_TEST_TOOL_RESIZE"] == "1" { try await checkToolResize() }

@@ -43,7 +43,7 @@ final class LiveProofreadController: ObservableObject {
 
     private var revision = 0
     private var job: Task<Void, Never>?, warm: Task<Void, Never>?, idle: Task<Void, Never>?
-    private var reconciliation: Task<Void, Never>?, hoverExit: Task<Void, Never>?
+    private var reconciliation: Task<Void, Never>?, hoverExit: Task<Void, Never>?, tabFailure: Task<Void, Never>?
     private var notification: NSObjectProtocol?, prefs: NSObjectProtocol?, inputSource: NSObjectProtocol?
     private var observer: AXObserver?, host: ProofreadHost?, observedField: AXUIElement?
     private var monitor: Any?, poll: Timer?, pressure: DispatchSourceMemoryPressure?
@@ -656,13 +656,18 @@ final class LiveProofreadController: ObservableObject {
         let timeout: Float = 0.012
         let token = revision
         let interaction = hostInteraction
+        let version = cardVersion
+        guard let inputSourceID = HostShortcutInputSource.currentID else { closeCard(); return false }
+        func sameKeyboardLayout() -> Bool {
+            HostShortcutInputSource.current == .layout && HostShortcutInputSource.currentID == inputSourceID
+        }
         let system = AXUIElementCreateSystemWide()
         guard AXUIElementSetMessagingTimeout(system, timeout) == .success else { return false }
         defer { AXUIElementSetMessagingTimeout(system, 0) }
         func permitted(until elapsed: TimeInterval) -> Bool {
             ProcessInfo.processInfo.systemUptime < started + elapsed &&
-                hostInteraction == interaction && current(token, item.snapshot.host) &&
-                HostShortcutInputSource.current == .layout
+                hostInteraction == interaction && cardVersion == version && current(token, item.snapshot.host) &&
+                sameKeyboardLayout()
         }
         guard let prepared = item.snapshot.replacement(item.edit, checkPaste: false, timeout: timeout, canRead: {
             permitted(until: 0.065)
@@ -689,17 +694,18 @@ final class LiveProofreadController: ObservableObject {
             ResultWriteClaim.end()
             confirmation.finish()
             closeCard()
-            return false
         case .selectionUncertain:
+            let anchor = overlay.frame
             ResultWriteClaim.end()
             confirmation.finish()
             invalidate()
-            status = L10n.text("No correction was sent. Check the selection in the original app.")
-            return false
+            status = L10n.text("Tab was stopped. No correction was sent. Click to place the caret in the original editor before pressing Tab again.")
+            showTabFailure(status, in: item.snapshot.host, at: anchor)
         case .dispatched(let acknowledged):
-            finishConfirmation(item, replacement: prepared, automatic: false, tabAcknowledged: acknowledged)
-            return true
+            finishConfirmation(item, replacement: prepared, automatic: false, tabAcknowledged: acknowledged,
+                               isEventValid: sameKeyboardLayout)
         }
+        return disposition.consumesOriginalPress
     }
 
     private var keyboardSuggestion: Suggestion? {
@@ -1319,12 +1325,31 @@ final class LiveProofreadController: ObservableObject {
 
     private func closeCard() {
         hoverExit?.cancel(); hoverExit = nil
+        tabFailure?.cancel(); tabFailure = nil
         if case .inline = card { hoveredAt = NSEvent.mouseLocation }
         cardVersion &+= 1
         card = nil; confirmation.activate(nil); tabReplacement = nil
         keyboardSelection = ProofreadKeyboardSelection()
         keyboardWritableRows.removeAll()
         overlay.orderOut(nil)
+        overlay.ignoresMouseEvents = false
+    }
+
+    private func showTabFailure(_ message: String, in source: ProofreadHost, at anchor: CGRect) {
+        // Render outside the event tap, where an AX or window-server delay
+        // cannot affect the decision to consume the physical press.
+        let version = cardVersion
+        tabFailure = Task { [weak self] in
+            guard let self, !Task.isCancelled, self.cardVersion == version, self.allowed(source),
+                  source.editorFocus.same(as: ProofreadHost.focusedEditor(source.app, applicationTimeout: 0.012,
+                                                                        canRead: { self.allowed(source) })) else { return }
+            let label = NSTextField(wrappingLabelWithString: message)
+            label.preferredMaxLayoutWidth = 300
+            self.overlay.ignoresMouseEvents = true
+            self.panel(self.row([label], buttons: []), at: anchor, in: self.overlay)
+            do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { return }
+            self.closeCard()
+        }
     }
 
     private func markContainsPointer(_ rect: CGRect) -> Bool {
@@ -1580,9 +1605,9 @@ final class LiveProofreadController: ObservableObject {
             if let tabAcknowledged {
                 ProofreadTrace.record("write", "tab-acknowledged=\(tabAcknowledged)")
                 outcome = await snapshot.verifyWrite(item.edit, prepared: replacement) {
-                    self.hostInteraction == interaction && self.current(token, snapshot.host) &&
+                    self.hostInteraction == interaction && isEventValid() && self.current(token, snapshot.host) &&
                         snapshot.host.same(as: ProofreadHost.focused(snapshot.host.app)) &&
-                        snapshot.host.composition == .committed
+                        snapshot.host.composition == .committed && isEventValid()
                 }
             } else {
                 outcome = await snapshot.apply(item.edit, prepared: replacement,

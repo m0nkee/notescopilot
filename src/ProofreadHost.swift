@@ -514,8 +514,9 @@ struct ProofreadSnapshot {
         }
         func selected(_ step: String, _ permitted: () -> Bool) -> Bool {
             permitted() &&
-                rangeMatches(attribute(kAXSelectedTextRangeAttribute, step), target, step) == .verified &&
-                permitted() && textMatches(attribute(kAXSelectedTextAttribute, step), step) == .verified
+                textMatches(attribute(kAXSelectedTextAttribute, step), step) == .verified &&
+                permitted() && rangeMatches(attribute(kAXSelectedTextRangeAttribute, step), target, step) == .verified &&
+                permitted()
         }
         func ready(_ step: String) -> Readback {
             guard canWrite() else { return missingBinding(step) }
@@ -559,6 +560,8 @@ struct ProofreadSnapshot {
             guard evidence == .verified else { return evidence }
             let source = exactSource(step, canWrite)
             guard source == .verified else { return source }
+            let bindingBeforeWrite = focusProof(step, canWrite)
+            guard bindingBeforeWrite == .verified else { return bindingBeforeWrite }
             guard canWrite() else { return missingBinding(step) }
             if retry {
                 let length = lengthMatches(attribute(kAXNumberOfCharactersAttribute, step), step)
@@ -567,8 +570,7 @@ struct ProofreadSnapshot {
                 let text = textMatches(attribute(kAXSelectedTextAttribute, step), step)
                 guard text == .verified else { return text }
                 guard canWrite() else { return missingBinding(step) }
-                let range = rangeMatches(attribute(kAXSelectedTextRangeAttribute, step), target, step)
-                return range == .verified ? focusProof(step, canWrite) : range
+                return rangeMatches(attribute(kAXSelectedTextRangeAttribute, step), target, step)
             }
             let keys = [kAXNumberOfCharactersAttribute, kAXSelectedTextRangeAttribute, kAXSelectedTextAttribute]
             var raw: CFArray?
@@ -588,7 +590,7 @@ struct ProofreadSnapshot {
             let checks = [lengthMatches(attributes[0], step), rangeMatches(attributes[1], target, step),
                           textMatches(attributes[2], step)]
             if checks.contains(.changed) { return .changed }
-            return checks.contains(.unavailable) ? .unavailable : focusProof(step, canWrite)
+            return checks.contains(.unavailable) ? .unavailable : .verified
         }
         func focusProof(_ step: String, _ permitted: () -> Bool) -> Readback {
             guard permitted() else { return missingBinding(step) }
@@ -607,14 +609,22 @@ struct ProofreadSnapshot {
                 return .changed
             }
             guard permitted() else { return missingBinding(step) }
-            let document = AXText.attribute(window, kAXDocumentAttribute)
-            let matches = ((document as? URL)?.absoluteString ?? document as? String) == host.document
+            var document: CFTypeRef?
+            let status = AXUIElementCopyAttributeValue(window, kAXDocumentAttribute as CFString, &document)
+            guard status == .success ||
+                    (host.document == nil && [.noValue, .attributeUnsupported].contains(status)) else {
+                return .unavailable
+            }
+            let documentID = (document as? URL)?.absoluteString ?? document as? String
+            guard document == nil || documentID != nil else { return .unavailable }
+            let matches = documentID == host.document
             trace(step, "window-match=true field-match=true document-match=\(matches)")
             guard matches else { return .changed }
             return permitted() ? .verified : missingBinding(step)
         }
         func originalReadback(_ step: String) -> Bool {
-            guard canRestore(), current(timeout: timeout, canRead: canRestore), canRestore() else {
+            guard canRestore(), current(timeout: timeout, canRead: canRestore),
+                  focusProof(step, canRestore) == .verified, canRestore() else {
                 trace(step, "original-caret-and-source-unverified")
                 return false
             }
@@ -624,29 +634,18 @@ struct ProofreadSnapshot {
                 (status == .noValue && raw == nil)
             trace(step, "selected-text status=\(status.rawValue) empty=\(empty)")
             return empty && canRestore() &&
-                rangeMatches(attribute(kAXSelectedTextRangeAttribute, step), original, step) == .verified &&
-                focusProof(step, canRestore) == .verified
+                rangeMatches(attribute(kAXSelectedTextRangeAttribute, step), original, step) == .verified && canRestore()
         }
-        func resolveWithoutWrite(_ request: SelectionRequest) -> ProofreadTabWrite.NoWriteEvidence {
-            if request == .notDispatched {
-                return originalReadback("not-dispatched") ? .original : .unresolved
-            }
+        func resolveWithoutWrite(_: SelectionRequest) -> ProofreadTabWrite.NoWriteEvidence {
             guard bound("no-write", canRestore) == .verified, canRestore() else { return .unresolved }
             let range = attribute(kAXSelectedTextRangeAttribute, "no-write")
-            if rangeMatches(range, original, "no-write") == .verified {
-                // A timed-out request may still be pending. Seeing the old
-                // caret alone cannot establish that it will stay there.
-                let verified = originalReadback("unchanged")
-                if request == .unconfirmed {
-                    trace("no-write", "original-caret-with-unconfirmed-request verified=\(verified)")
-                }
-                return verified ? .original : .unresolved
-            }
+            // Even an acknowledged selection request can disagree with a
+            // read of the old caret. Restore only a selection we can identify.
             guard rangeMatches(range, target, "no-write") == .verified, canRestore(),
                   lengthMatches(attribute(kAXNumberOfCharactersAttribute, "restore"), "restore") == .verified,
                   exactSource("restore", canRestore) == .verified, focusProof("restore", canRestore) == .verified,
                   selected("restore", canRestore),
-                  setSelection(original, "restore-select", canRestore) != .notDispatched else { return .unresolved }
+                  setSelection(original, "restore-select", canRestore) == .acknowledged else { return .unresolved }
             let restored = originalReadback("restored")
             ProofreadTrace.record("selection", "\(host.scope) tab-restoration verified=\(restored)")
             return restored ? .restored : .unresolved

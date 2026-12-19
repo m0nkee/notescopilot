@@ -638,6 +638,9 @@ final class KeywordListener {
 
     #if NC_APP_TEST
     var hostShortcutTestPanel: SelectionAIPanel?
+    var proofreadTabTestRoute: ((CGEvent) -> Bool)?
+
+    func handleTestEvent(_ event: CGEvent) -> Bool { handle(event) == nil }
     #endif
 
     @MainActor
@@ -1038,7 +1041,16 @@ final class KeywordListener {
         #endif
         guard event.type == .keyDown else { return Unmanaged.passUnretained(event) }
         #if NC_APP
-        if MainActor.assumeIsolated({ !hostShortcutPanel.panelIsKey && LiveProofreadController.shared.routeKey(event) }) {
+        if MainActor.assumeIsolated({
+            guard !hostShortcutPanel.panelIsKey else { return false }
+            #if NC_APP_TEST
+            if let proofreadTabTestRoute { return proofreadTabTestRoute(event) }
+            #endif
+            return LiveProofreadController.shared.routeKey(event)
+        }) {
+            // Keep repeats and the release of the consumed press away from
+            // the host even if focus or the input source changes after down.
+            consumedResultKeys.insert(CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode)))
             buffer = ""
             slashBuf = ""
             return nil

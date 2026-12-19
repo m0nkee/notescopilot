@@ -414,11 +414,11 @@ check(ProofreadTabWrite.matchRange(targetStartOnly, expected: tabTarget, pending
 
 let tabCases: [(String, ProofreadTabWrite.SelectionRequest, ProofreadTabWrite.Readback,
                 ProofreadTabWrite.NoWriteEvidence, Bool?, ProofreadTabWrite.Disposition, [String])] = [
-    ("explicit no dispatch with exact original", .notDispatched, .verified, .original, true,
-     .pass, ["select", "no-write"]),
-    ("acknowledged no effect with exact original", .acknowledged, .unavailable, .original, true,
-     .pass, ["select", "ready", "no-write"]),
-    ("unconfirmed selection with only the original caret", .unconfirmed, .unavailable, .original, true,
+    ("no dispatch, even when readback would be unavailable", .notDispatched, .verified, .unresolved, true,
+     .pass, ["select"]),
+    ("acknowledged selection with unverified restoration", .acknowledged, .unavailable, .unresolved, true,
+     .selectionUncertain, ["select", "ready", "no-write"]),
+    ("unconfirmed selection with only the original caret", .unconfirmed, .unavailable, .unresolved, true,
      .selectionUncertain, ["select", "ready", "no-write"]),
     ("unconfirmed selection with verified restoration", .unconfirmed, .rejected, .restored, true,
      .pass, ["select", "ready", "no-write"]),
@@ -445,7 +445,9 @@ for (name, request, proof, noWrite, acknowledged, expected, expectedSteps) in ta
         },
         write: { steps.append("write"); return acknowledged }
     )
-    check(disposition == expected && steps == expectedSteps, "\(name) resolves the original event in one operation")
+    check(disposition == expected && steps == expectedSteps &&
+          disposition.consumesOriginalPress == (expected != .pass),
+          "\(name) resolves the original event in one operation")
 }
 for (first, second, expectedWrites, expectedReads):
     (ProofreadTabWrite.Readback, ProofreadTabWrite.Readback, Int, [Bool]) in [
@@ -578,7 +580,7 @@ for flag: CGEventFlags in [.maskShift, .maskCommand, .maskAlternate, .maskContro
     check(confirmation.tabSuggestion(for: tab(flag), validate: ready) == nil && preflights == 0, "modified Tab passes without a preflight")
 }
 check(confirmation.tabSuggestion(for: tab(repeatKey: true), validate: ready) == nil && preflights == 0, "repeat Tab passes before validation")
-check(confirmation.tabSuggestion(for: tab(down: false), validate: ready) == nil && preflights == 0, "Tab up goes to the host")
+check(confirmation.tabSuggestion(for: tab(down: false), validate: ready) == nil && preflights == 0, "Tab up cannot claim a suggestion")
 for reason in ["IME composing", "IME status unknown", "new window", "changed range", "read-only editor"] {
     check(confirmation.tabSuggestion(for: tab(), validate: { _ in false }) == nil, "\(reason) blocks confirmation")
 }

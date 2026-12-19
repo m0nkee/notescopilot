@@ -717,7 +717,7 @@
 "Local proofreading suggestions" = "本地校对建议";
 "Matches a correction you saved for this app." = "符合你为当前应用保存的改法。";
 "More options" = "更多选项";
-"No correction was sent. Check the selection in the original app." = "未发送改正，请在原应用检查选区。";
+"Tab was stopped. No correction was sent. Click to place the caret in the original editor before pressing Tab again." = "已拦截 Tab，未写回修正。请在原编辑器单击放置光标，确认已取消选区后再按 Tab。";
 "No correction was sent. You can copy the corrected sentence." = "未写回，可以复制修正句。";
 "No editable field is available. Select text for a manual check." = "未发现可用的编辑器。可选择正文手动校对。";
 "Pause and app privacy exclusions still apply. Secure, sensitive, search, and address fields are skipped." = "暂停与应用隐私限制仍生效。跳过安全、敏感、搜索和地址输入框。";
