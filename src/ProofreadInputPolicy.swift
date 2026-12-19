@@ -13,7 +13,7 @@ enum ProofreadComposition: String {
 enum ProofreadInputPause: String, Equatable {
     case disabled, paused, privacyExcluded, outsideScope, accessibilityUnavailable
     case focusUnavailable, privateField, noEditableField, compositionActive, compositionUnverifiable
-    case textUnavailable, geometryUnavailable, writingPanel, memoryPressure, chromeFieldAdapter
+    case textUnavailable, geometryUnavailable, writingPanel, memoryPressure, chromeFieldAdapter, safariFieldAdapter
     case editorTimedOut, notesReadOnly
 }
 

@@ -906,3 +906,10 @@
 
 "Notes did not identify the current document for automatic checking" = "备忘录未提供可核实的当前文稿，无法自动检查";
 "This Notes change could not be verified as a local edit" = "无法确认备忘录中的这次变化来自本机编辑";
+
+"Safari page proofreading settings apply to this field." = "此字段遵循 Safari 网页上的校对设置。";
+"Safari field · I or A appends · R replaces · Undo in Safari" = "Safari 字段 · I 或 A 追加 · R 替换 · 在 Safari 中撤销";
+"Safari field · I inserts at the original cursor · Undo in Safari" = "Safari 字段 · I 在原光标处插入 · 在 Safari 中撤销";
+"Safari could not use this result. You can still copy it." = "Safari 无法写入此结果。仍可复制。";
+"Insert after the original selection in Safari." = "插入到 Safari 原选区之后。";
+"Insert at the original cursor in Safari." = "插入到 Safari 原光标处。";

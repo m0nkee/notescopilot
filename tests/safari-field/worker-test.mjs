@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {createContext, runInContext} from 'node:vm';
 import {test} from 'node:test';
+import {setTimeout as delay} from 'node:timers/promises';
 
 const worker = await readFile(new URL('../../tools/safari-field/extension/worker.js', import.meta.url), 'utf8');
 const pageNonce = '30000000-1111-4111-a111-222222222222';
@@ -17,6 +18,11 @@ function event() {
 function background({result, handler} = {}) {
   const action = {onClicked: event()};
   const tabs = {onActivated: event(), onRemoved: event(), onDetached: event()};
+  const windows = {onFocusChanged: event()};
+  let focusing = 8;
+  let injectionDenied = false;
+  tabs.get = async () => ({active: true, windowId: 8});
+  windows.get = async (id) => ({id, focused: focusing === id});
   const permissions = {onRemoved: event()};
   const fromField = event();
   const onDisconnect = event();
@@ -27,9 +33,10 @@ function background({result, handler} = {}) {
   const port = {onMessage: fromField, onDisconnect, postMessage: (message) => commands.push(message),
     disconnect: () => onDisconnect.fire()};
   const browser = {
-    action, tabs, permissions,
+    action, tabs, windows, permissions,
     scripting: {async executeScript(script) {
       injected.push(script);
+      if (injectionDenied) throw new Error('simulated denied site access');
       return result === undefined ? [{result: {nonce: pageNonce, url: pageURL}}] : result;
     }},
     runtime: {async sendNativeMessage(name, message) {
@@ -46,6 +53,8 @@ function background({result, handler} = {}) {
     click: (id = 17) => action.onClicked.fire({active: true, id, windowId: 8}),
     fromField: (message) => fromField.fire(message),
     deactivate: () => tabs.onActivated.fire({tabId: 18, windowId: 8}),
+    switchWindow: (id) => { focusing = id; windows.onFocusChanged.fire(id); },
+    denyInjection: () => { injectionDenied = true; },
     removePermission: () => permissions.onRemoved.fire(),
     commands, connections, injected, native,
   };
@@ -64,6 +73,64 @@ test('uses only the clicked tab, the main frame, and its injected document nonce
   assert.equal(fixture.commands[0].url, pageURL);
   assert.equal(fixture.native.length, 0);
 });
+
+const open = {type: 'desktop-open', id: requestID, workflow: 'writing', selected: true, text: '合成文稿。'};
+const handoff = {type: 'desktop-handoff', id: requestID};
+
+async function waitFor(check) {
+  for (let i = 0; i < 50; i++) {
+    if (check()) return;
+    await delay(12);
+  }
+  assert.fail('No background event');
+}
+
+test('writing relays only the authorized excerpt using the same document and lease', async (context) => {
+  const fixture = background({handler(message) {
+    if (message.command?.type === 'desktop-open') {
+      return {pending: true, command: {type: 'desktop-offer', id: requestID}};
+    }
+    if (message.command?.type === 'desktop-handoff') {
+      return {command: {type: 'desktop-closed', id: requestID}};
+    }
+    return {granted: true, pending: true};
+  }});
+  context.after(() => fixture.removePermission());
+  await fixture.click();
+  await fixture.fromField(hold);
+  await fixture.fromField({...open, tabId: 999, url: pageURL});
+  await waitFor(() => fixture.commands.some(({type}) => type === 'desktop-offer'));
+  const native = fixture.native.find(({kind}) => kind === 'desktop');
+  assert.equal(native.document, pageNonce);
+  assert.equal(native.lease, lease);
+  assert.deepEqual(JSON.parse(JSON.stringify(native.command)), open);
+  await fixture.fromField(handoff);
+  await waitFor(() => fixture.commands.some(({type}) => type === 'desktop-closed'));
+});
+
+for (const [label, invalidate] of [
+  ['site permission loss', (fixture) => fixture.denyInjection()],
+  ['a different Safari window', (fixture) => fixture.switchWindow(19)],
+]) {
+  test('a late writing result is dropped after ' + label, async () => {
+    let reply;
+    const fixture = background({handler(message) {
+      if (message.command?.type === 'desktop-open') {
+        return new Promise((resolve) => { reply = resolve; });
+      }
+      return {granted: true};
+    }});
+    await fixture.click();
+    await fixture.fromField(hold);
+    await fixture.fromField(open);
+    await waitFor(() => reply);
+    invalidate(fixture);
+    reply({pending: true, command: {type: 'desktop-commit', id: requestID}});
+    await waitFor(() => fixture.commands.some(({type}) => type === 'desktop-closed'));
+    assert(!fixture.commands.some(({type}) => type === 'desktop-commit'));
+    assert(fixture.native.some(({command}) => command?.type === 'desktop-cancel'));
+  });
+}
 
 test('does not use an injection without a document proof', async () => {
   const fixture = background({result: [{result: {url: pageURL}}]});

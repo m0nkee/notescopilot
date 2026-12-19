@@ -1098,7 +1098,7 @@ final class LiveProofreadController: ObservableObject {
         }
         if usesBrowserFieldOwnership(host) {
             guard chromeOwnership.claim(pid: app.processIdentifier, focus: host) else {
-                rejectFocusedEditor(.chromeFieldAdapter)
+                rejectFocusedEditor(host.scope == "com.apple.Safari" ? .safariFieldAdapter : .chromeFieldAdapter)
                 return
             }
         } else { chromeOwnership.release() }

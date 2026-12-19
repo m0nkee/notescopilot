@@ -27,6 +27,9 @@
   });
   function enable(port, url, tabActive) {
     const listeners = new AbortController();
+    const browserName = safari ? 'Safari' : 'Chrome';
+    const entryStamp = () => safari ? [window.navigation?.currentEntry?.id, history.length, history.state] :
+      [window.navigation?.currentEntry?.id];
     const sensitive = /pass(?:word|code)?|secret|api[\s_-]*key|credential|auth|login|sign[\s_-]*in|otp|one[\s_-]*time|verification|credit|debit|card[\s_-]*(?:no|num)|payment|bank|cvv|cvc|csc|social[\s_-]*security|ssn|pin[\s_-]*code|e[\s_-]*mail|phone|birth[\s_-]*date|postal|地址|手机号|邮箱|密码|验证码|银行卡|身份证/iu;
     const excludedForm = 'input[type="password" i], input[autocomplete*="one-time-code" i], input[autocomplete*="cc-" i]';
     const terminators = /[。！？!?\r\n]/u;
@@ -176,7 +179,7 @@
     }
 
     function invalidate() {
-      finishDesktop('Chrome field changed');
+      finishDesktop(browserName + ' field changed');
       invalidateProofread();
     }
 
@@ -247,7 +250,7 @@
     function desktopMatches(source) {
       return source?.field === field && source.version === version && performance.now() < source.expires &&
         ownsField() && boundField(field) && field.value === source.value && sameSelection(source.selection, selection(field)) &&
-        source.entry === navigation.currentEntry?.id;
+        sameSelection(source.entry, entryStamp());
     }
 
     function openDesktop(workflow) {
@@ -257,7 +260,7 @@
         return true;
       }
       if (incompatible.has(field)) {
-        showNotice('Use normal editing in this field. Chrome could not verify the previous NotesCopilot edit.');
+        showNotice('Use normal editing in this field. ' + browserName + ' could not verify the previous NotesCopilot edit.');
         return true;
       }
       const selectedRange = selection(field);
@@ -273,7 +276,7 @@
       invalidateProofread();
       lastSelection = selectedRange;
       const source = {id: randomID(), field, value, version, selection: selectedRange, ...excerpt,
-        entry: navigation.currentEntry?.id, expires: performance.now() + 90000};
+        entry: entryStamp(), expires: performance.now() + 90000};
       const observer = new MutationObserver((changes) => {
         if (desktop !== session) return;
         if (!desktopMatches(source) || changes.some((change) =>
@@ -333,9 +336,9 @@
       const current = desktopMatches(source);
       finishDesktop(null, false);
       const receipt = (status) => {
-        if (status === 'verified') showNotice('NotesCopilot checked the result after writing. Use Chrome Undo to revert.');
-        else if (status === 'interrupted') showNotice('The edit reached Chrome. The field changed before NotesCopilot could finish checking it.');
-        else if (status === 'refused') showNotice('Chrome could not verify the NotesCopilot write.');
+        if (status === 'verified') showNotice('NotesCopilot checked the result after writing. Use ' + browserName + ' Undo to revert.');
+        else if (status === 'interrupted') showNotice('The edit reached ' + browserName + '. The field changed before NotesCopilot could finish checking it.');
+        else if (status === 'refused') showNotice(browserName + ' could not verify the NotesCopilot write.');
         port.postMessage({type: 'desktop-receipt', id, status});
       };
       if (!current) receipt('refused');
@@ -407,6 +410,16 @@
       element.setSelectionRange(start, end, direction);
     }
 
+    function visibleMarker(element) {
+      if (element.checkVisibility) return element.checkVisibility({opacityProperty: true, visibilityProperty: true});
+      if (!element.getClientRects().length) return false;
+      for (let node = element; node; node = node.parentElement) {
+        const style = getComputedStyle(node);
+        if (style.visibility !== 'visible' || Number(style.opacity) === 0 || style.contentVisibility === 'hidden') return false;
+      }
+      return true;
+    }
+
     function apply(mode, event) {
       const candidate = ready;
       if (!matches(candidate?.source)) {
@@ -420,7 +433,7 @@
       let original = text;
       let replacement = text.slice(0, edit.start) + edit.replacement + text.slice(edit.end);
       if (mode === 'suggestion') {
-        if (source.explicit || !marker?.isConnected || !marker.checkVisibility({opacityProperty: true, visibilityProperty: true}) ||
+        if (source.explicit || !marker?.isConnected || !visibleMarker(marker) ||
             !hoverIsCurrent()) return false;
         start = source.start + edit.start;
         end = source.start + edit.end;
@@ -549,10 +562,10 @@
           field = target;
         }
         analyze();
-        const keys = safari ? 'Hover for Tab. Ctrl+Shift+I inserts; Ctrl+Shift+R replaces a selection.' :
+        const keys = safari ? 'Ctrl+Shift+U opens Writing Tools. Hover for local proofreading with Tab.' :
           'Ctrl+Shift+U opens Writing Tools. Ctrl+Shift+Y opens local proofreading.';
         showNotice(field ? 'NotesCopilot field enabled. ' + keys : 'NotesCopilot field disabled.');
-      } else if (!safari && chord && ['KeyY', 'KeyU'].includes(event.code) &&
+      } else if (chord && (event.code === 'KeyU' || !safari && event.code === 'KeyY') &&
                  (desktop || !event.repeat && openDesktop(event.code === 'KeyU' ? 'writing' : 'proofreading'))) {
         // The focused, explicitly enabled field opened the native panel.
       } else if (!desktop && chord && !event.repeat && (event.code === 'KeyI' || event.code === 'KeyR') && field &&

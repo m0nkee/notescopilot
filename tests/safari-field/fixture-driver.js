@@ -11,8 +11,16 @@
   const pointerListeners = [];
   const originalWindowAdd = window.addEventListener.bind(window);
   const originalWindowRemove = window.removeEventListener.bind(window);
+  function track(list, handler, signal) {
+    if (list.includes(handler)) return;
+    list.push(handler);
+    signal?.addEventListener('abort', () => {
+      const index = list.indexOf(handler);
+      if (index >= 0) list.splice(index, 1);
+    }, {once: true});
+  }
   window.addEventListener = (type, handler, options) => {
-    if (type === 'keydown' && !keyListeners.includes(handler)) keyListeners.push(handler);
+    if (type === 'keydown') track(keyListeners, handler, options?.signal);
     originalWindowAdd(type, handler, options);
   };
   window.removeEventListener = (type, handler, options) => {
@@ -21,7 +29,7 @@
   };
   const originalDocumentAdd = document.addEventListener.bind(document);
   document.addEventListener = (type, handler, options) => {
-    if (type === 'pointermove') pointerListeners.push(handler);
+    if (type === 'pointermove') track(pointerListeners, handler, options?.signal);
     originalDocumentAdd(type, handler, options);
   };
   const matches = Element.prototype.matches;
@@ -113,6 +121,69 @@
       event.target.value = event.target.defaultValue;
     });
   });
+  if (globalThis.fixtureWriting) {
+    const hook = () => {
+      let callback;
+      return {addListener: (listen) => { callback = listen; }, fire: (...args) => callback?.(...args)};
+    };
+    const active = {tab: 17, window: 8};
+    const traceMessages = [];
+    const toolbar = {onClicked: hook()};
+    const tabs = {onActivated: hook(), onRemoved: hook(), onUpdated: hook(), onDetached: hook(),
+      get: async (id) => ({active: active.tab === id, windowId: 8}),
+      connect() {
+        const forContent = new Set();
+        const forWorker = hook();
+        const lost = hook();
+        const ended = hook();
+        let dead = false;
+        const disconnect = () => {
+          if (!dead) { dead = true; ended.fire(); lost.fire(); }
+        };
+        connected({
+          name: 'notes-copilot-field', sender: {id: 'webkit-fixture'}, disconnect,
+          onDisconnect: lost,
+          onMessage: {addListener: (fn) => forContent.add(fn), removeListener: (fn) => forContent.delete(fn)},
+          postMessage(message) {
+            if (dead) return;
+            if (message.type === 'desktop-handoff') pageFocus = false;
+            void forWorker.fire(message);
+            if (message.type === 'desktop-handoff') window.dispatchEvent(new Event('blur'));
+          },
+        });
+        return {onMessage: forWorker, onDisconnect: ended, disconnect, postMessage(message) {
+          if (!dead) for (const fn of [...forContent]) fn(message);
+        }};
+      },
+    };
+    const windows = {onFocusChanged: hook(), get: async (id) => ({id, focused: pageFocus && active.window === id})};
+    const permissions = {onRemoved: hook()};
+    Object.assign(browser, {action: toolbar, tabs, windows, permissions, scripting: {executeScript: async () => [{
+      result: {url: location.href, nonce: globalThis.notesCopilotFieldListener.nonce},
+    }]}});
+    browser.runtime.sendNativeMessage = async (_, request) => {
+      traceMessages.push({kind: request.kind, type: request.command?.type});
+      const result = await window.webkit.messageHandlers.fixtureNative.postMessage(request);
+      if (result.command?.type === 'desktop-commit' && active.tab === 17 && active.window === 8) {
+        pageFocus = true;
+        window.dispatchEvent(new Event('focus'));
+      }
+      return result;
+    };
+    globalThis.fixture = {key, position, element, trace, traceMessages, timeout, async click() {
+      pageFocus = true;
+      return toolbar.onClicked.fire({active: true, id: 17, windowId: 8});
+    }, focus() {
+      pageFocus = true;
+      window.dispatchEvent(new Event('focus'));
+    }, switchTab(id) {
+      active.tab = id;
+      tabs.onActivated.fire({tabId: id, windowId: 8});
+    }, switchWindow(id) {
+      active.window = id;
+      windows.onFocusChanged.fire(id);
+    }, removePermission() { permissions.onRemoved.fire(); }};
+  }
   globalThis.runSafariFieldFixture = async () => {
     const results = [];
     const check = async (name, test) => {

@@ -1,12 +1,50 @@
 import Darwin
 import Foundation
+import Security
+
+/// Authenticate both ends of the App Group socket, including on macOS versions
+/// before group directories received additional system protection.
+final class SafariFieldPeer: @unchecked Sendable {
+    private let requirement: SecRequirement
+
+    init?(expectedIdentifier: String) {
+        var own: SecCode?
+        var ownStatic: SecStaticCode?
+        var information: CFDictionary?
+        guard SecCodeCopySelf([], &own) == errSecSuccess, let own,
+              SecCodeCopyStaticCode(own, [], &ownStatic) == errSecSuccess, let ownStatic,
+              SecCodeCopySigningInformation(ownStatic, SecCSFlags(rawValue: kSecCSSigningInformation),
+                                            &information) == errSecSuccess,
+              let information = information as? [String: Any],
+              let team = information[kSecCodeInfoTeamIdentifier as String] as? String,
+              team.range(of: "^[A-Z0-9]{10}$", options: .regularExpression) != nil,
+              expectedIdentifier.range(of: "^[A-Za-z0-9.-]+$", options: .regularExpression) != nil else { return nil }
+        let expression = "anchor apple generic and identifier \"\(expectedIdentifier)\" and certificate leaf[subject.OU] = \"\(team)\""
+        var compiled: SecRequirement?
+        guard SecRequirementCreateWithString(expression as CFString, [], &compiled) == errSecSuccess,
+              let compiled else { return nil }
+        requirement = compiled
+    }
+
+    func accepts(_ fd: Int32) -> Bool {
+        var audit = audit_token_t()
+        var length = socklen_t(MemoryLayout<audit_token_t>.size)
+        guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &audit, &length) == 0,
+              length == MemoryLayout<audit_token_t>.size else { return false }
+        let attributes = [kSecGuestAttributeAudit as String: withUnsafeBytes(of: &audit) { Data($0) }]
+        var guest: SecCode?
+        guard SecCodeCopyGuestWithAttributes(nil, attributes as CFDictionary, [], &guest) == errSecSuccess,
+              let guest else { return false }
+        return SecCodeCheckValidity(guest, [], requirement) == errSecSuccess
+    }
+}
 
 /// One bounded request and response, over a local App Group socket.
 enum SafariFieldWire {
     static let groupKey = "NCSafariFieldAppGroup"
     static let limit = 16 * 1024
 
-    enum Kind: String, Codable { case hold, yield, revoke, check, poll }
+    enum Kind: String, Codable { case hold, yield, revoke, check, poll, desktop }
 
     struct Request: Codable {
         let kind: Kind
@@ -16,6 +54,7 @@ enum SafariFieldWire {
         var live: Bool? = nil
         var text: String? = nil
         var profile: UUID? = nil
+        var command: ChromeFieldDesktopMessage? = nil
     }
 
     struct Edit: Codable {
@@ -29,6 +68,7 @@ enum SafariFieldWire {
         var granted: Bool = false
         var pending: Bool = false
         var edit: Edit? = nil
+        var command: ChromeFieldDesktopMessage? = nil
     }
 
     static func appGroupSocket() -> URL? {
@@ -75,9 +115,10 @@ enum SafariFieldWire {
         withAddress(url, { Darwin.bind(fd, $0, $1) }) == 0
     }
 
-    static func exchange(_ request: Request, at url: URL) -> Reply {
+    static func exchange(_ request: Request, at url: URL, peer: SafariFieldPeer? = nil) -> Reply {
         guard let fd = connect(to: url) else { return Reply() }
         defer { close(fd) }
+        if let peer, !peer.accepts(fd) { return Reply() }
         guard send(request, to: fd), let reply = receive(Reply.self, from: fd) else { return Reply() }
         return reply
     }

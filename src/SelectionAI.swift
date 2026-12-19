@@ -511,6 +511,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     private var returnApplication: NSRunningApplication?
     private var instructionSource: NSRunningApplication?
     private struct ChromeTarget {
+        let safari: Bool
         let selected: Bool
         let localProofreading: Bool
         let canUseSource: () -> Bool
@@ -594,6 +595,15 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         return false
     }
     var isChromeSession: Bool { chromeTarget != nil }
+    var isSafariFieldSession: Bool { chromeTarget?.safari == true }
+    var browserFieldReviewHint: String {
+        switch (isSafariFieldSession, hasReplacementTarget) {
+        case (true, true): return L10n.text("Safari field · I or A appends · R replaces · Undo in Safari")
+        case (true, false): return L10n.text("Safari field · I inserts at the original cursor · Undo in Safari")
+        case (false, true): return L10n.text("Chrome field · I or A appends · R replaces · Undo in Chrome")
+        case (false, false): return L10n.text("Chrome field · I inserts at the original cursor · Undo in Chrome")
+        }
+    }
     var isChromeProofreading: Bool { chromeTarget?.localProofreading == true }
     var canAppendInChrome: Bool { chromeTarget?.selected == true && canInsert }
 
@@ -615,7 +625,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         case .notes, .readOnlyNotes: return "Notes"
         case .input(let field): return field.host.application.localizedName ?? L10n.text("Text Field")
         case .service: return L10n.text("Services Selection")
-        case .chrome: return "Chrome"
+        case .chrome: return isSafariFieldSession ? "Safari" : "Chrome"
         case .instruction, nil: return nil
         }
     }
@@ -866,12 +876,12 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         request.run(instruction: "", localScope: scope, localDeep: deep)
     }
 
-    func openChromeField(_ text: String, selected: Bool, localProofreading: Bool,
+    func openChromeField(_ text: String, selected: Bool, localProofreading: Bool, safari: Bool = false,
                          canUseSource: @escaping () -> Bool,
                          submit: @escaping (ResultWriteAction, String, @escaping () -> Bool) -> Bool,
                          cancel: @escaping () -> Void) {
         resetSession()
-        chromeTarget = ChromeTarget(selected: selected, localProofreading: localProofreading,
+        chromeTarget = ChromeTarget(safari: safari, selected: selected, localProofreading: localProofreading,
                                     canUseSource: canUseSource, submit: submit, cancel: cancel)
         placement = Self.screenRect(for: nil)
         if !localProofreading {
@@ -1178,6 +1188,9 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
     var insertHint: String {
         if let chromeTarget {
+            if chromeTarget.safari {
+                return L10n.text(chromeTarget.selected ? "Insert after the original selection in Safari." : "Insert at the original cursor in Safari.")
+            }
             return L10n.text(chromeTarget.selected ? "Insert after the original selection in Chrome." : "Insert at the original cursor in Chrome.")
         }
         return insertionTarget?.originallySelected == true
@@ -1213,7 +1226,8 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
             }
             writing = chromeTarget.submit(intent, text, isCurrent)
             if !writing, isSourceAllowed {
-                status = L10n.text("Chrome could not use this result. You can still copy it.")
+                status = L10n.text(chromeTarget.safari ? "Safari could not use this result. You can still copy it." :
+                                   "Chrome could not use this result. You can still copy it.")
             }
             return writing
         }

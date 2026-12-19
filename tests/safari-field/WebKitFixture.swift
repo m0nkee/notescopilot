@@ -7,7 +7,9 @@ final class FixtureNative: NSObject, WKScriptMessageHandlerWithReply {
     let socket: URL
     let document = UUID()
 
-    init(socket: URL) { self.socket = socket }
+    let writing: SafariWritingFixture?
+
+    init(socket: URL, writing: SafariWritingFixture?) { self.socket = socket; self.writing = writing }
 
     func userContentController(_ userContentController: WKUserContentController,
                                didReceive message: WKScriptMessage,
@@ -17,16 +19,24 @@ final class FixtureNative: NSObject, WKScriptMessageHandlerWithReply {
             replyHandler(true, nil)
             return
         }
+        if let body = message.body as? [String: Any], let action = body["writingAction"] as? [String: Any] {
+            replyHandler(writing?.inspect(action), nil)
+            return
+        }
         guard let body = message.body as? [String: Any],
               let textID = body["id"] as? String, let id = UUID(uuidString: textID),
               let kind = body["kind"] as? String, let wireKind = SafariFieldWire.Kind(rawValue: kind) else {
             replyHandler(nil, "invalid fixture request")
             return
         }
-        var request = SafariFieldWire.Request(kind: wireKind, id: id, document: document)
+        let page = (body["document"] as? String).flatMap(UUID.init(uuidString:)) ?? document
+        var request = SafariFieldWire.Request(kind: wireKind, id: id, document: page)
         request.text = body["text"] as? String
         request.live = body["live"] as? Bool
         request.lease = (body["lease"] as? String).flatMap(UUID.init(uuidString:))
+        if let command = body["command"], let encoded = try? JSONSerialization.data(withJSONObject: command) {
+            request.command = try? JSONDecoder().decode(ChromeFieldDesktopMessage.self, from: encoded)
+        }
         Task {
             let reply = await Task.detached { [socket] in SafariFieldWire.exchange(request, at: socket) }.value
             let data = try? JSONEncoder().encode(reply)
@@ -43,14 +53,18 @@ final class WebKitFixture: NSObject, WKNavigationDelegate {
     let window: NSWindow
     let report: URL
     let appID: UUID
+    let writing: SafariWritingFixture?
 
     init(model: URL, root: URL, fixture: URL, scripts: [URL]) throws {
         let store = try ProofreadModelStore.standard()
         let socket = root.appendingPathComponent("s")
         let ownership = root.appendingPathComponent("ownership")
+        let endpoint = ProcessInfo.processInfo.environment["NC_SAFARI_WRITING_TEST_ENDPOINT"]
+        let writing = try endpoint.map { try SafariWritingFixture(endpoint: $0, root: root) }
+        self.writing = writing
         guard let bridge = SafariFieldBridge(socket: socket,
             engine: LocalProofreader(pack: model, digest: store.index.modelManifestSHA256),
-            ownershipDirectory: ownership, frontPID: { getpid() }) else { throw CocoaError(.fileWriteUnknown) }
+            ownershipDirectory: ownership, desktopHarness: writing?.harness, frontPID: { getpid() }) else { throw CocoaError(.fileWriteUnknown) }
         self.bridge = bridge
         report = root.appendingPathComponent("webkit-report.json")
         appID = UUID()
@@ -58,7 +72,7 @@ final class WebKitFixture: NSObject, WKNavigationDelegate {
         configuration.websiteDataStore = .nonPersistent()
         configuration.preferences.inactiveSchedulingPolicy = .none
         configuration.userContentController.addScriptMessageHandler(
-            FixtureNative(socket: socket), contentWorld: .page, name: "fixtureNative")
+            FixtureNative(socket: socket, writing: writing), contentWorld: .page, name: "fixtureNative")
         for script in scripts {
             try configuration.userContentController.addUserScript(.init(
                 source: String(contentsOf: script, encoding: .utf8), injectionTime: .atDocumentEnd, forMainFrameOnly: true))
@@ -71,8 +85,12 @@ final class WebKitFixture: NSObject, WKNavigationDelegate {
         super.init()
         webView.navigationDelegate = self
         fputs("WebKit startup PID \(getpid()) window \(window.windowNumber) visible \(window.isVisible)\n", stderr)
-        try webView.loadHTMLString(String(contentsOf: fixture, encoding: .utf8),
-                                   baseURL: URL(string: "http://127.0.0.1:9/fixture/"))
+        if let endpoint, let location = URL(string: endpoint) {
+            webView.load(URLRequest(url: location.deletingLastPathComponent().appendingPathComponent("field")))
+        } else {
+            try webView.loadHTMLString(String(contentsOf: fixture, encoding: .utf8),
+                                       baseURL: URL(string: "http://127.0.0.1:9/fixture/"))
+        }
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
@@ -88,7 +106,8 @@ final class WebKitFixture: NSObject, WKNavigationDelegate {
         Task { @MainActor in
             do {
                 let result = try await webView.callAsyncJavaScript(
-                    "return await globalThis.runSafariFieldFixture()", arguments: [:], contentWorld: .page)
+                    writing == nil ? "return await globalThis.runSafariFieldFixture()" :
+                        "return await globalThis.runSafariWritingFixture()", arguments: [:], contentWorld: .page)
                 let report: [String: Any] = [
                     "pid": getpid(), "window": window.windowNumber, "visible": window.isVisible,
                     "url": webView.url?.absoluteString ?? "", "driver": "WKWebView",
@@ -99,12 +118,14 @@ final class WebKitFixture: NSObject, WKNavigationDelegate {
                 webView.stopLoading()
                 window.close()
                 self.bridge.stop()
+                self.writing?.cleanup()
                 exit(!cases.isEmpty && cases.allSatisfy { $0["passed"] as? Bool == true } ? 0 : 1)
             } catch {
                 fputs("WebKit fixture failed: \(error)\n", stderr)
                 webView.stopLoading()
                 window.close()
                 self.bridge.stop()
+                self.writing?.cleanup()
                 exit(1)
             }
         }
@@ -129,6 +150,7 @@ struct FixtureMain {
             fixture.webView.stopLoading()
             fixture.window.close()
             fixture.bridge.stop()
+            fixture.writing?.cleanup()
             fputs("WebKit fixture deadline\n", stderr)
             exit(3)
         }

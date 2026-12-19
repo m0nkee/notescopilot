@@ -494,9 +494,7 @@ struct SelectionToolsView: View {
         Group {
             if model.explaining && !model.isChromeSession { explainContext }
             if model.isChromeSession {
-                Text(L10n.text(model.hasReplacementTarget
-                    ? "Chrome field · I or A appends · R replaces · Undo in Chrome"
-                    : "Chrome field · I inserts at the original cursor · Undo in Chrome"))
+                Text(model.browserFieldReviewHint)
                     .font(.caption).foregroundStyle(.secondary)
             }
             if !model.reviewModes.isEmpty {

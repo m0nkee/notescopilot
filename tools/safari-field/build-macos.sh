@@ -33,13 +33,13 @@ PY
 xcrun safari-web-extension-converter "$stage" --project-location "$project" \
   --app-name "NotesCopilot Safari" --bundle-identifier "$bundle" --swift --macos-only --copy-resources --no-open --no-prompt
 extension="$project/NotesCopilot Safari/NotesCopilot Safari Extension"
-cat src/SafariFieldWire.swift tools/safari-field/native/SafariWebExtensionHandler.swift > "$extension/SafariWebExtensionHandler.swift"
+cat src/BrowserFieldMessages.swift src/SafariFieldWire.swift tools/safari-field/native/SafariWebExtensionHandler.swift > "$extension/SafariWebExtensionHandler.swift"
 plutil -insert NCSafariFieldAppGroup -string "$group" "$extension/Info.plist"
 
 xcodebuild -project "$project/NotesCopilot Safari/NotesCopilot Safari.xcodeproj" \
   -target "NotesCopilot Safari Extension" -configuration Release -sdk macosx \
   SYMROOT="$out/products" OBJROOT="$out/objects" CODE_SIGNING_ALLOWED=NO \
-  MACOSX_DEPLOYMENT_TARGET=26.2 ARCHS=arm64 build
+  MACOSX_DEPLOYMENT_TARGET=14.0 ARCHS=arm64 build
 
 mkdir -p "$out/tmp"
 TMPDIR="$out/tmp" NC_CODESIGN_IDENTITY=- NC_BUILD_OUTPUT="$app" ./build.sh
