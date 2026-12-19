@@ -671,7 +671,7 @@
 "Apps for Live Proofreading" = "自动校对应用";
 "Review Again Locally" = "本地再检查";
 "Review with a Verified Local Qwen3.5 9B Model" = "使用已核验的本机 Qwen3.5 9B 权重复核疑点";
-"Checks committed Chinese text on this Mac. Suggestions can be incorrect or missing. For a manual check, select text and choose Proofread Selected Text Locally (Preview) from the status menu." = "汉字上屏后在本机检查，建议可能误报或遗漏。手动校对时，选中文字后在菜单栏选择「所选文字本地校对（预览）」。";
+"Checks committed Chinese text on this Mac. Live proofreading may wait for more context before suggesting a homophone. For a manual check, select text and choose Proofread Selected Text Locally (Preview) from the status menu." = "汉字上屏后在本机检查。遇到同音歧义，实时校对可能在输入更多文字后再提示。手动校对时，选中文字后在菜单栏选择「所选文字本地校对（预览）」。";
 
 "Hover over an underline to review the suggestion. In TextEdit, press Tab to apply it only if the card shows Tab. In Chrome and Safari, click Apply (接受) when offered. Tab still moves focus as usual in those browsers. Use the proofreading button beside the editor to see all suggestions." = "将指针悬停在下划线上可查看建议。在文本编辑中，仅当建议卡显示 Tab 时才可按 Tab 接受。在 Chrome 和 Safari 中，建议卡显示「接受」时请点击该按钮，Tab 仍照常切换焦点。点击编辑框边缘的校对按钮可查看全部建议。";
 

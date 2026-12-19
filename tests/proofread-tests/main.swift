@@ -5,6 +5,46 @@ func check(_ ok: Bool, _ label: String) {
     print("PASS", label)
 }
 
+func rankingTests() {
+    let sentence = "👩🏽‍💻今晚在来"
+    let range = (sentence as NSString).range(of: "在")
+    let tail = ProofreadRanking.unfinishedTail(in: sentence)
+    check(tail == (sentence as NSString).range(of: "晚在来"), "unfinished Han tail preserves UTF-16 offsets")
+    check(ProofreadRanking.unfinishedTail(in: sentence + "。") == nil, "sentence punctuation ends the live tail")
+    check(ProofreadRanking.unfinishedTail(in: sentence + " git") == nil, "Latin continuation avoids a Han tail")
+
+    func hypothesis(direct: Double, masked: Double, homophone: Bool = true) -> ProofreadHypothesis {
+        var features = Array(repeating: 0.0, count: ProofreadContext.featureCount)
+        features[0] = direct
+        features[1] = -1
+        features[2] = masked
+        features[3] = -1
+        features[6] = homophone ? 1 : 0
+        return .init(offset: range, old: "在", new: "再", directRank: 1, maskedRank: 1,
+                     lexicalCandidate: false, features: features, anchored: true)
+    }
+    let ambiguous = hypothesis(direct: -1, masked: -1)
+    let supported = hypothesis(direct: 0, masked: 0)
+    let differentSound = hypothesis(direct: -1, masked: -1, homophone: false)
+    check(ProofreadRanking.contextualLogOdds(2, features: supported.features) >
+          ProofreadRanking.contextualLogOdds(2, features: ambiguous.features), "neural preference for a replacement breaks ranking ties")
+    check(ProofreadRanking.liveLogOdds(2.2, for: ambiguous, unfinishedTail: tail) < 1.9,
+          "a near-threshold homophone needs more evidence at the unfinished edge")
+    check(ProofreadRanking.liveLogOdds(2.2, for: differentSound, unfinishedTail: tail) == 2.2,
+          "live guard does not suppress a different-sound ending")
+    check(ProofreadRanking.liveLogOdds(2.2, for: ambiguous, unfinishedTail: nil) == 2.2,
+          "complete-sentence checks keep the contextual score")
+
+    let identifiers = "调用 `SwiftUI检查` 和 @陈曦，打开 https://example.com/配置。请检查 OAuth 说明。"
+    let text = identifiers as NSString
+    let ranges = ProofreadProtection.ranges(in: identifiers, words: [])
+    for token in ["`SwiftUI检查`", "@陈曦", "https://example.com/配置"] {
+        check(ranges.contains(text.range(of: token)), "protect literal token \(token)")
+    }
+    let prose = text.range(of: "检查", options: .backwards)
+    check(!ranges.contains { NSIntersectionRange($0, prose).length > 0 }, "mixed script still allows edits to neighboring prose")
+}
+
 @MainActor
 func feedbackTests() throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -66,6 +106,7 @@ Task { @MainActor in
             exit(0)
         }
         try feedbackTests()
+        rankingTests()
         let repeated = "👩🏽‍💻先在这里等，之后在去。" as NSString
         let second = repeated.range(of: "在", options: .backwards)
         check(ProofreadContext.uniquelyAnchored(second, in: repeated), "positioned prediction has unique UTF-16 context after emoji")
@@ -122,6 +163,15 @@ Task { @MainActor in
                 let ranked = try await engine.candidates(request)
                 check(try store.suggestions(ranked, text: request, scope: "com.apple.TextEdit").first?.0.new == "流程",
                       "contextual scorer recognizes a short approval request")
+                let assembling = "我们在发货，请稍等。"
+                let ongoing = try await engine.candidates(assembling)
+                check(try !store.suggestions(ongoing, text: assembling, scope: "com.apple.TextEdit").contains {
+                    $0.0.old == "在" && $0.0.new == "再"
+                }, "ongoing action keeps 在 in its context")
+                let library = "先去图书官"
+                let inProgress = try await engine.candidates(library, usage: .live)
+                check(try store.suggestions(inProgress, text: library, scope: "com.apple.TextEdit").first?.0.new == "馆",
+                      "live check can correct a confident homophone before punctuation")
             }
             let oldJob = Task { try await engine.candidates(String(repeating: "请确认留成比例。", count: 17)) }
             oldJob.cancel()

@@ -75,7 +75,7 @@ struct ProofreadSettingsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Toggle(L10n.text("Enable Live Proofreading"), isOn: $enabled).toggleStyle(.switch)
-            Text(L10n.text("Checks committed Chinese text on this Mac. Suggestions can be incorrect or missing. For a manual check, select text and choose Proofread Selected Text Locally (Preview) from the status menu."))
+            Text(L10n.text("Checks committed Chinese text on this Mac. Live proofreading may wait for more context before suggesting a homophone. For a manual check, select text and choose Proofread Selected Text Locally (Preview) from the status menu."))
                 .font(.caption).foregroundStyle(.secondary)
             if case .downloading = modelDelivery.phase {
                 if let progress = modelDelivery.phase.downloadProgress {

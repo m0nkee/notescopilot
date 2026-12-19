@@ -22,7 +22,7 @@ jobs:
       - name: Model transfer, integrity and restart fixtures
         run: scripts/check-model-delivery.sh
       - name: Local proofreading and updater regressions
-        run: scripts/run-tests.sh proofread-inline-tests proofread-tests update-tests
+        run: scripts/run-tests.sh proofread-status-tests proofread-inline-tests proofread-tests update-tests
       - name: Build and audit the model-free DMG
         run: |
           NC_CODESIGN_IDENTITY=- NC_BUILD_OUTPUT=build/release/NotesCopilot.app ./build.sh

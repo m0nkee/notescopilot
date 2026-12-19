@@ -28,7 +28,7 @@ struct ProofreadRanker: Codable {
     let offset: Double
     let trees: [[Node]]
 
-    func probability(_ features: [Double]) -> Double {
+    func logOdds(_ features: [Double]) -> Double {
         var score = bias + offset
         for tree in trees {
             var i = 0
@@ -38,7 +38,11 @@ struct ProofreadRanker: Codable {
             }
             score += tree[i].value
         }
-        return 1 / (1 + exp(-score))
+        return score
+    }
+
+    func probability(_ features: [Double]) -> Double {
+        1 / (1 + exp(-logOdds(features)))
     }
 
     func validate() throws {
@@ -257,10 +261,14 @@ final class ProofreadContext {
         return result
     }
 
-    func edits(from evidence: [ProofreadHypothesis], ranker: ProofreadRanker) -> [ProofreadEdit] {
+    func edits(from evidence: [ProofreadHypothesis], ranker: ProofreadRanker,
+               unfinishedTail: NSRange? = nil) -> [ProofreadEdit] {
         var best = [Int: ProofreadEdit]()
         for h in evidence where h.anchored {
-            let confidence = ranker.probability(h.features)
+            let prior = ranker.logOdds(h.features)
+            let score = ranker.masked ? ProofreadRanking.contextualLogOdds(prior, features: h.features) : prior
+            let liveScore = ranker.masked ? ProofreadRanking.liveLogOdds(score, for: h, unfinishedTail: unfinishedTail) : score
+            let confidence = 1 / (1 + exp(-liveScore))
             guard confidence >= 0.10, confidence > (best[h.offset.location]?.confidence ?? 0) else { continue }
             best[h.offset.location] = ProofreadEdit(old: h.old, new: h.new, range: h.offset,
                                                     confidence: confidence, source: "MacBERT")

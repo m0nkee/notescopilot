@@ -957,7 +957,7 @@ final class LiveProofreadController: ObservableObject {
                         "sentence-offset=\(sentence.offset) sentence-length=\(sentence.text.utf16.count) " +
                         "context-length=\(sentence.context.utf16.count) excluded=\(request.excluded.count)")
                     ProofreadTrace.record("candidates", "\(host.scope) started length=\(sentence.text.utf16.count)")
-                    let raw = try await engine.candidates(sentence.text)
+                    let raw = try await engine.candidates(sentence.text, usage: .live)
                     ProofreadTrace.record("candidates", "\(host.scope) raw=\(raw.count)")
                     guard var observed = verifiedSample(snap) else {
                         ProofreadTrace.record("candidates", "\(host.scope) source-stale-after-inference request-retained")

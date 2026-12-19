@@ -165,10 +165,15 @@ struct ProofreadTokenizer {
 
 enum ProofreadProtection {
     private static let identifiers = try! NSRegularExpression(pattern: #"(?:人民币|[￥¥$])[\s零〇一二三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟点.,0-9]+(?:元|圆|角|分|整)?|[vV]?[0-9]+(?:\.[0-9]+){1,4}(?:[-+][A-Za-z0-9.]+)?"#)
+    private static let literalTokens = try! NSRegularExpression(
+        pattern: #"(?<!`)(`+)[^`\r\n]+\1(?!`)|(?i:https?://)[A-Za-z0-9][A-Za-z0-9.:-]*(?:[/#?][^\s<>()\[\]{}"',;，。；：！？、（）《》「」【】]*)?|(?<![\p{L}\p{N}_])[@#][\p{L}\p{N}_-]+"#
+    )
 
     static func ranges(in text: String, words: [String]) -> [NSRange] {
         let ns = text as NSString
-        var protected = identifiers.matches(in: text, range: NSRange(location: 0, length: ns.length)).map(\.range)
+        let extent = NSRange(location: 0, length: ns.length)
+        var protected = identifiers.matches(in: text, range: extent).map(\.range)
+        protected += literalTokens.matches(in: text, range: extent).map(\.range)
         for word in words + ["留成比例", "销售提成"] where !word.isEmpty {
             var remaining = NSRange(location: 0, length: ns.length)
             while remaining.length > 0 {
@@ -214,6 +219,7 @@ actor LocalProofreader {
     static let revision = "macbert-csc-domain-context-v3"
     struct Manifest: Codable { let revision: String; let files: [String: String] }
     enum Pressure: String { case normal, warning, critical }
+    enum Usage { case explicit, live }
     private struct Context {
         let data: ProofreadContext
         let ranker: ProofreadRanker
@@ -350,7 +356,7 @@ actor LocalProofreader {
         }
     }
 
-    func candidates(_ sentence: String) async throws -> [ProofreadEdit] {
+    func candidates(_ sentence: String, usage: Usage = .explicit) async throws -> [ProofreadEdit] {
         guard pressure != .critical else { throw ProofreadFailure.memoryPressure }
         guard (1...160).contains(sentence.count), sentence.utf16.count <= 640 else { throw ProofreadFailure.tooLong }
         try Task.checkCancellation()
@@ -366,7 +372,8 @@ actor LocalProofreader {
             ProofreadTrace.record("model-predict", "started ranker=\(direct != nil ? "direct" : "context") masked=\(model != nil)")
             let evidence = try context.data.evidence(model: pack.model, maskedModel: model, tokenizer: pack.tokenizer,
                                                      sentence: sentence, masked: ranker.masked, sparse: ranker.sparse == true)
-            preliminary = context.data.edits(from: evidence, ranker: ranker)
+            let unfinishedTail = usage == .live ? ProofreadRanking.unfinishedTail(in: sentence) : nil
+            preliminary = context.data.edits(from: evidence, ranker: ranker, unfinishedTail: unfinishedTail)
         } else {
             ProofreadTrace.record("model-predict", "started ranker=legacy")
             preliminary = try legacyCandidates(sentence, model: pack.model, tokenizer: pack.tokenizer)
@@ -412,8 +419,8 @@ actor LocalProofreader {
         var edits = preliminary
         // Score a collocation only when the contextual model also predicts at least
         // one of its changed characters. Prefer the complete phrase to a partial edit.
-        for (phrase, old, new) in [("审批留成", "留成", "流程"), ("我们在发货", "在", "再"),
-                                    ("迫不急待", "急", "及"), ("再接再励", "励", "厉")] where sentence.contains(phrase) {
+        for (phrase, old, new) in [("审批留成", "留成", "流程"), ("迫不急待", "急", "及"),
+                                  ("再接再励", "励", "厉")] where sentence.contains(phrase) {
             let range = ns.range(of: old)
             let replacement = new as NSString
             let supporting = edits.filter { prediction in
