@@ -58,6 +58,58 @@ func checkCachedModelInChildProcess(root: URL, index: String, endpoint: URL) thr
     try require(process.terminationStatus == 0, "Another process did not reuse the verified model")
 }
 
+func checkVerificationThroughPathAlias(index: ProofreadModelIndex, archive: URL) async throws {
+    let files = FileManager.default
+    let name = "notescopilot-model-path-tests.\(UUID().uuidString)"
+    let scratch = URL(fileURLWithPath: "/private/tmp/\(name)", isDirectory: true)
+    try files.createDirectory(at: scratch, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    defer { try? files.removeItem(at: scratch) }
+    let relativeRoot = "Application Support/NotesCopilot/Models"
+    let store = ProofreadModelStore(root: scratch.appendingPathComponent(relativeRoot), index: index)
+    let aliasStore = ProofreadModelStore(
+        root: URL(fileURLWithPath: "/tmp/\(name)/\(relativeRoot)", isDirectory: true), index: index)
+    let installed = try await store.resolve(sources: [], archives: [archive], endpoint: nil)
+    try require(installed == store.installed && (try store.verify(store.installed)),
+                "Canonical model did not verify")
+    try require(try aliasStore.verify(aliasStore.installed), "The same model did not verify through /tmp")
+    let reused = try await aliasStore.resolve(sources: [], archives: [], endpoint: nil)
+    try require(reused == aliasStore.installed, "Verified model was not reused through the alias")
+    log("canonical and /tmp paths verify and reuse the same model")
+
+    let unexpected = store.installed.appendingPathComponent(".unexpected")
+    try Data().write(to: unexpected)
+    try require(try !aliasStore.verify(aliasStore.installed), "Unknown file was accepted through the alias")
+    try files.removeItem(at: unexpected)
+    try files.createDirectory(at: unexpected, withIntermediateDirectories: false)
+    try require(try !aliasStore.verify(aliasStore.installed), "Unknown directory was accepted through the alias")
+    try files.removeItem(at: unexpected)
+
+    let linkedFile = store.installed.appendingPathComponent("Primary.mlmodelc/shared.bin")
+    let matchingFile = store.installed.appendingPathComponent("Secondary.mlmodelc/shared.bin")
+    let bytes = try Data(contentsOf: linkedFile)
+    try files.removeItem(at: linkedFile)
+    try files.createSymbolicLink(at: linkedFile, withDestinationURL: matchingFile)
+    try require(try !aliasStore.verify(aliasStore.installed), "File symlink to verified in-tree bytes was accepted")
+    try files.removeItem(at: linkedFile)
+    try bytes.write(to: linkedFile)
+
+    let linkedDirectory = store.installed.appendingPathComponent("Primary.mlmodelc", isDirectory: true)
+    let sibling = store.root.appendingPathComponent(index.directoryName + "-sibling", isDirectory: true)
+    try files.moveItem(at: linkedDirectory, to: sibling)
+    try files.createSymbolicLink(at: linkedDirectory, withDestinationURL: sibling)
+    try require(try !aliasStore.verify(aliasStore.installed), "Directory symlink to a same-prefix sibling was accepted")
+    try files.removeItem(at: linkedDirectory)
+    try files.moveItem(at: sibling, to: linkedDirectory)
+
+    try files.moveItem(at: store.installed, to: sibling)
+    try files.createSymbolicLink(at: store.installed, withDestinationURL: sibling)
+    do {
+        _ = try aliasStore.verify(aliasStore.installed)
+        throw CheckFailure(description: "Model root symlink was accepted")
+    } catch ProofreadModelFailure.unsafeStorage { }
+    log("alias does not admit unknown members, in-tree links, or links outside the model")
+}
+
 func runTests() async throws {
     let args = CommandLine.arguments
     let files = FileManager.default
@@ -68,6 +120,7 @@ func runTests() async throws {
     let legacy = genuine ? URL(fileURLWithPath: args[4], isDirectory: true)
         : temp.appendingPathComponent("legacy.app/Contents/Resources/ProofreadModel", isDirectory: true)
     let index = genuine ? officialIndex : try writeFixture(legacy, archive)
+    if !genuine { try await checkVerificationThroughPathAlias(index: index, archive: archive) }
     let requests = temp.appendingPathComponent("requests.jsonl")
     try Data().write(to: requests)
     let portFile = temp.appendingPathComponent("port")

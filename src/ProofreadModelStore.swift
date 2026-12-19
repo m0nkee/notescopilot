@@ -263,10 +263,15 @@ struct ProofreadModelStore: Sendable {
             return (1..<parts.count).map { parts.prefix($0).joined(separator: "/") }
         })
         guard let walker = files.enumerator(at: directory, includingPropertiesForKeys: nil, options: []) else { return false }
+        // The enumerator can spell an ancestor alias differently from the supplied directory.
+        // Normalize only for the path comparison. Keep checking file types on the original URLs.
+        let base = directory.resolvingSymlinksInPath().pathComponents
         var actual = Set<String>()
         for case let item as URL in walker {
             guard let info = try ProofreadModelFile.info(item) else { return false }
-            let path = String(item.path.dropFirst(directory.path.count + 1))
+            let components = item.resolvingSymlinksInPath().pathComponents
+            guard components.count > base.count, components.starts(with: base) else { return false }
+            let path = components.dropFirst(base.count).joined(separator: "/")
             switch info.st_mode & S_IFMT {
             case S_IFDIR: guard allowedDirs.contains(path) else { return false }
             case S_IFREG: guard actual.insert(path).inserted, expected.contains(path) else { return false }
