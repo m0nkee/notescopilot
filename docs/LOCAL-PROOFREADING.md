@@ -43,8 +43,12 @@ The application build uses Apple Silicon, Xcode command-line tools and Python 3.
    (cd build/model-artifact && shasum -a 256 -c *.sha256)
    scripts/check-model-delivery.sh "$model" "$PWD"/build/model-artifact/*.tar
    NC_PROOFREAD_PACK="$model" scripts/run-tests.sh proofread-tests
-   scripts/check-model-upgrade.sh "$model"
+   # Supply the model directory from each verified, read-only legacy image.
+   model_2162='/Volumes/NotesCopilot 2.16.2/NotesCopilot.app/Contents/Resources/ProofreadModel'
+   scripts/check-model-upgrade.sh "$model_2162" "$model"
    ```
+
+   Check v2.16.2 against SHA-256 `924c022c89ef160789aa51d3ff56af192ff3bc5be735243e0eafd6b3e3997776` and verify its app signature before running the transaction fixture. Run that fixture as a normal noninteractive process with temporary storage. A sandboxed caller of `NSWorkspace` loses the startup arguments required by the published updater's receipt.
 
 3. Stage the three model assets on the separate `proofread-model-v1` prerelease using `scripts/release-proofread-model.py stage build/model-artifact --target <reviewed-commit>`. Review it, then publish the model prerelease with `gh release edit proofread-model-v1 --draft=false --prerelease --latest=false`. Keep the tag and asset bytes immutable after publication. The model prerelease stays outside the stable app update feed.
 4. Check the published SHA-256. Issue a public GET for the model archive with `Range: bytes=0-511` and verify `206 Partial Content` with `Content-Range: bytes 0-511/436346880` and 512 bytes matching the same archive prefix. Verify the existing `/releases/latest` API still returns the stable app. Build, sign and verify the slim app, then publish the app DMG and its sidecar under the normal stable version tag. Check an independently installed old application receives its matching app DMG.

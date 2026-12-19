@@ -32,8 +32,11 @@ if let result = UpdateInstaller.handleHelperInvocation() { exit(result) }
 let args = CommandLine.arguments
 if args.count == 3, args[1] == "--fixture-upgrade" {
     do {
+        guard let version = Bundle.main.object(forInfoDictionaryKey: "NCFixtureExpectedVersion") as? String else {
+            exit(2)
+        }
         let transaction = try UpdateInstaller.prepare(stagedApp: URL(fileURLWithPath: args[2]),
-                                                      installedApp: Bundle.main.bundleURL, expectedVersion: "2.16.4")
+                                                      installedApp: Bundle.main.bundleURL, expectedVersion: version)
         try UpdateInstaller.start(transaction)
         try mark("transaction", transaction.directory.path)
         exit(0)
@@ -44,8 +47,13 @@ if args.count == 3, args[1] == "--fixture-upgrade" {
 final class Fixture: NSObject, NSApplicationDelegate {
     var timer: Timer?
     func applicationDidFinishLaunching(_ notification: Notification) {
-        UpdateInstaller.acknowledgeStartup()
         let rollback = UpdateInstaller.consumeRestartError() != nil
+        guard UpdateInstaller.isUpdateRestartLaunch else {
+            try? mark("missing-restart-arguments", String(getpid()))
+            NSApp.terminate(nil)
+            return
+        }
+        UpdateInstaller.acknowledgeStartup()
         try? mark(rollback ? "rolled-back" : "started", String(getpid()))
         let stop = fixturePath("NCFixturePath").appendingPathComponent("stop")
         let deadline = Date().addingTimeInterval(25)

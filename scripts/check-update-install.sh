@@ -156,7 +156,11 @@ check_restart() {
   local app="$1" dmg="$2" wanted_version="$3" markers="${4:-}" old_pid new_pid install_dir transaction_dir attempt
   install_dir="$(dirname "$app")"
   markers="${markers:-$install_dir}"
-  "$app/Contents/MacOS/UpdateFixture" --fixture-update "$dmg" "$(hash_dmg "$dmg")" 2.13.1 &
+  mkdir -p "$markers/profile"
+  # NSWorkspace drops launch arguments when the caller is sandboxed. The
+  # background fixture uses only its scratch directory and a temporary profile.
+  HOME="$markers/profile" CFFIXED_USER_HOME="$markers/profile" \
+    "$app/Contents/MacOS/UpdateFixture" --fixture-update "$dmg" "$(hash_dmg "$dmg")" 2.13.1 </dev/null &
   old_pid=$!
   wait "$old_pid"
   grep -Fx "exiting 2.13.0 $old_pid $app" "$markers/exiting"

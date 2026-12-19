@@ -53,6 +53,11 @@ private final class FixtureDelegate: NSObject, NSApplicationDelegate {
             NSApp.terminate(nil)
             return
         }
+        guard UpdateInstaller.isUpdateRestartLaunch else {
+            location.record("missing-restart-arguments")
+            NSApp.terminate(nil)
+            return
+        }
         UpdateInstaller.acknowledgeStartup()
         location.record("started")
         let deadline = Date().addingTimeInterval(30)
