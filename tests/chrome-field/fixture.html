@@ -24,9 +24,16 @@
 </form>
 <script>
   const activity = [];
+  let siteEditPolicy;
+  document.addEventListener('beforeinput', (event) => {
+    if (siteEditPolicy === 'veto') event.preventDefault();
+  }, true);
+  document.addEventListener('input', (event) => {
+    if (siteEditPolicy === 'restore' && event.target.id === 'single') event.target.value = event.target.defaultValue;
+  }, true);
   for (const type of ['beforeinput', 'input', 'submit', 'compositionstart', 'compositionend']) {
     document.addEventListener(type, (event) => activity.push({type, target: event.target.id,
-      inputType: event.inputType ?? null, trusted: event.isTrusted}), true);
+      inputType: event.inputType ?? null, trusted: event.isTrusted, prevented: event.defaultPrevented}), true);
   }
 </script>
 </html>

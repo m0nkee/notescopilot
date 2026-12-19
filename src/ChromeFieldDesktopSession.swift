@@ -53,7 +53,7 @@ final class ChromeFieldDesktopSession {
               !text.utf16.contains(0) else { return 2 }
         let chrome = NSRunningApplication(processIdentifier: getppid())
         if harness == nil {
-            guard let chrome, ["com.google.Chrome", "com.google.Chrome.forTesting"].contains(chrome.bundleIdentifier ?? ""),
+            guard let chrome, ProofreadFieldPolicy.usesChromeFieldAdapter(bundleID: chrome.bundleIdentifier ?? "", webArea: true),
                   NSWorkspace.shared.frontmostApplication?.processIdentifier == chrome.processIdentifier,
                   !IsSecureEventInputEnabled() else { return 2 }
         }

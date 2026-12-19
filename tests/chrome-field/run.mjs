@@ -276,6 +276,7 @@ try {
       assert.equal(panel.canReplace, start !== end);
       assert.equal(panel.original, sentence);
       assert.equal(panel.result, corrected);
+      assert.equal((await status(field)).marker, false, 'desktop and page must not show suggestions together');
       record('native panel', panel);
       return panel;
     };
@@ -494,8 +495,44 @@ try {
       await until(tabActive, 'page enabled again');
     });
 
-    await check('same-origin navigation cannot redirect a desktop result', async () => {
+    await check('a page beforeinput veto also blocks a desktop result', async () => {
       const panel = await open('single', 2, 2 + sentence.length);
+      const before = await status('single');
+      await read('siteEditPolicy = "veto"');
+      try {
+        await action(panel, 'r');
+        await until(() => !alive(panel.pid), 'beforeinput veto completed');
+        const after = await expectNoEdit('single', before);
+        assert.deepEqual([after.start, after.end], [before.start, before.end]);
+        assert(after.activity.slice(before.activity.length).some(
+          (event) => event.type === 'beforeinput' && !event.trusted && event.prevented));
+        assert((await trace(panel)).includes('browser-refused'));
+      } finally { await read('siteEditPolicy = undefined'); }
+    });
+
+    await check('a controlled field gets no success receipt or second desktop write', async () => {
+      const panel = await open('single', 2, 2 + sentence.length);
+      const before = await status('single');
+      await read('siteEditPolicy = "restore"');
+      try {
+        await action(panel, 'r');
+        await until(() => !alive(panel.pid), 'controlled revert completed');
+        const after = await status('single');
+        assert.equal(after.value, before.value);
+        assert.deepEqual([after.start, after.end], [before.start, before.end]);
+        assert.deepEqual(trustedEdits(before, after), [['single', 'insertText']]);
+        assert((await trace(panel)).includes('browser-refused'));
+        const count = (await panels()).length;
+        await chord('Y');
+        await delay(250);
+        assert.equal((await panels()).length, count);
+        await tab();
+        assert.deepEqual(trustedEdits(after, await status('single')), []);
+      } finally { await read('siteEditPolicy = undefined'); }
+    });
+
+    await check('same-origin navigation cannot redirect a desktop result', async () => {
+      const panel = await open('multi', 3, 3 + sentence.length);
       await page('Page.navigate', {url: `${origin}/other-document`});
       await until(() => !alive(panel.pid), 'old document disconnected');
       await until(() => read('document.title === "NotesCopilot Chrome Field Fixture"'), 'new document ready');

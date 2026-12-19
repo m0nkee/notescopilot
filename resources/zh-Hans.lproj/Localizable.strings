@@ -880,3 +880,4 @@
 "Chrome field · I inserts at the original cursor · Undo in Chrome" = "Chrome 字段 · I 在原光标处插入 · 在 Chrome 撤销";
 "Insert after the original selection in Chrome." = "在 Chrome 原选区末尾追加。";
 "Insert at the original cursor in Chrome." = "在 Chrome 原光标处插入。";
+"Enable NotesCopilot in the Chrome page to use live proofreading." = "请在 Chrome 网页启用 NotesCopilot 来使用实时校对。";

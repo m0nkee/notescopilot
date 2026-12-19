@@ -13,7 +13,7 @@ enum ProofreadComposition: String {
 enum ProofreadInputPause: String, Equatable {
     case disabled, paused, privacyExcluded, outsideScope, accessibilityUnavailable
     case focusUnavailable, privateField, noEditableField, compositionActive, compositionUnverifiable
-    case textUnavailable, geometryUnavailable, writingPanel, memoryPressure
+    case textUnavailable, geometryUnavailable, writingPanel, memoryPressure, chromeFieldAdapter
 }
 
 enum ProofreadInputEvent: Equatable {
@@ -22,6 +22,10 @@ enum ProofreadInputEvent: Equatable {
 }
 
 enum ProofreadFieldPolicy {
+    static func usesChromeFieldAdapter(bundleID: String, webArea: Bool) -> Bool {
+        webArea && ["com.google.Chrome", "com.google.Chrome.forTesting"].contains(bundleID)
+    }
+
     static func isPrivate(role: String?, subrole: String?, identifier: String?,
                           protected: Bool, secureEntry: Bool, toolbar: Bool) -> Bool {
         if protected || secureEntry || toolbar { return true }

@@ -30,10 +30,13 @@
     let writing = false;
     let lastSelection;
     let pointer;
-    let hovered;
+    let hover;
+    let hoverFrame;
+    let hoverTimer;
     let desktop;
     let notice;
     let noticeTimer;
+    const incompatible = new WeakSet();
 
     function listen(target, event, handler) {
       target.addEventListener(event, handler, {capture: true, signal: listeners.signal});
@@ -75,6 +78,7 @@
     }
 
     function hideMarker() {
+      clearTimeout(hoverTimer);
       marker?.remove();
       marker = undefined;
     }
@@ -94,7 +98,7 @@
 
     function analyze() {
       invalidate();
-      if (!canRead(field)) return;
+      if (!canRead(field) || incompatible.has(field)) return;
       lastSelection = selection(field);
       const value = field.value;
       const excerpt = sourceText(value, lastSelection);
@@ -170,6 +174,10 @@
 
     function openDesktop() {
       if (desktop || !canRead(field)) return false;
+      if (incompatible.has(field)) {
+        showNotice('Use normal editing in this field. Chrome could not verify the previous NotesCopilot edit.');
+        return true;
+      }
       const selectedRange = selection(field);
       const value = field.value;
       const excerpt = sourceText(value, selectedRange);
@@ -234,7 +242,7 @@
       const {id, source, edit} = session;
       const current = desktopMatches(source);
       finishDesktop(null, false);
-      const verified = current && applyEdit(source, edit, true);
+      const verified = current && applyEdit(source, edit);
       showNotice(verified ? 'NotesCopilot wrote the result. Use Chrome Undo to revert.' : 'Chrome could not verify the NotesCopilot write.');
       port.postMessage({type: 'desktop-receipt', id, status: verified ? 'verified' : 'refused'});
     }
@@ -246,8 +254,39 @@
         edit.replacement !== edit.original && !/[\u0000\r\n]/.test(edit.replacement);
     }
 
+    function layoutSignature(element) {
+      const rect = element.getBoundingClientRect();
+      const viewport = window.visualViewport;
+      return [rect.x, rect.y, rect.width, rect.height, devicePixelRatio, innerWidth, innerHeight,
+        viewport?.scale, viewport?.offsetLeft, viewport?.offsetTop];
+    }
+
+    function clearHover() {
+      hover = undefined;
+      cancelAnimationFrame(hoverFrame);
+      hideMarker();
+    }
+
+    function hoverIsCurrent() {
+      return hover?.stable && hover.element === field && field.matches(':hover') &&
+        sameSelection(hover.layout, layoutSignature(field));
+    }
+
+    function confirmHover(candidate) {
+      if (hover !== candidate) return;
+      candidate.stable = true;
+      if (!candidate.element.isConnected || !candidate.element.matches(':hover') ||
+          !sameSelection(candidate.layout, layoutSignature(candidate.element))) clearHover();
+      else updateMarker();
+    }
+
+    function monitorMarker() {
+      if (!hoverIsCurrent()) clearHover();
+      else hoverTimer = setTimeout(monitorMarker, 80);
+    }
+
     function updateMarker() {
-      if (desktop || !matches(ready?.source) || hovered !== field || !field.matches(':hover')) { hideMarker(); return; }
+      if (desktop || !matches(ready?.source) || !hoverIsCurrent()) { hideMarker(); return; }
       if (!marker) {
         const rect = field.getBoundingClientRect();
         marker = document.createElement('span');
@@ -260,6 +299,7 @@
         hint.textContent = `${ready.edit.original} → ${ready.edit.replacement} · ${keys}`;
         marker.attachShadow({mode: 'closed'}).append(hint);
         document.documentElement.append(marker);
+        hoverTimer = setTimeout(monitorMarker, 80);
       }
     }
 
@@ -279,13 +319,13 @@
         return false;
       }
       const {source, edit} = candidate;
-      const {value, text} = source;
+      const {text} = source;
       let [start, end] = source.selection;
       let original = text;
       let replacement = text.slice(0, edit.start) + edit.replacement + text.slice(edit.end);
       if (mode === 'suggestion') {
         if (source.explicit || !marker?.isConnected || !marker.checkVisibility({opacityProperty: true, visibilityProperty: true}) ||
-            hovered !== field || !field.matches(':hover')) return false;
+            !hoverIsCurrent()) return false;
         start = source.start + edit.start;
         end = source.start + edit.end;
         original = edit.original;
@@ -306,17 +346,24 @@
       if (expected !== value && (element.maxLength < 0 || expected.length <= element.maxLength)) return expected;
     }
 
-    function applyEdit(source, {start, end, original, replacement}, verify = false) {
+    function applyEdit(source, {start, end, original, replacement}) {
       const element = field;
       const {value} = source;
       const expected = expectedValue(source, start, end, original, replacement);
-      if (!expected || !document.queryCommandSupported('insertText') || !document.queryCommandEnabled('insertText')) {
+      if (!expected || incompatible.has(element) || !document.queryCommandSupported('insertText') || !document.queryCommandEnabled('insertText')) {
         invalidate();
         return false;
       }
 
-      writing = true;
       try {
+        // Chrome's execCommand emits input without beforeinput for script calls.
+        // Give the page a cancelable advisory event with its untrusted flag intact.
+        const advisory = new InputEvent('beforeinput', {bubbles: true, composed: true, cancelable: true,
+          inputType: 'insertText', data: replacement});
+        if (!element.dispatchEvent(advisory) || !matches(source) ||
+            expectedValue(source, start, end, original, replacement) !== expected) return false;
+
+        writing = true;
         // Moving within this same control closes Chrome's adjacent typing group.
         endTypingBatch(element, value.length);
         if (!matches(source)) return false;
@@ -326,13 +373,20 @@
             element.value.slice(start, end) !== original) return false;
 
         const applied = document.execCommand('insertText', false, replacement);
-        if (!canRead(element)) return !verify && applied;
-        if (!applied && element.value === value) element.setSelectionRange(...source.selection);
+        if (!canRead(element)) {
+          if (applied) incompatible.add(element);
+          return false;
+        }
         const caret = start + replacement.length;
         const verified = applied && element.value === expected &&
           element.selectionStart === caret && element.selectionEnd === caret;
         if (verified) endTypingBatch(element, expected.length);
-        return verify ? verified : applied;
+        else {
+          if (element.value === value) element.setSelectionRange(...source.selection);
+          // A page that rewrites the result retains control. Never retry or synthesize undo.
+          if (applied) incompatible.add(element);
+        }
+        return verified;
       } finally {
         lastSelection = canRead(element) ? selection(element) : undefined;
         invalidateProofread();
@@ -340,7 +394,7 @@
       }
     }
 
-    listen(window, 'keydown', (event) => {
+    function handleKey(event) {
       if (!authorization.active || !event.isTrusted || event.defaultPrevented || event.isComposing || event.keyCode === 229 || composing) return;
       const chord = event.ctrlKey && event.shiftKey && !event.metaKey && !event.altKey;
       const target = document.activeElement;
@@ -362,37 +416,58 @@
         return;
       }
       event.preventDefault();
-      event.stopImmediatePropagation();
+    }
+
+    listen(window, 'keydown', (event) => {
+      if (!event.isTrusted || event.defaultPrevented) return;
+      // Join this event's window bubble phase after the existing page listeners,
+      // including listeners a single-page app registered after authorization.
+      const afterPage = (observed) => {
+        if (observed !== event) return;
+        clearTimeout(expiry);
+        window.removeEventListener('keydown', afterPage);
+        handleKey(event);
+      };
+      const expiry = setTimeout(() => window.removeEventListener('keydown', afterPage), 0);
+      window.addEventListener('keydown', afterPage, {signal: listeners.signal});
     });
 
     listen(document, 'input', (event) => { if (!writing && event.target === field) analyze(); });
     listen(document, 'selectionchange', () => {
       if (!writing && boundField(field) && !sameSelection(lastSelection, selection(field))) analyze();
     });
-    listen(document, 'pointerdown', (event) => {
-      if (!event.isTrusted) return;
-      hovered = event.target;
-      if (field) invalidate();
-    });
+    listen(document, 'pointerdown', (event) => { if (event.isTrusted && field) invalidate(); });
     listen(document, 'pointerup', (event) => { if (event.isTrusted && event.target === field) analyze(); });
     listen(document, 'pointermove', (event) => {
-      if (!event.isTrusted || event.pointerType === 'touch' ||
-          pointer?.[0] === event.clientX && pointer?.[1] === event.clientY) return;
-      pointer = [event.clientX, event.clientY];
-      hovered = event.target;
-      updateMarker();
+      if (!event.isTrusted || event.pointerType !== 'mouse' ||
+          pointer && (pointer[0] === event.screenX && pointer[1] === event.screenY ||
+                      event.movementX === 0 && event.movementY === 0)) return;
+      pointer = [event.screenX, event.screenY];
+      clearHover();
+      const element = event.target;
+      if (!(element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement)) return;
+      const candidate = {element, layout: layoutSignature(element), stable: false};
+      hover = candidate;
+      hoverFrame = requestAnimationFrame(() => confirmHover(candidate));
     });
     listen(document, 'pointerout', (event) => {
-      if (event.target === hovered) { hovered = undefined; hideMarker(); }
+      if (event.target === hover?.element) clearHover();
     });
-    listen(document, 'scroll', () => { hovered = undefined; hideMarker(); });
+    listen(document, 'scroll', clearHover);
+    listen(window, 'resize', clearHover);
+    if (window.visualViewport) {
+      listen(window.visualViewport, 'resize', clearHover);
+      listen(window.visualViewport, 'scroll', clearHover);
+    }
     listen(document, 'focusin', (event) => { if (event.target === field && !desktop) analyze(); });
     listen(document, 'focusout', (event) => {
+      if (event.target === hover?.element) clearHover();
       composing = false;
       if (!desktop || event.relatedTarget) invalidate();
     });
     listen(window, 'blur', (event) => {
       if (event.target !== window) return;
+      clearHover();
       composing = false;
       if (!desktop || desktop.phase !== 'working' || desktop.away) invalidate();
       else { desktop.away = true; hideMarker(); }
@@ -402,11 +477,12 @@
       if (desktop?.phase === 'commit') commitDesktop();
       else if (desktop && !['open', 'returning'].includes(desktop.phase)) invalidate();
     });
-    listen(document, 'visibilitychange', invalidate);
+    listen(document, 'visibilitychange', () => { clearHover(); invalidate(); });
     listen(navigation, 'currententrychange', invalidate);
     function stop() {
       finishDesktop(null, false);
       showNotice();
+      clearHover();
       authorization.active = false;
       authorization.tabActive = false;
       field = undefined;
@@ -420,6 +496,7 @@
     port.onMessage.addListener((message) => {
       if (message?.type === 'tab-active') {
         authorization.tabActive = message.tabActive === true;
+        clearHover();
         invalidate();
         return;
       }

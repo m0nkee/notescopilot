@@ -13,6 +13,14 @@ func expect(_ condition: @autoclosure () -> Bool, _ name: String) {
     }
 }
 
+expect(ProofreadFieldPolicy.usesChromeFieldAdapter(bundleID: "com.google.Chrome", webArea: true) &&
+       ProofreadFieldPolicy.usesChromeFieldAdapter(bundleID: "com.google.Chrome.forTesting", webArea: true) &&
+       !ProofreadFieldPolicy.usesChromeFieldAdapter(bundleID: "com.google.Chrome", webArea: false) &&
+       !ProofreadFieldPolicy.usesChromeFieldAdapter(bundleID: "com.apple.Safari", webArea: true),
+       "only supported Chrome web areas have extension-owned live proofreading")
+expect(ProofreadCheckPhase(pause: .chromeFieldAdapter) == .chromeFieldAdapter,
+       "Chrome ownership reports the extension setup instead of a missing editor")
+
 let editor = ProofreadCheckBinding(process: 42)
 let secondNote = ProofreadCheckBinding(process: 42)
 let otherApp = ProofreadCheckBinding(process: 94)
