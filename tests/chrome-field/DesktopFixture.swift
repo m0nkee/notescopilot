@@ -11,7 +11,8 @@ struct DesktopFixture {
         let environment = ProcessInfo.processInfo.environment
         guard let path = environment["NC_CHROME_FIELD_FIXTURE"], let lane = environment["NC_CHROME_FIELD_LANE"] else { exit(2) }
         let root = URL(fileURLWithPath: path)
-        if lane == "writing" {
+        let writing = lane == "writing" || lane == "timeout"
+        if writing {
             guard let endpoint = environment["NC_CHROME_WRITING_TEST_ENDPOINT"],
                   let url = URL(string: endpoint), url.scheme == "http", url.host == "127.0.0.1",
                   let defaults = UserDefaults(suiteName: "local.notescopilot.writing-fixture." + UUID().uuidString) else { exit(2) }
@@ -19,6 +20,16 @@ struct DesktopFixture {
             Config.defaults = defaults
             guard ProfileStore.save([ModelProfile(name: "Local test only", baseURL: endpoint,
                                                     model: "deterministic-writing-fixture")]) else { exit(2) }
+        }
+        if lane == "timeout" {
+            Task.detached {
+                let path = root.appendingPathComponent("paused").path
+                while true {
+                    let paused = FileManager.default.fileExists(atPath: path)
+                    UserDefaults.standard.register(defaults: [SelectionScope.pausedKey: paused])
+                    try? await Task.sleep(for: .milliseconds(50))
+                }
+            }
         }
         let simulated: SelectionAIRequest.Completion? = lane == "simulated" ? { _, source in
             source.replacingOccurrences(of: "留成", with: "流程")
@@ -43,7 +54,7 @@ struct DesktopFixture {
             },
             completion: simulated,
             inspectPanel: { model, id in
-                if lane == "writing" {
+                if writing {
                     driveWritingPanel(model, id: id, root: root, append: append)
                     return
                 }

@@ -14,6 +14,8 @@ struct ProofreadNotesAX {
         func same(as other: Self) -> Bool { sameEditor(as: other) && document == other.document }
     }
 
+    enum MenuFocus: Equatable { case pending, confirmed }
+
     struct Extent: Equatable {
         let selection: NSRange
         let length: Int
@@ -101,6 +103,54 @@ struct ProofreadNotesAX {
 
     func focus(_ app: AXUIElement, timeout: Float, checkDocument: Bool = true, canRead: () -> Bool) throws -> Focus {
         let target = try query(app, timeout: timeout, canRead: canRead)
+        try validateEditor(target, requireFocused: true, canRead: canRead)
+        guard checkDocument else {
+            guard try target.sameEditor(as: query(app, timeout: timeout, canRead: canRead)), canRead()
+            else { throw Failure(.focusUnavailable) }
+            return target
+        }
+        let identified = Focus(window: target.window, field: target.field,
+                               document: try document(in: target.window, canRead: canRead))
+        try requireCurrent(identified, app: app, timeout: timeout, canRead: canRead)
+        return identified
+    }
+
+    func menuFocus(_ target: Focus, in app: AXUIElement, timeout: Float,
+                   canRead: () -> Bool) throws -> MenuFocus {
+        _ = AXUIElementSetMessagingTimeout(app, timeout)
+        _ = AXUIElementSetMessagingTimeout(target.window, timeout)
+        _ = AXUIElementSetMessagingTimeout(target.field, timeout)
+        func matches(_ key: String, _ expected: AXUIElement) throws -> Bool {
+            guard canRead() else { throw Failure(.focusUnavailable) }
+            var raw: CFTypeRef?
+            switch AXUIElementCopyAttributeValue(app, key as CFString, &raw) {
+            case .noValue:
+                return false
+            case .success:
+                guard let actual = element(raw), CFEqual(actual, expected) else { throw Failure(.focusUnavailable) }
+                return true
+            case .cannotComplete:
+                throw Failure(.editorTimedOut)
+            default:
+                throw Failure(.focusUnavailable)
+            }
+        }
+        let windowPresent = try matches(kAXFocusedWindowAttribute, target.window)
+        let fieldPresent = try matches(kAXFocusedUIElementAttribute, target.field)
+        let fullyPresent = windowPresent && fieldPresent
+        guard fullyPresent || target.document != nil else { throw Failure(.focusUnavailable) }
+        guard try document(in: target.window, canRead: canRead) == target.document else { throw Failure(.focusUnavailable) }
+        try validateEditor(target, requireFocused: fullyPresent, canRead: canRead)
+        let windowStillPresent = try matches(kAXFocusedWindowAttribute, target.window)
+        let fieldStillPresent = try matches(kAXFocusedUIElementAttribute, target.field)
+        guard try document(in: target.window, canRead: canRead) == target.document, canRead()
+        else { throw Failure(.focusUnavailable) }
+        if fullyPresent, windowStillPresent, fieldStillPresent { return .confirmed }
+        guard target.document != nil else { throw Failure(.focusUnavailable) }
+        return .pending
+    }
+
+    private func validateEditor(_ target: Focus, requireFocused: Bool, canRead: () -> Bool) throws {
         let (field, window) = (target.field, target.window)
         func value(_ element: AXUIElement, _ key: String) throws -> CFTypeRef? {
             guard canRead() else { throw Failure(.focusUnavailable) }
@@ -121,8 +171,9 @@ struct ProofreadNotesAX {
                                               protected: protected, secureEntry: secure, toolbar: false)
         else { throw Failure(.privateField) }
         guard role == kAXTextAreaRole else { throw Failure(.noEditableField) }
-        guard try value(field, kAXFocusedAttribute) as? Bool == true, canRead()
-        else { throw Failure(.focusUnavailable) }
+        if requireFocused {
+            guard try value(field, kAXFocusedAttribute) as? Bool == true, canRead() else { throw Failure(.focusUnavailable) }
+        }
         guard try value(field, kAXEnabledAttribute) as? Bool != false,
               try value(field, "AXEditable") as? Bool != false,
               canRead(), try settable(field, kAXValueAttribute)
@@ -146,14 +197,6 @@ struct ProofreadNotesAX {
             node = element(try value(current, kAXParentAttribute))
         }
         guard let node, CFEqual(node, window) else { throw Failure(.focusUnavailable) }
-        guard checkDocument else {
-            guard try target.sameEditor(as: query(app, timeout: timeout, canRead: canRead)), canRead()
-            else { throw Failure(.focusUnavailable) }
-            return target
-        }
-        let identified = Focus(window: window, field: field, document: try document(in: window, canRead: canRead))
-        try requireCurrent(identified, app: app, timeout: timeout, canRead: canRead)
-        return identified
     }
 
     func extent(of field: AXUIElement, canRead: () -> Bool) throws -> Extent {

@@ -273,5 +273,160 @@ enum ManualEntryFixture {
                Fixture.markOrders > marksBefore,
                "fresh IME commit after an AX timeout publishes exactly one verified recovery result")
     }
+
+    static func runMenuFocusGap(engine: LocalProofreader, defaults: UserDefaults, expect: (Bool, String) -> Void) async {
+        let editor = Editor("menu-gap", field: 46000, window: AXUIElementCreateApplication(46001), web: false,
+                            text: "审批留成需要重新确认。")
+        editor.document = "file:///synthetic/MenuGap.note"
+        Fixture.editors = [editor]
+        Fixture.current = editor
+        Fixture.inputSource = .layout
+        NotesFixture.front = true
+        NotesFixture.missingDocument = false
+        target = .current
+        let app = NSRunningApplication.current
+        let delegate = AppDelegate(startBackgroundServices: false)
+        delegate.buildManualFixtureMenu()
+        defer {
+            controller.endInPlaceOracle()
+            controller = nil
+            target = nil
+            menu = nil
+            NotesFixture.focusedElementError = nil
+            NotesFixture.beforeFocusedElementRead = nil
+        }
+        controller = LiveProofreadController(defaults: defaults, engine: engine)
+        controller.enableNotesFixture()
+        controller.pollNotesFixture()
+        guard let index = menu.items.firstIndex(where: { $0.title == L10n.text("Check Current Sentence") }) else {
+            expect(false, "menu focus-gap fixture has a registered sentence action")
+            return
+        }
+
+        delegate.menuWillOpen(menu)
+        let before = NotesFixture.bodyReads
+        let lookups = NotesFixture.focusedElementReads
+        menu.performActionForItem(at: index)
+        menu.performActionForItem(at: index)
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        expect(NotesFixture.bodyReads == before && NotesFixture.focusedElementReads == lookups && controller.analyses == 0,
+               "menu action does not read or revalidate before the menu closes")
+        NotesFixture.focusedElementError = .noValue
+        delegate.menuDidClose(menu)
+        await Task.yield()
+        controller.pollNotesFixture()
+        try? await Task.sleep(nanoseconds: 85_000_000)
+        let protectedGap = NotesFixture.bodyReads == before && NotesFixture.front && controller.analyses == 0
+        let attempts = NotesFixture.focusedElementReads - lookups
+        NotesFixture.focusedElementError = nil
+        for _ in 0..<60 {
+            controller.pollNotesFixture()
+            if controller.checkReport(for: app).phase == .checked { break }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        print("MENU same-process missing-focus ms=85 metadata-attempts=\(attempts) analyses=\(controller.analyses)")
+        expect(protectedGap && controller.analyses == 1 && controller.checkReport(for: app).phase == .checked,
+               "same-process AX focus returning after 85 ms checks the same document once")
+
+        func wait(_ ms: UInt64) async { try? await Task.sleep(nanoseconds: ms * 1_000_000) }
+        func rejectGap(_ name: String, documentMissing: Bool = false, delay: UInt64 = 38,
+                       change: (Editor, Editor) -> Void, restore: (Editor) -> Void = { _ in }) async {
+            controller.endInPlaceOracle()
+            let original = Editor("retry-original", field: 46200, window: AXUIElementCreateApplication(46201), web: false,
+                                  text: "审批留成需要重新确认。")
+            let other = Editor("retry-other", field: 46202, window: original.window, web: false,
+                               text: original.view.string)
+            original.document = "file:///synthetic/RetryOriginal.note"
+            other.document = original.document
+            Fixture.editors = [original, other]
+            Fixture.current = original
+            NotesFixture.missingDocument = documentMissing
+            controller = LiveProofreadController(defaults: defaults, engine: engine)
+            controller.enableNotesFixture()
+            controller.pollNotesFixture()
+            delegate.menuWillOpen(menu)
+            menu.performActionForItem(at: index)
+            let baselineReads = NotesFixture.bodyReads
+            let baselineAnalyses = controller.analyses
+            NotesFixture.focusedElementError = .noValue
+            delegate.menuDidClose(menu)
+            await wait(delay)
+            change(original, other)
+            await wait(65)
+            NotesFixture.focusedElementError = nil
+            NotesFixture.beforeFocusedElementRead = nil
+            NotesFixture.windowOverride = nil
+            Fixture.current = original
+            restore(original)
+            await wait(110)
+            expect(NotesFixture.bodyReads == baselineReads && controller.analyses == baselineAnalyses &&
+                   controller.checkReport(for: app).phase != .checked, name)
+        }
+
+        await rejectGap("AX focus restored after the original 400 ms menu deadline cannot read",
+                        delay: 415, change: { _, _ in })
+        await rejectGap("a positive AX focus response arriving after the 400 ms deadline cannot start a body read",
+                        delay: 310, change: { _, _ in
+            NotesFixture.beforeFocusedElementRead = {
+                NotesFixture.beforeFocusedElementRead = nil
+                Thread.sleep(forTimeInterval: 0.130)
+                NotesFixture.focusedElementError = nil
+            }
+        })
+        await rejectGap("a different observable field invalidates the request even if the original returns") { _, other in
+            NotesFixture.focusedElementError = nil
+            Fixture.current = other
+        }
+        await rejectGap("an AX focus notification for another field invalidates the request during the gap") { _, other in
+            controller.handleOracleAX(other.field, kAXFocusedUIElementChangedNotification)
+        }
+        await rejectGap("an AX value version change during the gap invalidates the pending request") { original, _ in
+            original.view.insertText("。", replacementRange: original.selection)
+            controller.handleOracleAX(original.field, kAXValueChangedNotification)
+        }
+        await rejectGap("a contradictory window invalidates the request while the AX field is still missing") { _, _ in
+            NotesFixture.windowOverride = AXUIElementCreateApplication(46203)
+        }
+        await rejectGap("a different AX document during the gap invalidates the request even after restoration",
+                        change: { original, _ in original.document = "file:///synthetic/ReusedEditor.note" },
+                        restore: { $0.document = "file:///synthetic/RetryOriginal.note" })
+        await rejectGap("an AX gap without a Notes document reference cannot authorize recovery",
+                        documentMissing: true, change: { _, _ in })
+        await rejectGap("AX unsupported focus fails without retrying into a later response") { _, _ in
+            NotesFixture.focusedElementError = .attributeUnsupported
+            Task { @MainActor in
+                await wait(30)
+                if NotesFixture.focusedElementError == .attributeUnsupported { NotesFixture.focusedElementError = nil }
+            }
+        }
+        await rejectGap("composition reported during the AX gap prevents later sampling",
+                        change: { original, _ in original.markedRange = NSRange(location: 0, length: 1) },
+                        restore: { $0.markedRange = NSRange(location: 0, length: 0) })
+        await rejectGap("a protected field reported during the AX gap prevents later sampling",
+                        change: { original, _ in original.protected = true },
+                        restore: { $0.protected = false })
+        await rejectGap("a read-only field reported during the AX gap prevents later sampling",
+                        change: { original, _ in original.view.isEditable = false },
+                        restore: { $0.view.isEditable = true })
+
+        controller.pollNotesFixture()
+        let beforeLate = controller.analyses
+        NotesFixture.finishInference = {
+            NotesFixture.finishInference = nil
+            Fixture.current.document = "file:///synthetic/AfterMenuModel.note"
+        }
+        delegate.menuWillOpen(menu)
+        menu.performActionForItem(at: index)
+        NotesFixture.focusedElementError = .noValue
+        delegate.menuDidClose(menu)
+        await wait(85)
+        NotesFixture.focusedElementError = nil
+        for _ in 0..<140 where NotesFixture.finishInference != nil { await wait(20) }
+        await wait(30)
+        expect(NotesFixture.finishInference == nil && controller.analyses == beforeLate + 1 &&
+               controller.notesFixtureSuggestions.isEmpty && controller.checkReport(for: app).phase != .checked,
+               "a real result after AX-focus recovery cannot publish into a different document")
+        NotesFixture.finishInference = nil
+    }
 }
 #endif

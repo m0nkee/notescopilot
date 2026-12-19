@@ -100,7 +100,10 @@ enum ChromeFieldNativeHost {
             let capturedLease = await lease?.activeID()
             analysis = Task {
                 ProofreadTrace.record("chrome-field-host", "request")
-                let edit = capturedLease == nil ? nil : await analyze(request, with: engine)
+                let edit: Edit?
+                if let lease, let capturedLease {
+                    edit = await analyze(request, with: engine, lease: lease, id: capturedLease)
+                } else { edit = nil }
                 guard !Task.isCancelled else { return }
                 let active = await lease?.activeID()
                 let current = capturedLease != nil && capturedLease == active
@@ -129,12 +132,21 @@ enum ChromeFieldNativeHost {
         return draft as String
     }
 
-    private static func analyze(_ request: Request, with engine: LocalProofreader) async -> Edit? {
+    private static func analyze(_ request: Request, with engine: LocalProofreader,
+                                lease: ChromeFieldBrowserLease, id: UUID) async -> Edit? {
         let text = request.text
         guard (1...640).contains(text.utf16.count), !text.utf16.contains(0),
-              !text.contains(where: \.isNewline),
-              let ranked = try? await edits(text, usage: request.live ? .live : .explicit, engine: engine),
-              let first = ranked.first, let range = Range(first.range, in: text),
+              !text.contains(where: \.isNewline) else { return nil }
+        let candidate: ProofreadEdit?
+        if let cached = await lease.cachedAnalysis(text: text, live: request.live, lease: id) {
+            ProofreadTrace.record("chrome-field-host", "analysis-cache-hit")
+            candidate = cached.edit
+        } else {
+            do { candidate = try await edits(text, usage: request.live ? .live : .explicit, engine: engine).first }
+            catch { return nil }
+            await lease.remember(.init(text: text, live: request.live, edit: candidate), lease: id)
+        }
+        guard let first = candidate, let range = Range(first.range, in: text),
               text[range].utf16.elementsEqual(first.old.utf16) else { return nil }
         return Edit(start: first.range.location, end: NSMaxRange(first.range), original: first.old, replacement: first.new)
     }

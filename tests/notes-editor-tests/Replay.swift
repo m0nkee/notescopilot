@@ -8,6 +8,9 @@ enum NotesFixture {
     static var listSelection: (id: String?, errorNumber: Int?) = (nil, nil)
     static var bodyReads = 0
     static var windowOverride: AXUIElement?
+    static var focusedElementError: AXError?
+    static var focusedElementReads = 0
+    static var beforeFocusedElementRead: (() -> Void)?
     static var timeOut = false
     static var beforeBody: (() -> Void)?
     static var finishInference: (() -> Void)?
@@ -34,6 +37,11 @@ enum NotesFixture {
 
     static func AXUIElementCopyAttributeValue(_ object: AXUIElement, _ key: CFString,
                                               _ result: UnsafeMutablePointer<CFTypeRef?>?) -> AXError {
+        if key as String == kAXFocusedUIElementAttribute {
+            focusedElementReads += 1
+            beforeFocusedElementRead?()
+            if let focusedElementError { return focusedElementError }
+        }
         if key as String == kAXFocusedWindowAttribute {
             if timeOut { return .cannotComplete }
             if let windowOverride { result?.pointee = windowOverride; return .success }
@@ -269,6 +277,7 @@ enum Replay {
         controller.endInPlaceOracle()
         await ManualEntryFixture.run(engine: engine, defaults: defaults, expect: expect)
         await ManualEntryFixture.runIMETimeout(engine: engine, defaults: defaults, expect: expect)
+        await ManualEntryFixture.runMenuFocusGap(engine: engine, defaults: defaults, expect: expect)
         #endif
         expect(!NSApplication.shared.isActive && NSApplication.shared.windows.allSatisfy { !$0.isVisible },
                "fixture never activates or displays a window")

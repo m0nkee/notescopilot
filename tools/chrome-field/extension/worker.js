@@ -110,19 +110,28 @@ function connect(tabId, page, port) {
         return;
       }
       if (!pending || reply?.id !== pending.id) return;
-      clearTimeout(timer);
-      const current = pending.lease === page.lease && page.leaseGranted;
-      pending = undefined;
-      if (current && page.tabActive) port.postMessage(reply);
-      const next = queued;
-      queued = undefined;
-      if (next?.lease === page.lease && page.tabActive && page.leaseGranted) dispatch(next);
+      if (pending.lease === page.lease && page.tabActive && page.leaseGranted) port.postMessage(reply);
+      finishRequest();
     });
+  }
+
+  function finishRequest() {
+    clearTimeout(timer);
+    pending = undefined;
+    const next = queued;
+    queued = undefined;
+    if (next && next.lease === page.lease && page.tabActive && page.leaseGranted) dispatch(next);
   }
 
   function dispatch(request) {
     pending = request;
-    timer = setTimeout(page.close, 12000);
+    timer = setTimeout(() => {
+      if (pending !== request) return;
+      // The host cancels its current analysis on the next request. An empty
+      // check does that without running inference or closing the lease port.
+      native.postMessage({id: request.id, text: '', live: false});
+      finishRequest();
+    }, 12000);
     native.postMessage({id: request.id, text: request.text, live: request.live});
   }
 

@@ -31,7 +31,11 @@ final class SafariFieldPeer: @unchecked Sendable {
         var length = socklen_t(MemoryLayout<audit_token_t>.size)
         guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &audit, &length) == 0,
               length == MemoryLayout<audit_token_t>.size else { return false }
-        let attributes = [kSecGuestAttributeAudit as String: withUnsafeBytes(of: &audit) { Data($0) }]
+        // The sandboxed extension cannot resolve the containing app through a filesystem-backed guest lookup.
+        let attributes: [String: Any] = [
+            kSecGuestAttributeAudit as String: withUnsafeBytes(of: &audit) { Data($0) },
+            kSecGuestAttributeDynamicCode as String: true,
+        ]
         var guest: SecCode?
         guard SecCodeCopyGuestWithAttributes(nil, attributes as CFDictionary, [], &guest) == errSecSuccess,
               let guest else { return false }

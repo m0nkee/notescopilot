@@ -110,16 +110,24 @@ struct ChromeFieldOwnership: Sendable {
 }
 
 actor ChromeFieldBrowserLease {
+    struct Analysis {
+        let text: String
+        let live: Bool
+        let edit: ProofreadEdit?
+    }
+
     private let ownership: ChromeFieldOwnership
     private var requestLock: ChromeFieldOwnership.Lock?
     private var editorLock: ChromeFieldOwnership.Lock?
     private var id: UUID?
     private var expires: TimeInterval = 0
     private var expiry: Task<Void, Never>?
+    private var lastAnalysis: Analysis?
 
     init(_ ownership: ChromeFieldOwnership) { self.ownership = ownership }
 
     func renew(_ lease: UUID) async -> Bool {
+        if activeID() != lease { lastAnalysis = nil }
         if id != lease {
             end(id)
             guard let intent = ownership.request() else { return false }
@@ -153,6 +161,17 @@ actor ChromeFieldBrowserLease {
 
     func activeID() -> UUID? { editorLock != nil && expires > ChromeFieldOwnership.now ? id : nil }
 
+    func cachedAnalysis(text: String, live: Bool, lease: UUID) -> Analysis? {
+        guard activeID() == lease, let lastAnalysis, lastAnalysis.live == live,
+              lastAnalysis.text.utf16.elementsEqual(text.utf16) else { return nil }
+        return lastAnalysis
+    }
+
+    func remember(_ analysis: Analysis, lease: UUID) {
+        guard !Task.isCancelled, activeID() == lease else { return }
+        lastAnalysis = analysis
+    }
+
     /// Even if the helper dies abruptly, the last published deadline fences
     /// the renderer's earlier grant before AX can present another suggestion.
     func end(_ lease: UUID?, revoked: Bool = false) {
@@ -170,6 +189,7 @@ actor ChromeFieldBrowserLease {
         }
         expiry?.cancel()
         expiry = nil
+        lastAnalysis = nil
         expires = 0
         id = nil
         editorLock = nil

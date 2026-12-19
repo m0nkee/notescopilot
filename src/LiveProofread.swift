@@ -71,6 +71,7 @@ final class LiveProofreadController: ObservableObject {
     private let chromeOwnership = ChromeFieldFallback<ProofreadHost>(matches: { $0.same(as: $1) })
     private var statusEditor: ProofreadEditorFocus?
     private var statusPlacementUnavailable = false
+    private var menuSentenceRequest: MenuSentenceRequest?
     private lazy var statusPanel: ProofreadStatusPanel = ProofreadStatusPanel(
         toggle: { [weak self] in self?.toggleCheckDetails() }, perform: { [weak self] action, target in
             guard let self else { return }
@@ -239,6 +240,25 @@ final class LiveProofreadController: ObservableObject {
         let revision: Int
     }
 
+    struct MenuSentenceRequest {
+        let id = UUID()
+        let target: SentenceTarget
+        let deadline: TimeInterval
+    }
+
+    func prepareMenuSentence(_ target: SentenceTarget) -> MenuSentenceRequest? {
+        guard ownsSentenceTarget(target), menuSentenceRequest == nil else { return nil }
+        let request = MenuSentenceRequest(target: target, deadline: ProcessInfo.processInfo.systemUptime + 0.4)
+        menuSentenceRequest = request
+        return request
+    }
+
+    func finishMenuSentence(_ request: MenuSentenceRequest) {
+        guard menuSentenceRequest?.id == request.id else { return }
+        menuSentenceRequest = nil
+        deferReconciliation(by: 0)
+    }
+
     func sentenceTarget(for app: NSRunningApplication?, verifyFocus: Bool = false) -> SentenceTarget? {
         guard let app, let host, app.processIdentifier == host.app.processIdentifier,
               let binding = checkStatus.binding else { return nil }
@@ -261,18 +281,47 @@ final class LiveProofreadController: ObservableObject {
             ["com.apple.systemuiserver", "com.apple.controlcenter"].contains(app?.bundleIdentifier ?? "")
     }
 
-    func checkSentenceAfterMenu(_ target: SentenceTarget, deadline: TimeInterval) async {
+    func checkSentenceAfterMenu(_ request: MenuSentenceRequest) async {
         // AppKit can send an item action before closing its menu. Give the
         // original editor a short chance to resume focus without activating it.
-        while !Task.isCancelled, ProcessInfo.processInfo.systemUptime < deadline, ownsSentenceTarget(target) {
+        defer { finishMenuSentence(request) }
+        let target = request.target
+        let host = target.host
+        func currentRequest() -> Bool {
+            !Task.isCancelled && menuSentenceRequest?.id == request.id && ownsSentenceTarget(target) &&
+                ProcessInfo.processInfo.systemUptime < request.deadline
+        }
+        func canVerify() -> Bool { currentRequest() && allowed(host) }
+        while currentRequest() {
             let front = NSWorkspace.shared.frontmostApplication
-            if front?.processIdentifier == target.host.app.processIdentifier {
-                guard checkReport(for: target.host.app).phase.allowsSentenceCheck else { return }
-                _ = retryCurrentSentence(at: target, deadline: deadline)
+            if front?.processIdentifier == host.app.processIdentifier {
+                guard canVerify(), job == nil, confirmation.applying == nil,
+                      checkReport(for: host.app).phase.allowsSentenceCheck else { return }
+                if !host.isNotesObservation {
+                    _ = retryCurrentSentence(at: target, deadline: request.deadline, retainedRequest: currentRequest)
+                    return
+                }
+                var pause: ProofreadInputPause?
+                guard let result = host.notesMenuFocus(endingBy: request.deadline, onPause: { pause = $0 },
+                                                       canRead: canVerify) else {
+                    if currentRequest() { rejectStaleSample(in: host, pause: pause) }
+                    return
+                }
+                let composition = host.compositionState(canRead: canVerify)
+                guard composition == .committed else { pauseForComposition(composition); return }
+                if result == .confirmed {
+                    _ = retryCurrentSentence(at: target, deadline: request.deadline, focusVerified: true,
+                                             retainedRequest: currentRequest)
+                    return
+                }
+                ProofreadTrace.record("menu-sentence", "notes-focus-pending")
+            } else if !isTransientMenuFocus(front) {
                 return
             }
-            guard isTransientMenuFocus(front) else { return }
-            do { try await Task.sleep(nanoseconds: 20_000_000) } catch { return }
+            let remaining = request.deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0 else { return }
+            do { try await Task.sleep(nanoseconds: UInt64(min(remaining, 0.020) * 1_000_000_000)) }
+            catch { return }
         }
     }
 
@@ -281,24 +330,28 @@ final class LiveProofreadController: ObservableObject {
         return retryCurrentSentence(at: target)
     }
 
-    private func retryCurrentSentence(at target: SentenceTarget, deadline: TimeInterval? = nil) -> Bool {
+    private func retryCurrentSentence(at target: SentenceTarget, deadline: TimeInterval? = nil,
+                                      focusVerified: Bool = false, retainedRequest: () -> Bool = { true }) -> Bool {
         let host = target.host
         func permitted() -> Bool {
-            ownsSentenceTarget(target) && allowed(host) &&
+            retainedRequest() && ownsSentenceTarget(target) && allowed(host) &&
                 (deadline.map { ProcessInfo.processInfo.systemUptime < $0 } ?? true)
         }
         var pause: ProofreadInputPause?
         guard permitted(), !criticalPressure, modelAvailability == .ready,
               confirmation.applying == nil, job == nil else { return false }
-        guard host.same(as: ProofreadHost.focused(host.app, onPause: { pause = $0 }, canRead: permitted)) else {
-            rejectStaleSample(in: host, pause: pause)
+        guard focusVerified || host.same(as: ProofreadHost.focused(host.app, onPause: { pause = $0 }, canRead: permitted)) else {
+            if retainedRequest(), ownsSentenceTarget(target) { rejectStaleSample(in: host, pause: pause) }
             return false
         }
         let state = host.compositionState(canRead: permitted)
-        guard state == .committed else { pauseForComposition(state); return false }
-        guard let sample = host.textSample(onPause: { pause = $0 }, canRead: permitted),
+        guard state == .committed else {
+            if retainedRequest(), ownsSentenceTarget(target) { pauseForComposition(state) }
+            return false
+        }
+        guard let sample = host.textSample(endingBy: deadline, onPause: { pause = $0 }, canRead: permitted),
               host.compositionState(canRead: permitted) == .committed, permitted() else {
-            rejectStaleSample(in: host, pause: pause)
+            if retainedRequest(), ownsSentenceTarget(target) { rejectStaleSample(in: host, pause: pause) }
             return false
         }
         if !host.isNotesObservation, let baseline = lastSample,
@@ -948,6 +1001,7 @@ final class LiveProofreadController: ObservableObject {
                 return
             }
             if CFEqual(host.field, element), [kAXValueChangedNotification, kAXSelectedTextChangedNotification].contains(name) {
+                if let request = menuSentenceRequest { finishMenuSentence(request) }
                 if name == kAXValueChangedNotification { notesInput.valueChanged() }
                 else {
                     notesInput.selectionChanged()
@@ -1041,6 +1095,17 @@ final class LiveProofreadController: ObservableObject {
 
     private func reconcile(trigger: String = "watchdog") {
         guard enabled || ProofreadPreferences.showsStatus(in: defaults) else { return }
+        if let request = menuSentenceRequest {
+            let front = NSWorkspace.shared.frontmostApplication
+            if request.target.host.isNotesObservation {
+                if ownsSentenceTarget(request.target), ProcessInfo.processInfo.systemUptime < request.deadline,
+                   AXIsProcessTrusted() == trackedTrust,
+                   front?.processIdentifier == request.target.host.app.processIdentifier || isTransientMenuFocus(front) {
+                    return
+                }
+                finishMenuSentence(request)
+            }
+        }
         let foreground = NSWorkspace.shared.frontmostApplication.flatMap { FrontmostTracker.isHost($0) ? $0 : nil }
         if foreground?.processIdentifier != trackedApp?.processIdentifier || AXIsProcessTrusted() != trackedTrust {
             attach()

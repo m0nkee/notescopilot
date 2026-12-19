@@ -83,10 +83,12 @@ struct ProofreadHost {
         self.notesDocument = notesDocument
     }
 
-    private static func notesQuery<T>(_ app: NSRunningApplication, timeout: Float? = nil, canRead: () -> Bool,
+    private static func notesQuery<T>(_ app: NSRunningApplication, timeout: Float? = nil, endingBy: TimeInterval? = nil,
+                                      canRead: () -> Bool,
                                       onPause: (ProofreadInputPause) -> Void,
                                       _ query: (AXUIElement, Float, () -> Bool) throws -> T) -> T? {
-        let deadline = ProcessInfo.processInfo.systemUptime + (timeout.map(Double.init) ?? 0.16)
+        let now = ProcessInfo.processInfo.systemUptime
+        let deadline = min(now + (timeout.map(Double.init) ?? 0.16), endingBy ?? .infinity)
         return withoutActuallyEscaping(canRead) { read in
             func permitted() -> Bool {
                 read() && AXIsProcessTrusted() && !IsSecureEventInputEnabled() &&
@@ -94,7 +96,9 @@ struct ProofreadHost {
                     ProcessInfo.processInfo.systemUptime < deadline
             }
             do {
-                let value = try query(AXUIElementCreateApplication(app.processIdentifier), timeout ?? 0.05, permitted)
+                guard permitted() else { throw ProofreadNotesAX.Failure(.focusUnavailable) }
+                let messageTimeout = min(timeout ?? 0.05, Float(deadline - now))
+                let value = try query(AXUIElementCreateApplication(app.processIdentifier), messageTimeout, permitted)
                 guard permitted() else { throw ProofreadNotesAX.Failure(.focusUnavailable) }
                 return value
             } catch let failure as ProofreadNotesAX.Failure {
@@ -332,12 +336,12 @@ struct ProofreadHost {
             markedUnavailable: [.noValue, .attributeUnsupported, .notImplemented].contains(status),
             candidateWindowIsAbsent: candidateWindowIsAbsent)
     }
-    func textSample(onPause: (ProofreadInputPause) -> Void = { _ in },
+    func textSample(endingBy deadline: TimeInterval? = nil, onPause: (ProofreadInputPause) -> Void = { _ in },
                     canRead: () -> Bool = { true }) -> ProofreadTextSample? {
         ProofreadTrace.record("capture-start", scope)
         if isNotesObservation {
             let target = ProofreadNotesAX.Focus(window: window, field: field, document: notesDocument)
-            return Self.notesQuery(app, canRead: canRead, onPause: onPause) { ax, timeout, allowed in
+            return Self.notesQuery(app, endingBy: deadline, canRead: canRead, onPause: onPause) { ax, timeout, allowed in
                 let sample = try ProofreadNotesAX.system.capture(target, app: ax, timeout: timeout, canRead: allowed) {
                     compositionState(canRead: allowed)
                 }
@@ -363,6 +367,14 @@ struct ProofreadHost {
         ProofreadTrace.record("capture", "\(scope) bounded offset=\(span.location) span=\(span.length) caret=\(cursor) length=\(length)")
         return ProofreadTextSample(cursor: cursor, length: length, offset: span.location, text: text,
                                    selectionLength: selection?.length)
+    }
+
+    func notesMenuFocus(endingBy deadline: TimeInterval, onPause: (ProofreadInputPause) -> Void,
+                        canRead: () -> Bool) -> ProofreadNotesAX.MenuFocus? {
+        let target = ProofreadNotesAX.Focus(window: window, field: field, document: notesDocument)
+        return Self.notesQuery(app, endingBy: deadline, canRead: canRead, onPause: onPause) { ax, timeout, allowed in
+            try ProofreadNotesAX.system.menuFocus(target, in: ax, timeout: timeout, canRead: allowed)
+        }
     }
 
     func notesExtent(onPause: (ProofreadInputPause) -> Void, canRead: () -> Bool) -> ProofreadNotesAX.Extent? {

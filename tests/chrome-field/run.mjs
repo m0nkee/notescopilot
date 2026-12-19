@@ -9,7 +9,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 const [chromeBin, appBin, modelDir, evidenceDir] = process.argv.slice(2).map((path) => resolve(path));
 assert(chromeBin && appBin && modelDir && evidenceDir, 'Pass Chrome binary, NotesCopilot binary, model directory and evidence directory.');
 const lane = process.argv[6] ?? 'legacy';
-assert(['legacy', 'real', 'simulated', 'wire', 'ownership', 'edge', 'writing'].includes(lane));
+assert(['legacy', 'real', 'simulated', 'wire', 'ownership', 'edge', 'writing', 'timeout'].includes(lane));
+const writingLane = lane === 'writing' || lane === 'timeout';
 const profile = await mkdtemp(`${evidenceDir}/profile-`);
 const logs = await mkdtemp(`${evidenceDir}/run-`);
 const fixture = await readFile(new URL('./fixture.html', import.meta.url));
@@ -18,9 +19,10 @@ const quote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
 
 const served = [];
 const writingRequests = [];
+let writingResponses = 0;
 const server = createServer(async (request, response) => {
   served.push(request.url);
-  if (lane === 'writing' && request.method === 'POST' && request.url === '/v1/chat/completions') {
+  if (writingLane && request.method === 'POST' && request.url === '/v1/chat/completions') {
     try {
       assert(!request.headers.authorization);
       const chunks = [];
@@ -36,6 +38,7 @@ const server = createServer(async (request, response) => {
       response.writeHead(200, {'Content-Type': 'application/json'}).end(JSON.stringify({
         choices: [{message: {role: 'assistant', content}}],
       }));
+      writingResponses++;
     } catch {
       response.writeHead(400).end();
     }
@@ -57,7 +60,7 @@ const chrome = spawn(chromeBin, [
 
 const log = [];
 function record(event, data) {
-  const entry = {event, ...data};
+  const entry = {event, observedMs: Date.now(), ...data};
   console.log(JSON.stringify(entry));
   log.push(entry);
 }
@@ -147,8 +150,12 @@ function nativeProcessRunning(pid) {
   } catch { return false; }
 }
 const nativePID = async () => Number(await readFile(`${logs}/native.pid`, 'utf8').catch(() => ''));
-const nativeTrace = async (pid) => readFile(lane === 'legacy'
-  ? `${logs}/model.trace` : `${logs}/model-${pid}.trace`, 'utf8').catch(() => '');
+const nativeProcesses = async () => (await readFile(`${logs}/native-processes`, 'utf8').catch(() => ''))
+  .trim().split('\n').filter(Boolean).map((line) => line.split(' ').map(Number));
+const nativeTrace = async (pid) => {
+  if (lane === 'timeout') pid = (await nativeProcesses()).find(([child]) => child === pid)?.[1] ?? pid;
+  return readFile(lane === 'legacy' ? `${logs}/model.trace` : `${logs}/model-${pid}.trace`, 'utf8').catch(() => '');
+};
 const modelCalls = async () => (await nativeTrace(await nativePID())).split('\n')
   .filter((line) => line.includes('\tmodel-predict\tfinished count=')).length;
 
@@ -169,16 +176,17 @@ try {
     const host = `${logs}/native-host`;
     const privateHome = `${logs}/native-home`;
     await mkdir(privateHome, {mode: 0o700, recursive: true});
+    const relay = {wire: 'WireFixture.mjs', legacy: 'ReplyRelay.mjs', timeout: 'TimeoutRelay.mjs'}[lane];
     await writeFile(host,
       `#!/bin/sh\nprintf '%s' "$$" > ${quote(`${logs}/native.pid`)}\n` +
       `printf '%s %s\\n' "$$" "$PPID" >> ${quote(`${logs}/native-processes`)}\n` +
       `export NC_CHROME_FIELD_FIXTURE=${quote(logs)} NC_CHROME_FIELD_LANE=${quote(lane)}\n` +
       `export CFFIXED_USER_HOME=${quote(privateHome)} HOME=${quote(privateHome)}\n` +
-      (lane === 'writing' ? `export NC_CHROME_WRITING_TEST_ENDPOINT=${quote(origin)}\n` : '') +
+      (writingLane ? `export NC_CHROME_WRITING_TEST_ENDPOINT=${quote(origin)}\n` : '') +
       `printf '%s\\n' "$#" "$1" > ${quote(`${logs}/native.argv`)}\n` +
       `export NC_INLINE_PROOFREAD_TRACE=1 NC_INLINE_PROOFREAD_TRACE_FILE=${quote(`${logs}/model`)}${lane === 'legacy' ? '' : '-$$'}.trace\n` +
-      (['wire', 'legacy'].includes(lane)
-        ? `exec ${quote(process.execPath)} ${quote(fileURLToPath(new URL(lane === 'wire' ? './WireFixture.mjs' : './ReplyRelay.mjs', import.meta.url)))} `
+      (relay
+        ? `exec ${quote(process.execPath)} ${quote(fileURLToPath(new URL(relay, import.meta.url)))} `
         : 'exec ') +
       `${quote(appBin)} --chrome-field-host ${quote(extensionOrigin)} ${quote(modelDir)} "$@"\n`, {mode: 0o700});
     await writeFile(`${profile}/NativeMessagingHosts/com.notescopilot.chrome_field.json`, JSON.stringify({
@@ -264,7 +272,7 @@ try {
     await caret('single', 2);
     await chord('E');
     if (lane !== 'legacy') await chord('Y');
-    if (lane === 'writing') await chord('U');
+    if (writingLane) await chord('U');
     await delay(250);
     assert.equal(await nativePID(), 0);
     await send('Target.activateTarget', {targetId: toolbarTarget});
@@ -277,13 +285,13 @@ try {
     await hover('single');
     if (lane !== 'legacy') {
       await chord('Y');
-      if (lane === 'writing') await chord('U');
+      if (writingLane) await chord('U');
       await delay(250);
     }
     assert.equal(await nativePID(), 0);
     assert.equal((await status('single')).value, single);
     await chord('E');
-    if (lane === 'writing') {
+    if (writingLane) {
       await until(() => read('globalThis.notesCopilotFieldListener?.fieldOwned', extensionContext.id), 'field ownership without model');
       assert(await nativePID() > 0);
       assert.equal(writingRequests.length, 0);
@@ -461,10 +469,11 @@ try {
     const phase = (id, stage, condition = () => true) =>
       until(async () => (await panels()).findLast((panel) => panel.id === id && panel.phase === stage && condition(panel)),
         `native writing ${stage}`, 15000);
-    const open = async (field, start, end = start) => {
+    const open = async (field, start, end = start, beforeOpen = async () => {}) => {
       await caret(field, start, end);
       if (authorized !== field) { await chord('E'); authorized = field; }
       await until(() => read('globalThis.notesCopilotFieldListener?.fieldOwned', extensionContext.id), 'writing field approved');
+      await beforeOpen();
       const history = await panels();
       const requestsBeforeOpen = writingRequests.length;
       await chord('U');
@@ -501,6 +510,166 @@ try {
       assert(user.includes(sentence));
       assert(!user.includes('前。') && !user.includes('后。'));
     };
+    if (lane === 'timeout') {
+      const active = () => read('globalThis.notesCopilotFieldListener?.active', extensionContext.id);
+      const owned = () => read('globalThis.notesCopilotFieldListener?.fieldOwned', extensionContext.id);
+      const wire = async () => (await readFile(`${logs}/timeout-wire.jsonl`, 'utf8').catch(() => ''))
+        .trim().split('\n').filter(Boolean).map(JSON.parse);
+      await check('one live timeout keeps the same page lease and ordinary review', async () => {
+        // Establish a working local model before isolating delivery of one reply.
+        await until(async () => (await wire()).find((row) => row.event === 'reply' && row.edit),
+          'initial real live reply before delaying the next one', 12500);
+        await writeFile(`${logs}/delay-one-live-request`, '');
+        await caret('single', 3);
+        const slow = await until(async () => (await wire()).find((row) => row.event === 'request' && row.delayed),
+          'the delayed live request was sent');
+        const lease = (await wire()).find((row) => row.event === 'ownership-held' && row.granted);
+        const liveRequests = (await wire()).filter((row) => row.event === 'request').length;
+        const menu = await open('single', 2, 2 + sentence.length, async () => {
+          // Let the selection debounce enqueue a fresh request before U takes focus.
+          await delay(350);
+          assert.equal((await wire()).filter((row) => row.event === 'request').length, liveRequests);
+        });
+        assert.equal((await act(menu, {key: 'r'})).handled, true);
+        await phase(menu.id, 'review', (panel) => panel.result === firstDraft);
+        const history = (await wire()).filter((row) => row.event === 'desktop-open');
+        await chord('Y');
+        await chord('U');
+        assert.equal((await wire()).filter((row) => row.event === 'desktop-open').length, history.length);
+        assert.equal(writingResponses, 1);
+        assert(Date.now() < slow.time + 12000, 'review already had its HTTP 200 before the deadline');
+        const before = await status('single');
+        await delay(Math.max(0, slow.time + 12600 - Date.now()));
+        const after = await status('single');
+        const rows = await wire();
+        const cutoff = rows.find((row) => row.host === slow.host && ['cancel', 'host-exit'].includes(row.event));
+        const observation = {slow, cutoff, elapsedMs: cutoff && cutoff.time - slow.time,
+          before: before.value, after: after.value, lateMarker: after.marker, active: await active(), owned: !!await owned(),
+          hasPanel: nativeProcessRunning(menu.pid), writingResponses};
+        record('timeout observation', observation);
+        if (!observation.active) {
+          await chord('E');
+          await delay(1000);
+          record('post-timeout field re-enable without toolbar', {owned: !!await owned(), active: await active()});
+        }
+        assert(observation.active && observation.owned && observation.hasPanel, 'a live request timeout revoked the page or closed its U review');
+        assert.equal(cutoff?.event, 'cancel');
+        assert.equal(cutoff.id, slow.id);
+        assert(observation.elapsedMs >= 11900 && observation.elapsedMs <= 12500);
+        const late = rows.find((row) => row.event === 'late-reply-sent');
+        assert.equal(late?.host, slow.host);
+        assert.equal(late.id, slow.id);
+        assert.notEqual(late.newer, slow.id);
+        await until(async () => (await wire()).find((row) => row.event === 'reply' && row.id === late.newer),
+          'fresh queued reply after late stale reply');
+        await until(async () => (await wire()).some((row) => row.event === 'ownership-held' && row.id === lease.id &&
+          row.granted && row.time > cutoff.time), 'original lease renewal after request timeout');
+        assert.equal(after.marker, false);
+        assert.equal(after.value, single);
+        assert.deepEqual(trustedEdits(before, after), []);
+        const written = await verify(menu, 'single', 'r', `前。${firstDraft}后。`, single);
+        return {slow, cutoff, late, lease: lease.id, ...written};
+      }, true);
+
+      await check('the same field can run new live proofreads and Tab still has native undo', async () => {
+        await caret('single', 2);
+        await hover('multi');
+        await hover('single');
+        await ready('single');
+        assert(await owned());
+        return edited('single', tab, `前。${corrected}后。`, single);
+      }, true);
+
+      await check('a fresh Y session can finish while a concurrent U is refused', async () => {
+        await caret('single', 2, 2 + sentence.length);
+        const previous = (await panels()).length;
+        const count = writingRequests.length;
+        await chord('Y');
+        const review = await until(async () => (await panels()).slice(previous).find((panel) =>
+          panel.phase === 'review' && panel.result === corrected), 'native Y review', 15000);
+        const opens = (await wire()).filter((row) => row.event === 'desktop-open').length;
+        await chord('U');
+        assert.equal((await wire()).filter((row) => row.event === 'desktop-open').length, opens);
+        assert.equal(writingRequests.length, count);
+        return verify(review, 'single', 'r', `前。${corrected}后。`, single);
+      }, true);
+
+      await check('a real live-host disconnect closes the panel and requires manual page and field enable', async () => {
+        const menu = await open('single', 2, 2 + sentence.length);
+        const live = (await wire()).find((row) => row.event === 'request' && row.delayed);
+        process.kill(live.host, 'SIGKILL');
+        await until(async () => !await active() && !nativeProcessRunning(menu.pid), 'disconnect closes page and U');
+        await chord('E');
+        assert(!await owned());
+        await send('Extensions.triggerAction', {id, targetId: toolbarTarget});
+        await until(active, 'manual page enable after disconnect');
+        assert(!await owned());
+        await chord('E');
+        await until(owned, 'manual field enable after disconnect');
+        assert.equal((await status('single')).value, single);
+        return {host: live.host, panel: menu.pid};
+      }, true);
+
+      await check('pause still denies renewal and closes the desktop session without changing the source', async () => {
+        const menu = await open('single', 2, 2 + sentence.length);
+        const latch = `${logs}/paused`;
+        const before = await status('single');
+        await writeFile(latch, '');
+        try {
+          await until(async () => !await owned() && !nativeProcessRunning(menu.pid), 'pause closes U and drops field lease');
+          const after = await status('single');
+          assert.equal(after.value, single);
+          assert.deepEqual(trustedEdits(before, after), []);
+          assert((await wire()).some((row) => row.event === 'ownership-held' && row.granted === false));
+          assert(await active());
+        } finally {
+          await unlink(latch);
+        }
+        await until(owned, 'resuming production heartbeat');
+      }, true);
+
+      await check('explicit page revocation still closes U and ends the active native lease', async () => {
+        const menu = await open('single', 2, 2 + sentence.length);
+        const previous = await status('single');
+        const history = (await wire()).length;
+        const toolbar = () => send('Extensions.triggerAction', {id, targetId: toolbarTarget});
+        await toolbar();
+        await until(async () => !await active() && !nativeProcessRunning(menu.pid), 'page grant and U revoked');
+        const revoked = await until(async () => (await wire()).slice(history).find((row) => row.event === 'ownership-revoke'),
+          'explicit revocation forwarded to the native host');
+        await until(async () => (await wire()).slice(history).some((row) => row.event === 'ownership-ended' &&
+          row.id.toLowerCase() === revoked.id), 'revoked lease acknowledged');
+        await chord('E');
+        assert(!await owned());
+        const after = await status('single');
+        assert.equal(after.value, single);
+        assert.deepEqual(trustedEdits(previous, after), []);
+        await toolbar();
+        await until(active, 'manual re-enable after revocation');
+        await chord('E');
+        await until(owned, 'manual field approval after revocation');
+      }, true);
+
+      await check('navigation closes the writing session and the next document receives no grant', async () => {
+        const menu = await open('single', 2, 2 + sentence.length);
+        await page('Page.navigate', {url: origin + '/other-document'});
+        await until(() => read('location.pathname === "/other-document" && typeof activity !== "undefined"'),
+          'fresh document loaded');
+        await until(() => !nativeProcessRunning(menu.pid), 'document change closes U');
+        const processes = await nativeProcesses();
+        await caret('single', 2);
+        await chord('E');
+        await chord('Y');
+        await chord('U');
+        await delay(300);
+        assert.deepEqual(await nativeProcesses(), processes);
+        const after = await status('single');
+        assert.equal(after.value, single);
+        assert.equal(after.marker, false);
+        assert.deepEqual(trustedEdits({activity: []}, after), []);
+      }, true);
+      return;
+    }
     await check('ordinary native quick action, edited review and exact R', async () => {
       const menu = await open('single', 2, 2 + sentence.length);
       assert.equal((await act(menu, {key: 'r'})).handled, true);
@@ -1229,7 +1398,7 @@ try {
   });
 
   if (['real', 'simulated', 'wire', 'edge'].includes(lane)) await desktopChecks();
-  if (lane === 'writing') await writingChecks();
+  if (writingLane) await writingChecks();
   await send('Extensions.uninstall', {id: extensionID});
   process.exitCode = cases.every(Boolean) ? 0 : 1;
 } catch (error) {
@@ -1260,14 +1429,13 @@ try {
   server.close();
   await writeFile(`${logs}/chrome.stderr`, stderr);
   const pid = await nativePID();
-  const processes = (await readFile(`${logs}/native-processes`, 'utf8').catch(() => '')).trim().split('\n')
-    .filter(Boolean).map((line) => line.split(' ').map(Number));
+  const processes = await nativeProcesses();
   const liveNativePIDs = processes.map(([host]) => host).filter((host) => {
     try { process.kill(host, 0); return true; } catch { return false; }
   });
   record('cleanup', {pageClosed, remainingTabs, browserExit: exit, nativePID: pid, nativeHostExited: liveNativePIDs.length === 0,
     processes, liveNativePIDs, served, fixtureWindows: [...pages]});
   if (!pageClosed || remainingTabs?.length !== 0 || liveNativePIDs.length) process.exitCode = 1;
-  if (lane === 'writing') await writeFile(`${logs}/local-writing-requests.json`, JSON.stringify(writingRequests, null, 2));
+  if (writingLane) await writeFile(`${logs}/local-writing-requests.json`, JSON.stringify(writingRequests, null, 2));
   await writeFile(`${logs}/report.json`, JSON.stringify(log, null, 2));
 }

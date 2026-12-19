@@ -20,7 +20,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var menuSentenceTarget: LiveProofreadController.SentenceTarget?
     private var sentenceMenuOpen = false
     private var sentenceMenuActionTaken = false
-    private var pendingMenuSentence: (target: LiveProofreadController.SentenceTarget, deadline: TimeInterval)?
+    private var pendingMenuSentence: LiveProofreadController.MenuSentenceRequest?
     private var panel: NSPanel!
     private var settingsWindow: NSWindow?
     private var libraryWindow: NSWindow?
@@ -317,6 +317,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menuSentenceTarget = LiveProofreadController.shared.sentenceTarget(for: menuTarget, verifyFocus: true)
         sentenceMenuOpen = true
         sentenceMenuActionTaken = false
+        if let request = pendingMenuSentence { LiveProofreadController.shared.finishMenuSentence(request) }
         pendingMenuSentence = nil
     }
 
@@ -370,7 +371,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         menuSentenceTarget = nil
-        pendingMenuSentence = (target, ProcessInfo.processInfo.systemUptime + 0.4)
+        pendingMenuSentence = controller.prepareMenuSentence(target)
         if !sentenceMenuOpen { dispatchMenuSentence() }
     }
 
@@ -379,7 +380,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pendingMenuSentence = nil
         let controller = LiveProofreadController.shared
         Task { @MainActor in
-            await controller.checkSentenceAfterMenu(request.target, deadline: request.deadline)
+            await controller.checkSentenceAfterMenu(request)
         }
     }
 
