@@ -106,7 +106,7 @@ struct ProofreadSettingsView: View {
             Text(L10n.text("Click the icon beside the editor or choose Check Current App in the NotesCopilot menu to see what was checked."))
                 .font(.caption).foregroundStyle(.secondary)
             if enabled {
-                Text(L10n.text("Hover over a red underline for the suggestion and its reason. Apply by clicking, or press Tab when the card offers it. Use the proofreading button beside the editor to see all suggestions."))
+                Text(L10n.text("Press ⌃⇧⌘P to show live suggestions. With several suggestions, press ⌃⇧⌘ and the row’s number key to select it. Then press ⌃⇧⌘I to insert or ⌃⇧⌘R to replace. In TextEdit, a hover card that shows Tab also accepts Tab to replace."))
                     .font(.caption).foregroundStyle(.secondary)
                 Picker(L10n.text("Apps for Live Proofreading"), selection: $liveScope) {
                     Text(L10n.text("All eligible apps")).tag(ProofreadPreferences.Scope.global)

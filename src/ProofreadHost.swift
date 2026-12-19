@@ -224,7 +224,7 @@ struct ProofreadHost {
         let metadata = FieldMetadata(field, canRead: canRead)
         guard metadata.role != nil, !metadata.isPrivate, canRead() else { return .unknown }
         if input == .chineseIME {
-            if SelectionAIPanel.chineseCandidateWindowIsAbsent(in: AXUIElementCreateApplication(app.processIdentifier),
+            if AXText.chineseCandidateWindowIsAbsent(in: AXUIElementCreateApplication(app.processIdentifier),
                                                               canRead: canRead) == false {
                 ProofreadTrace.record("ime", "\(scope) candidate-present")
                 return .composing
@@ -380,7 +380,7 @@ struct ProofreadSnapshot {
         let formatting: NSDictionary
     }
 
-    func replacement(_ edit: ProofreadEdit,
+    func replacement(_ edit: ProofreadEdit, checkPaste: Bool = true, timeout: Float? = nil,
                      canRead: () -> Bool = { true }) -> Replacement? {
         guard let source = Range(edit.range, in: sentence.text),
               sentence.text[source].utf16.elementsEqual(edit.old.utf16), !edit.old.isEmpty, !edit.new.isEmpty,
@@ -391,7 +391,7 @@ struct ProofreadSnapshot {
               target.length <= sample.end - target.location else { return nil }
         let sampleRange = NSRange(location: target.location - sample.offset, length: target.length)
         guard let source = Range(sampleRange, in: sample.text), sample.text[source].utf16.elementsEqual(edit.old.utf16),
-              canRead(), host.writable, current(canRead: canRead) else {
+              canRead(), host.writable, current(timeout: timeout, canRead: canRead) else {
             ProofreadTrace.record("preflight", "\(host.scope) source-range-or-writability-rejected")
             return nil
         }
@@ -399,7 +399,7 @@ struct ProofreadSnapshot {
             ProofreadTrace.record("preflight", "\(host.scope) style-unverified-or-mixed")
             return nil
         }
-        if host.page != nil, !InputFieldBridge.canPaste(in: host.app) {
+        if checkPaste, host.page != nil, !InputFieldBridge.canPaste(in: host.app) {
             ProofreadTrace.record("preflight", "\(host.scope) browser-paste-unavailable")
             return nil
         }
@@ -408,6 +408,265 @@ struct ProofreadSnapshot {
     }
 
     enum Outcome { case verified(ProofreadSnapshot), notWritten, uncertain }
+
+    func dispatchTab(_ edit: ProofreadEdit, prepared: Replacement, timeout: Float,
+                     canWrite: () -> Bool, canRestore: () -> Bool) -> ProofreadTabWrite.Disposition {
+        typealias Readback = ProofreadTabWrite.Readback
+        typealias SelectionRequest = ProofreadTabWrite.SelectionRequest
+        let target = prepared.target
+        let original = CFRange(location: sample.cursor, length: 0)
+        func trace(_ step: String, _ result: @autoclosure () -> String) {
+            ProofreadTrace.record("tab-check", "\(host.scope) \(step) \(result())")
+        }
+        func missingBinding(_ step: String) -> Readback {
+            let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier == host.app.processIdentifier
+            trace(step, "binding-unavailable foreground-match=\(foreground)")
+            return foreground ? .unavailable : .changed
+        }
+        func bound(_ step: String, _ permitted: () -> Bool) -> Readback {
+            guard permitted() else { return missingBinding(step) }
+            guard let live = ProofreadHost.focused(host.app, applicationTimeout: timeout, canRead: permitted) else {
+                return missingBinding(step)
+            }
+            let same = host.same(as: live)
+            trace(step, "binding-match=\(same) field-match=\(CFEqual(host.field, live.field)) " +
+                "window-match=\(CFEqual(host.window, live.window)) document-match=\(host.document == live.document) " +
+                "document-present=\(live.document != nil)")
+            guard same else { return .changed }
+            let state = host.compositionState(canRead: permitted)
+            trace(step, "composition=\(state)")
+            guard permitted() else { return missingBinding(step) }
+            return state == .committed ? .verified : .changed
+        }
+        func setSelection(_ range: CFRange, _ step: String, _ permitted: () -> Bool) -> SelectionRequest {
+            guard let status = host.setRangeResult(range, canSet: permitted) else {
+                trace(step, "not-dispatched range=\(range.location)/\(range.length)")
+                return .notDispatched
+            }
+            trace(step, "status=\(status.rawValue) acknowledged=\(status == .success) " +
+                "range=\(range.location)/\(range.length)")
+            return status == .success ? .acknowledged : .unconfirmed
+        }
+        func attribute(_ key: String, _ step: String) -> CFTypeRef? {
+            var value: CFTypeRef?
+            let status = AXUIElementCopyAttributeValue(host.field, key as CFString, &value)
+            trace(step, "\(key) status=\(status.rawValue)")
+            return status == .success ? value : nil
+        }
+        func rangeMatches(_ value: CFTypeRef?, _ expected: CFRange, _ step: String,
+                          admittingSelection: Bool = false) -> Readback {
+            guard let value, CFGetTypeID(value) == AXValueGetTypeID() else {
+                trace(step, "selected-range unavailable"); return .unavailable
+            }
+            var live = CFRange()
+            guard AXValueGetValue(value as! AXValue, .cfRange, &live),
+                  live.location >= 0, live.location != NSNotFound, live.length >= 0 else {
+                trace(step, "selected-range invalid"); return .changed
+            }
+            let result = ProofreadTabWrite.matchRange(NSRange(location: live.location, length: live.length),
+                expected: NSRange(location: expected.location, length: expected.length),
+                pendingAt: admittingSelection ? NSRange(location: original.location, length: original.length) : nil)
+            trace(step, "selected-range match=\(result == .verified) actual=\(live.location)/\(live.length)")
+            if result == .unavailable { trace(step, "selected-range waiting-for-target") }
+            return result
+        }
+        func textMatches(_ value: CFTypeRef?, _ step: String) -> Readback {
+            guard let text = value as? String else {
+                trace(step, "selected-text unavailable"); return .unavailable
+            }
+            guard !text.isEmpty else {
+                trace(step, "selected-text unavailable length=0"); return .unavailable
+            }
+            let matches = text.utf16.elementsEqual(edit.old.utf16)
+            trace(step, "selected-text match=\(matches) length=\(text.utf16.count)")
+            return matches ? .verified : .changed
+        }
+        func lengthMatches(_ value: CFTypeRef?, _ step: String) -> Readback {
+            guard let length = (value as? NSNumber)?.intValue else {
+                trace(step, "source-length unavailable"); return .unavailable
+            }
+            trace(step, "source-length match=\(length == sample.length) actual=\(length)")
+            return length == sample.length ? .verified : .changed
+        }
+        func exactSource(_ step: String, _ permitted: () -> Bool) -> Readback {
+            guard permitted() else { trace(step, "source-budget-or-ownership"); return .unavailable }
+            var span = CFRange(location: sample.offset, length: sample.end - sample.offset)
+            guard let parameter = AXValueCreate(.cfRange, &span) else { return .changed }
+            var value: CFTypeRef?
+            let status = AXUIElementCopyParameterizedAttributeValue(host.field, kAXStringForRangeParameterizedAttribute as CFString,
+                                                                     parameter, &value)
+            trace(step, "source-span status=\(status.rawValue)")
+            let text: String
+            if status == .success, let exact = value as? String {
+                text = exact
+            } else if [.cannotComplete, .noValue, .parameterizedAttributeUnsupported].contains(status), permitted() {
+                value = nil
+                let fallback = AXUIElementCopyParameterizedAttributeValue(host.field,
+                    kAXAttributedStringForRangeParameterizedAttribute as CFString, parameter, &value)
+                trace(step, "attributed-source-span status=\(fallback.rawValue)")
+                guard fallback == .success, let attributed = value as? NSAttributedString else { return .unavailable }
+                text = attributed.string
+            } else { return .unavailable }
+            let matches = text.utf16.elementsEqual(sample.text.utf16)
+            trace(step, "source-span match=\(matches) length=\(text.utf16.count)")
+            return matches ? .verified : .changed
+        }
+        func selected(_ step: String, _ permitted: () -> Bool) -> Bool {
+            permitted() &&
+                rangeMatches(attribute(kAXSelectedTextRangeAttribute, step), target, step) == .verified &&
+                permitted() && textMatches(attribute(kAXSelectedTextAttribute, step), step) == .verified
+        }
+        func ready(_ step: String) -> Readback {
+            guard canWrite() else { return missingBinding(step) }
+            let range = rangeMatches(attribute(kAXSelectedTextRangeAttribute, step), target, step, admittingSelection: true)
+            guard range == .verified else { return range }
+            guard canWrite() else { return missingBinding(step) }
+            let text = textMatches(attribute(kAXSelectedTextAttribute, step), step)
+            guard text == .verified else { return text }
+            for name in [kAXSelectedTextRangeAttribute, kAXSelectedTextAttribute] {
+                guard canWrite() else { return missingBinding(step) }
+                var writable = DarwinBoolean(false)
+                let status = AXUIElementIsAttributeSettable(host.field, name as CFString, &writable)
+                trace(step, "writable \(name) status=\(status.rawValue) settable=\(writable.boolValue)")
+                if status == .cannotComplete || status == .noValue { return .unavailable }
+                guard status == .success, writable.boolValue else { return .rejected }
+            }
+            guard canWrite() else { return missingBinding(step) }
+            var selectedRange = target
+            guard let parameter = AXValueCreate(.cfRange, &selectedRange) else { return .changed }
+            var raw: CFTypeRef?
+            let status = AXUIElementCopyParameterizedAttributeValue(host.field,
+                kAXAttributedStringForRangeParameterizedAttribute as CFString, parameter, &raw)
+            trace(step, "style status=\(status.rawValue)")
+            if status == .cannotComplete || status == .noValue { return .unavailable }
+            guard status == .success, let attributed = raw as? NSAttributedString else { return .rejected }
+            let formatting = ProofreadEditFormatting.uniform(attributed, matching: edit.old)
+            trace(step, "style-verified=\(formatting != nil) style-match=\(formatting == prepared.formatting)")
+            guard formatting == prepared.formatting else { return .rejected }
+            return bound(step, canWrite)
+        }
+        func finalRead(_ retry: Bool) -> Readback {
+            let step = retry ? "final-retry" : "final"
+            // Match the native click/Undo order: rebind and verify source
+            // after selecting, before asking the host to read that selection.
+            let ownership = retry ? "retry-before-selection-read" : "before-selection-read"
+            let binding = bound(ownership, canWrite)
+            guard binding == .verified else { return binding }
+            let beforeSelection = exactSource(ownership, canWrite)
+            guard beforeSelection == .verified else { return beforeSelection }
+            let evidence = ready(retry ? "selected-retry" : "selected")
+            guard evidence == .verified else { return evidence }
+            let source = exactSource(step, canWrite)
+            guard source == .verified else { return source }
+            guard canWrite() else { return missingBinding(step) }
+            if retry {
+                let length = lengthMatches(attribute(kAXNumberOfCharactersAttribute, step), step)
+                guard length == .verified else { return length }
+                guard canWrite() else { return missingBinding(step) }
+                let text = textMatches(attribute(kAXSelectedTextAttribute, step), step)
+                guard text == .verified else { return text }
+                guard canWrite() else { return missingBinding(step) }
+                let range = rangeMatches(attribute(kAXSelectedTextRangeAttribute, step), target, step)
+                return range == .verified ? focusProof(step, canWrite) : range
+            }
+            let keys = [kAXNumberOfCharactersAttribute, kAXSelectedTextRangeAttribute, kAXSelectedTextAttribute]
+            var raw: CFArray?
+            let status = AXUIElementCopyMultipleAttributeValues(host.field, keys as CFArray, [], &raw)
+            trace(step, "selected-attributes status=\(status.rawValue)")
+            guard status == .success, let values = raw as? [AnyObject], values.count == keys.count else { return .unavailable }
+            let attributes: [CFTypeRef?] = zip(keys, values).map { key, value in
+                if CFGetTypeID(value) == AXValueGetTypeID(), AXValueGetType(value as! AXValue) == .axError {
+                    var failure = AXError.failure
+                    if AXValueGetValue(value as! AXValue, .axError, &failure) {
+                        trace(step, "\(key) status=\(failure.rawValue)")
+                    }
+                    return nil
+                }
+                return value
+            }
+            let checks = [lengthMatches(attributes[0], step), rangeMatches(attributes[1], target, step),
+                          textMatches(attributes[2], step)]
+            if checks.contains(.changed) { return .changed }
+            return checks.contains(.unavailable) ? .unavailable : focusProof(step, canWrite)
+        }
+        func focusProof(_ step: String, _ permitted: () -> Bool) -> Readback {
+            guard permitted() else { return missingBinding(step) }
+            let app = AXUIElementCreateApplication(host.app.processIdentifier)
+            guard AXUIElementSetMessagingTimeout(app, timeout) == .success,
+                  let window = AXText.element(app, kAXFocusedWindowAttribute) else { return missingBinding(step) }
+            guard CFEqual(window, host.window) else {
+                trace(step, "window-match=false")
+                return .changed
+            }
+            guard permitted(), let field = AXText.element(app, kAXFocusedUIElementAttribute) else {
+                return missingBinding(step)
+            }
+            guard CFEqual(field, host.field) else {
+                trace(step, "field-match=false")
+                return .changed
+            }
+            guard permitted() else { return missingBinding(step) }
+            let document = AXText.attribute(window, kAXDocumentAttribute)
+            let matches = ((document as? URL)?.absoluteString ?? document as? String) == host.document
+            trace(step, "window-match=true field-match=true document-match=\(matches)")
+            guard matches else { return .changed }
+            return permitted() ? .verified : missingBinding(step)
+        }
+        func originalReadback(_ step: String) -> Bool {
+            guard canRestore(), current(timeout: timeout, canRead: canRestore), canRestore() else {
+                trace(step, "original-caret-and-source-unverified")
+                return false
+            }
+            var raw: CFTypeRef?
+            let status = AXUIElementCopyAttributeValue(host.field, kAXSelectedTextAttribute as CFString, &raw)
+            let empty = (status == .success && (raw as? String)?.isEmpty == true) ||
+                (status == .noValue && raw == nil)
+            trace(step, "selected-text status=\(status.rawValue) empty=\(empty)")
+            return empty && canRestore() &&
+                rangeMatches(attribute(kAXSelectedTextRangeAttribute, step), original, step) == .verified &&
+                focusProof(step, canRestore) == .verified
+        }
+        func resolveWithoutWrite(_ request: SelectionRequest) -> ProofreadTabWrite.NoWriteEvidence {
+            if request == .notDispatched {
+                return originalReadback("not-dispatched") ? .original : .unresolved
+            }
+            guard bound("no-write", canRestore) == .verified, canRestore() else { return .unresolved }
+            let range = attribute(kAXSelectedTextRangeAttribute, "no-write")
+            if rangeMatches(range, original, "no-write") == .verified {
+                // A timed-out request may still be pending. Seeing the old
+                // caret alone cannot establish that it will stay there.
+                let verified = originalReadback("unchanged")
+                if request == .unconfirmed {
+                    trace("no-write", "original-caret-with-unconfirmed-request verified=\(verified)")
+                }
+                return verified ? .original : .unresolved
+            }
+            guard rangeMatches(range, target, "no-write") == .verified, canRestore(),
+                  lengthMatches(attribute(kAXNumberOfCharactersAttribute, "restore"), "restore") == .verified,
+                  exactSource("restore", canRestore) == .verified, focusProof("restore", canRestore) == .verified,
+                  selected("restore", canRestore),
+                  setSelection(original, "restore-select", canRestore) != .notDispatched else { return .unresolved }
+            let restored = originalReadback("restored")
+            ProofreadTrace.record("selection", "\(host.scope) tab-restoration verified=\(restored)")
+            return restored ? .restored : .unresolved
+        }
+        guard canWrite(), lengthMatches(attribute(kAXNumberOfCharactersAttribute, "preselect"), "preselect") == .verified,
+              exactSource("preselect", canWrite) == .verified, focusProof("preselect", canWrite) == .verified, canWrite(),
+              rangeMatches(attribute(kAXSelectedTextRangeAttribute, "preselect"), original, "preselect") == .verified,
+              canWrite() else { return .pass }
+        return ProofreadTabWrite.run(select: {
+            setSelection(target, "select", canWrite)
+        }, ready: {
+            ProofreadTabWrite.verify(canRead: canWrite, read: finalRead)
+        }, resolveWithoutWrite: resolveWithoutWrite, write: {
+            guard canWrite() else { trace("write", "not-dispatched"); return nil }
+            let started = ProcessInfo.processInfo.systemUptime * 1_000
+            let result = AXUIElementSetAttributeValue(host.field, kAXSelectedTextAttribute as CFString, edit.new as CFString)
+            ProofreadTrace.record("write-dispatch", "\(host.scope) attempted tab")
+            trace("write", "status=\(result.rawValue) call-start-ms=\(started)")
+            return result == .success
+        })
+    }
 
     func apply(_ edit: ProofreadEdit, prepared: Replacement, ownsOperation: () -> Bool, beginDispatch: () -> Void,
                valid: () -> Bool) async -> Outcome {

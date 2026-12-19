@@ -5,7 +5,7 @@
 
 ## [Unreleased]
 
-- 结果面板统一 `I` 插入、`R` 替换，保留 `A` 追加。编辑草稿、原字段和单条实时校对建议使用 `⌃⇧⌘I`、`⌃⇧⌘R`，Tab 保留宿主导航。[按键、适用范围与验收](docs/validation/writeback-shortcuts-2.17.0.md)
+- 结果面板统一 `I` 插入、`R` 替换，保留 `A` 追加。编辑草稿、原字段和已选实时校对建议使用 `⌃⇧⌘I`、`⌃⇧⌘R`。按 `⌃⇧⌘P` 打开实时建议，多条时用 `⌃⇧⌘1` 至 `⌃⇧⌘3` 选定。文本编辑保留符合条件的悬停 Tab 替换，浏览器保留原生 Tab。[按键、适用范围与验收](docs/validation/writeback-shortcuts-2.17.0.md)
 
 - Refine 可在所有符合条件的编辑器中运行，也可限定应用。支持经宿主核实的输入法上屏、粘贴、听写和文本扩展。编辑器边缘和菜单栏显示逐次检查结果。红线建议可悬停查看，写回及撤销依赖宿主核验。
 - 本地校对模型独立分发。支持下载续传、离线导入和复用经过校验的旧版模型。升级前请阅读迁移说明。[使用说明](docs/LOCAL-PROOFREADING.md) · [English upgrade guide](docs/LOCAL-PROOFREADING.md#english-usage-and-upgrade)

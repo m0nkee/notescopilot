@@ -78,8 +78,12 @@ final class LiveProofreadController: ObservableObject {
     private var geometry: [UUID: ProofreadGeometry] = [:]
     private var markPanels: [ProofreadPanel] = []
     private var card: Card?
+    private var cardVersion = 0
+    private var keyboardSelection = ProofreadKeyboardSelection()
+    private var keyboardWritableRows = Set<UUID>()
     private var hoveredAt: CGPoint?
     private var confirmation = ProofreadConfirmation()
+    private var tabReplacement: ProofreadSnapshot.Replacement?
     private var hostInteraction = 0
     private var prewriteSelection: (caret: Int, target: NSRange)?
     private var copyOnly = Set<UUID>()
@@ -617,17 +621,83 @@ final class LiveProofreadController: ObservableObject {
         deferReconciliation(by: 0.09)
     }
 
-    func routeKey(_ event: CGEvent) {
-        guard event.type == .keyDown, confirmation.applying == nil else { return }
+    func routeKey(_ event: CGEvent) -> Bool {
+        guard event.type == .keyDown, confirmation.applying == nil else { return false }
         let key = event.getIntegerValueField(.keyboardEventKeycode)
         let target = event.getIntegerValueField(.eventTargetUnixProcessID)
-        if key == 53 || key == 48 {
-            statusPanel.closeDetails()
-            if card != nil { closeCard() }
+        if key == 53 || card == .summary { closeCard() }
+        if key == 53 || key == 48 { statusPanel.closeDetails() }
+        defer {
+            if let app = trackedApp, key != 53, target == 0 || target == Int64(app.processIdentifier) {
+                statusPanel.hide()
+                deferReconciliation(by: ProofreadReconciliation.notificationDelay)
+            }
         }
-        if let app = trackedApp, key != 53, target == 0 || target == Int64(app.processIdentifier) {
-            statusPanel.hide()
-            deferReconciliation(by: ProofreadReconciliation.notificationDelay)
+        guard ProofreadConfirmation.isPlainTab(event) else { return false }
+        guard let advertised = tabReplacement, confirmation.tabTarget != nil else {
+            if card != nil {
+                ProofreadTrace.record("tab", "passed-through click-only")
+                closeCard()
+            }
+            return false
+        }
+        guard let expected = confirmation.tabSuggestion(for: event, validate: { id in
+            guard let item = suggestion(id), overlay.isVisible, case .inline(id, _) = card else { return false }
+            let target = event.getIntegerValueField(.eventTargetUnixProcessID)
+            return (target == 0 || target == Int64(item.snapshot.host.app.processIdentifier)) && hoverContainsPointer() &&
+                allowed(item.snapshot.host) && HostShortcutInputSource.current == .layout &&
+                ProofreadConfirmation.supportsTab(in: item.snapshot.host.scope, hasWebArea: item.snapshot.host.page != nil)
+        }), let item = suggestion(expected), !copyOnly.contains(item.id) else {
+            closeCard()
+            ProofreadTrace.record("tab", "passed-through")
+            return false
+        }
+        let started = ProcessInfo.processInfo.systemUptime
+        let timeout: Float = 0.012
+        let token = revision
+        let interaction = hostInteraction
+        let system = AXUIElementCreateSystemWide()
+        guard AXUIElementSetMessagingTimeout(system, timeout) == .success else { return false }
+        defer { AXUIElementSetMessagingTimeout(system, 0) }
+        func permitted(until elapsed: TimeInterval) -> Bool {
+            ProcessInfo.processInfo.systemUptime < started + elapsed &&
+                hostInteraction == interaction && current(token, item.snapshot.host)
+        }
+        guard let prepared = item.snapshot.replacement(item.edit, checkPaste: false, timeout: timeout, canRead: {
+            permitted(until: 0.065)
+        }), prepared.formatting == advertised.formatting, permitted(until: 0.065),
+              ResultWriteClaim.begin() else {
+            closeCard()
+            ProofreadTrace.record("tab", "passed-through preflight")
+            return false
+        }
+        guard confirmation.claim(item.id, requiresTabTarget: true) else {
+            ResultWriteClaim.end()
+            closeCard()
+            return false
+        }
+        // Finish the single native AX dispatch or prove a clean rollback before
+        // returning from the tap. Never synthesize another Tab.
+        let disposition = item.snapshot.dispatchTab(item.edit, prepared: prepared, timeout: timeout,
+                                                    canWrite: { permitted(until: 0.100) },
+                                                    canRestore: { permitted(until: 0.145) })
+        let elapsed = (ProcessInfo.processInfo.systemUptime - started) * 1000
+        ProofreadTrace.record("tab", "\(disposition) elapsed-ms=\(elapsed)")
+        switch disposition {
+        case .pass:
+            ResultWriteClaim.end()
+            confirmation.finish()
+            closeCard()
+            return false
+        case .selectionUncertain:
+            ResultWriteClaim.end()
+            confirmation.finish()
+            invalidate()
+            status = L10n.text("No correction was sent. Check the selection in the original app.")
+            return false
+        case .dispatched(let acknowledged):
+            finishConfirmation(item, replacement: prepared, automatic: false, tabAcknowledged: acknowledged)
+            return true
         }
     }
 
@@ -636,23 +706,68 @@ final class LiveProofreadController: ObservableObject {
         switch card {
         case .inline(let id, _): return hoverContainsPointer() ? suggestion(id) : nil
         case .more(let id): return suggestion(id)
-        case .summary: return suggestions.count == 1 ? suggestions.first : nil
+        case .summary:
+            guard keyboardSelection.rows == suggestions.map(\.id) else { return nil }
+            return keyboardSelection.selected.flatMap(suggestion)
         case nil: return nil
         }
     }
 
     var hasOpenSuggestionCard: Bool { overlay.isVisible && card != nil }
 
+    func routeSuggestionListKey(row: Int?, in app: NSRunningApplication,
+                                isEventValid: @escaping () -> Bool) -> Bool {
+        guard confirmation.applying == nil else { return false }
+        let rows = suggestions.map(\.id)
+        let id: UUID?
+        if let row {
+            guard card == .summary, overlay.isVisible else { return false }
+            id = keyboardSelection.row(at: row, in: rows)
+        } else {
+            id = rows.first
+        }
+        // Opening a list checks its binding without arming the first row.
+        guard let id, let item = suggestion(id), canRouteKeyboard(for: item, in: app, isEventValid: isEventValid) else {
+            return false
+        }
+        let version = cardVersion
+        Task { @MainActor in
+            guard self.cardVersion == version, self.suggestions.map(\.id) == rows, isEventValid(),
+                  self.valid(item), isEventValid() else { return }
+            self.statusPanel.closeDetails()
+            self.showSummary(selected: row == nil ? nil : id)
+        }
+        return true
+    }
+
+    private func canRouteKeyboard(for item: Suggestion, in app: NSRunningApplication, isEventValid: () -> Bool) -> Bool {
+        let host = item.snapshot.host
+        guard host.app.processIdentifier == app.processIdentifier, allowed(host) else { return false }
+        let system = AXUIElementCreateSystemWide()
+        let timeout: Float = 0.012
+        guard AXUIElementSetMessagingTimeout(system, timeout) == .success else { return false }
+        defer { AXUIElementSetMessagingTimeout(system, 0) }
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.065
+        func permitted() -> Bool { isEventValid() && ProcessInfo.processInfo.systemUptime < deadline }
+        // Full document identity (including the Notes Apple event) is checked off the tap.
+        guard host.editorFocus.same(as: ProofreadHost.focusedEditor(app, applicationTimeout: timeout, canRead: permitted)),
+              host.compositionState(canRead: permitted) == .committed,
+              host.textSample(canRead: permitted) == item.snapshot.sample,
+              host.compositionState(canRead: permitted) == .committed else { return false }
+        return permitted()
+    }
+
     func routeResultKey(_ action: ResultWriteAction, in app: NSRunningApplication,
                         isEventValid: @escaping () -> Bool) -> Bool {
-        guard confirmation.applying == nil, let item = keyboardSuggestion, !copyOnly.contains(item.id),
-              item.snapshot.host.app.processIdentifier == app.processIdentifier,
-              allowed(item.snapshot.host), AXText.hasCommittedWritingInput(item.snapshot.host.field) else { return false }
+        guard confirmation.applying == nil, let item = keyboardSuggestion, keyboardWritableRows.contains(item.id),
+              !copyOnly.contains(item.id), canRouteKeyboard(for: item, in: app, isEventValid: isEventValid) else { return false }
         let token = revision
+        let version = cardVersion
         Task { @MainActor in
-            guard self.revision == token, self.keyboardSuggestion?.id == item.id, isEventValid() else { return }
+            guard self.revision == token, self.cardVersion == version, self.keyboardSuggestion?.id == item.id,
+                  isEventValid(), self.valid(item), isEventValid() else { return }
             if action == .insert { self.insertSuggestion(item, isEventValid: isEventValid) }
-            else if !self.confirm(item, isEventValid: isEventValid) {
+            else if !self.confirm(item, isEventValid: isEventValid), isEventValid(), self.cardVersion == version {
                 self.status = L10n.text(ResultWriteAction.unavailable)
                 self.copyOnly.insert(item.id)
                 if case .inline(_, let anchor) = self.card { self.show(item, at: anchor) }
@@ -957,7 +1072,7 @@ final class LiveProofreadController: ObservableObject {
                     }
                     let previousCount = suggestions.count
                     var automaticItem: Suggestion?
-                    for (edit, automatic) in options where suggestions.count < 3 {
+                    for (edit, automatic) in options where suggestions.count < ProofreadKeyboardSelection.rowKeys.count {
                         let range = snap.range(edit)
                         guard !suggestions.contains(where: {
                             let other = $0.snapshot.range($0.edit)
@@ -972,7 +1087,7 @@ final class LiveProofreadController: ObservableObject {
                     checkStatus.record(checkedRange, suggestions: suggestions.count - previousCount, for: receipt)
                     if let automaticItem, snap.host.writable, confirm(automaticItem, automatic: true) { return }
                     if suggestions.count > previousCount { refreshLayout() }
-                    if suggestions.count == 3 { break }
+                    if suggestions.count == ProofreadKeyboardSelection.rowKeys.count { break }
                 }
                 guard verifiedSample(reference) != nil else { abandonCheck(receipt); return }
                 checkStatus.finish(receipt, with: .checked, at: ProcessInfo.processInfo.systemUptime)
@@ -1049,10 +1164,18 @@ final class LiveProofreadController: ObservableObject {
         return [old, arrow, new]
     }
 
-    private func suggestionView(_ item: Suggestion, writable: Bool, keyboard: Bool = false) -> NSView {
+    private func suggestionView(_ item: Suggestion, writable: Bool, keyboard: Bool, tab: Bool = false,
+                                rowKey: String? = nil, selected: Bool = false) -> NSView {
         let view = NSStackView()
         view.orientation = .vertical; view.alignment = .leading; view.spacing = 1
-        view.addArrangedSubview(row(difference(item.edit), buttons: actions(item, writable: writable, keyboard: keyboard)))
+        var labels = difference(item.edit)
+        if let rowKey {
+            let hint = ResultWriteAction.modifierHint + rowKey
+            let label = NSTextField(labelWithString: selected ? L10n.format("Selected · %@", hint) : hint)
+            label.textColor = selected ? .controlAccentColor : .secondaryLabelColor
+            labels.insert(label, at: 0)
+        }
+        view.addArrangedSubview(row(labels, buttons: actions(item, writable: writable, keyboard: keyboard, tab: tab)))
         let reason: String
         switch item.edit.source {
         case "搭配": reason = "A more common word combination in this context."
@@ -1170,7 +1293,7 @@ final class LiveProofreadController: ObservableObject {
             if case .marks(let current) = geometry[id], current.contains(rect) { break }
             closeCard()
         case .summary:
-            if summaryChanged { showSummary() }
+            if summaryChanged || keyboardSelection.rows != suggestions.map(\.id) { showSummary() }
             else if let view = overlay.contentView { panel(view, at: summaryCardAnchor(edge), in: overlay) }
         case .more:
             if let view = overlay.contentView { panel(view, at: summaryCardAnchor(edge), in: overlay) }
@@ -1196,7 +1319,10 @@ final class LiveProofreadController: ObservableObject {
     private func closeCard() {
         hoverExit?.cancel(); hoverExit = nil
         if case .inline = card { hoveredAt = NSEvent.mouseLocation }
-        card = nil
+        cardVersion &+= 1
+        card = nil; confirmation.activate(nil); tabReplacement = nil
+        keyboardSelection = ProofreadKeyboardSelection()
+        keyboardWritableRows.removeAll()
         overlay.orderOut(nil)
     }
 
@@ -1241,9 +1367,15 @@ final class LiveProofreadController: ObservableObject {
         return item.snapshot.replacement(item.edit)
     }
 
-    private func actions(_ item: Suggestion, writable: Bool, keyboard: Bool = false) -> [(String, () -> Void)] {
+    private func replacementLabel(keyboard: Bool, tab: Bool = false) -> String {
+        let title = L10n.text("Replace marked text")
+        let label = keyboard ? "\(title) \(ResultWriteAction.replace.hint)" : title
+        return tab ? L10n.format("%@ · Tab", label) : label
+    }
+
+    private func actions(_ item: Suggestion, writable: Bool, keyboard: Bool, tab: Bool) -> [(String, () -> Void)] {
         var buttons: [(String, () -> Void)] = [
-            (writable ? (keyboard ? ResultWriteAction.replace.labeledHint : L10n.text("Replace")) : L10n.text("Copy"), { [weak self] in
+            (writable ? replacementLabel(keyboard: keyboard, tab: tab) : L10n.text("Copy"), { [weak self] in
                 guard let self, self.valid(item) else { self?.invalidate(); return }
                 if writable {
                     if !self.confirm(item) {
@@ -1270,13 +1402,14 @@ final class LiveProofreadController: ObservableObject {
         guard isEventValid(), valid(item), writableReplacement(item) != nil else { return }
         guard let target = InstructionInsertionTarget.capture(in: host.app), CFEqual(target.fieldElement, host.field),
               item.snapshot.current() else {
+            guard isEventValid() else { return }
             status = L10n.text(ResultWriteAction.unavailable)
             copyOnly.insert(item.id)
             if case .inline(_, let anchor) = card { show(item, at: anchor) }
             else { showSummary() }
             return
         }
-        guard confirmation.claim(item.id) else { return }
+        guard isEventValid(), confirmation.claim(item.id) else { return }
         let token = revision
         let interaction = hostInteraction
         let ownsWrite = { self.current(token, host) && self.hostInteraction == interaction && isEventValid() }
@@ -1298,10 +1431,15 @@ final class LiveProofreadController: ObservableObject {
         closeCard()
         let prepared = writableReplacement(item)
         let keyboard = KeywordListener.shared.isRunning
-        let view = suggestionView(item, writable: prepared != nil, keyboard: keyboard)
+        let tab = prepared != nil && keyboard && HostShortcutInputSource.current == .layout &&
+            item.snapshot.host.composition == .committed &&
+            ProofreadConfirmation.supportsTab(in: item.snapshot.host.scope, hasWebArea: item.snapshot.host.page != nil)
+        let view = suggestionView(item, writable: prepared != nil, keyboard: keyboard, tab: tab)
         panel(view, at: SelectionAIPanel.screenRect(for: rect), in: overlay)
         guard overlay.isVisible else { return }
         card = .inline(item.id, rect)
+        if prepared != nil { keyboardWritableRows.insert(item.id) }
+        if tab { tabReplacement = prepared; confirmation.activate(item.id) }
     }
 
     private func toggleSummary() {
@@ -1309,18 +1447,27 @@ final class LiveProofreadController: ObservableObject {
         showSummary()
     }
 
-    private func showSummary() {
+    private func showSummary(selected: UUID? = nil) {
         guard let first = suggestions.first, valid(first),
               let edge = summaryAnchor(first.snapshot.host.viewport() ?? first.snapshot.host.windowViewport) else { invalidate(); return }
         closeCard()
+        let keyboard = KeywordListener.shared.isRunning
+        var selection = ProofreadKeyboardSelection(rows: suggestions.map(\.id))
+        if let selected { selection.select(selected) }
         let list = NSStackView()
         list.orientation = .vertical; list.alignment = .leading; list.spacing = 1
-        for item in suggestions {
-            list.addArrangedSubview(suggestionView(item, writable: writableReplacement(item) != nil,
-                                                     keyboard: suggestions.count == 1 && KeywordListener.shared.isRunning))
+        for (index, item) in suggestions.enumerated() {
+            let writable = writableReplacement(item) != nil
+            if writable { keyboardWritableRows.insert(item.id) }
+            let rowKey = keyboard && suggestions.count > 1 ? ProofreadKeyboardSelection.rowKeys[index] : nil
+            list.addArrangedSubview(suggestionView(item, writable: writable, keyboard: keyboard && selection.selected == item.id,
+                                                     rowKey: rowKey, selected: selection.explicitRow == item.id))
         }
         panel(list, at: summaryCardAnchor(edge), in: overlay)
-        if overlay.isVisible { card = .summary }
+        if overlay.isVisible {
+            card = .summary
+            keyboardSelection = selection
+        }
     }
 
     private func copy(_ item: Suggestion) {
@@ -1348,7 +1495,7 @@ final class LiveProofreadController: ObservableObject {
         let keyboard = KeywordListener.shared.isRunning
         let writeActions: [(String, () -> Void)] = writableReplacement(item) == nil ? [] : [
             (keyboard ? ResultWriteAction.insert.labeledHint : L10n.text("Insert"), { [weak self] in self?.insertSuggestion(item) }),
-            (keyboard ? ResultWriteAction.replace.labeledHint : L10n.text("Replace"), { [weak self] in _ = self?.confirm(item) })
+            (replacementLabel(keyboard: keyboard), { [weak self] in _ = self?.confirm(item) })
         ]
         let details = row([], buttons: [
             (L10n.text("Copy corrected sentence"), { [weak self] in self?.copy(item) }),
@@ -1370,7 +1517,10 @@ final class LiveProofreadController: ObservableObject {
         view.orientation = .vertical
         view.alignment = .leading
         panel(view, at: summaryCardAnchor(edge), in: overlay)
-        if overlay.isVisible { card = .more(item.id) }
+        if overlay.isVisible {
+            card = .more(item.id)
+            if !writeActions.isEmpty { keyboardWritableRows.insert(item.id) }
+        }
     }
 
     private func save(_ item: Suggestion, _ phrase: String, _ edit: ProofreadEdit?) {
@@ -1406,7 +1556,8 @@ final class LiveProofreadController: ObservableObject {
     }
 
     private func finishConfirmation(_ item: Suggestion, replacement: ProofreadSnapshot.Replacement,
-                                    automatic: Bool, isEventValid: @escaping () -> Bool) {
+                                    automatic: Bool, tabAcknowledged: Bool? = nil,
+                                    isEventValid: @escaping () -> Bool = { true }) {
         pendingAnalysis.clear()
         job?.cancel(); job = nil
         checkDeadline?.cancel(); checkDeadline = nil
@@ -1417,21 +1568,37 @@ final class LiveProofreadController: ObservableObject {
         closeCard(); hideMarks(); summaryButton.orderOut(nil); undoPanel.orderOut(nil)
         let token = revision
         let interaction = hostInteraction
-        watchSelectionBeforeDispatch(replacement, caret: item.snapshot.sample.cursor)
+        if tabAcknowledged == nil { watchSelectionBeforeDispatch(replacement, caret: item.snapshot.sample.cursor) }
         Task {
-            defer { confirmation.finish(); prewriteSelection = nil }
+            defer {
+                if tabAcknowledged != nil { ResultWriteClaim.end() }
+                confirmation.finish(); prewriteSelection = nil
+            }
             let snapshot = item.snapshot
-            let outcome = await snapshot.apply(item.edit, prepared: replacement,
+            let outcome: ProofreadSnapshot.Outcome
+            if let tabAcknowledged {
+                ProofreadTrace.record("write", "tab-acknowledged=\(tabAcknowledged)")
+                outcome = await snapshot.verifyWrite(item.edit, prepared: replacement) {
+                    self.hostInteraction == interaction && self.current(token, snapshot.host) &&
+                        snapshot.host.same(as: ProofreadHost.focused(snapshot.host.app)) &&
+                        snapshot.host.composition == .committed
+                }
+            } else {
+                outcome = await snapshot.apply(item.edit, prepared: replacement,
                                                ownsOperation: { self.hostInteraction == interaction && isEventValid() },
                                                beginDispatch: { self.prewriteSelection = nil }) {
-                self.current(token, snapshot.host) && isEventValid()
+                    self.current(token, snapshot.host) && isEventValid()
+                }
             }
             let sameRevision = revision == token
             switch outcome {
             case .notWritten:
                 status = L10n.text("No correction was sent. You can copy the corrected sentence.")
                 if sameRevision {
-                    if item.snapshot.current() { copyOnly.insert(item.id); refreshLayout() }
+                    if item.snapshot.current() {
+                        if isEventValid() { copyOnly.insert(item.id) }
+                        refreshLayout()
+                    }
                     else { invalidate() }
                 }
             case .uncertain:

@@ -563,6 +563,22 @@ enum HostShortcutInputSource {
     }
 }
 
+enum HostWriteShortcut: Equatable {
+    case write(ResultWriteAction), showSuggestions, selectSuggestion(Int)
+
+    static func command(for event: CGEvent, translate: (CGKeyCode) -> String?) -> Self? {
+        guard event.type == .keyDown, event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
+              event.flags.intersection(ResultWriteAction.relevantCGModifiers) == ResultWriteAction.cgModifiers else { return nil }
+        let code = CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode))
+        if let row = [kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3].firstIndex(of: Int(code)) {
+            return .selectSuggestion(row)
+        }
+        guard let key = translate(code) else { return nil }
+        if key == "p" { return .showSuggestions }
+        return ResultWriteAction(rawValue: key).map(Self.write)
+    }
+}
+
 final class KeywordListener {
     static let shared = KeywordListener()
     enum Status {
@@ -957,27 +973,35 @@ final class KeywordListener {
         }
         consumedResultKeys.remove(code)
         resultInteraction &+= 1
-        guard event.flags.intersection(ResultWriteAction.relevantCGModifiers) == ResultWriteAction.cgModifiers,
-              !hostShortcutPanel.panelIsKey, !IsSecureEventInputEnabled(),
+        guard let command = HostWriteShortcut.command(for: event, translate: {
+                  HostShortcutInputSource.characterInCurrentLayout($0,
+                    keyboardType: UInt32(clamping: event.getIntegerValueField(.keyboardEventKeyboardType)))
+              }), !hostShortcutPanel.panelIsKey, !IsSecureEventInputEnabled(),
               let app = NSWorkspace.shared.frontmostApplication,
               app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return false }
         let pid = event.getIntegerValueField(.eventTargetUnixProcessID)
-        guard pid == 0 || pid == Int64(app.processIdentifier),
-              let key = HostShortcutInputSource.characterInCurrentLayout(code,
-                keyboardType: UInt32(clamping: event.getIntegerValueField(.keyboardEventKeyboardType))),
-              let action = ResultWriteAction(rawValue: key) else { return false }
+        guard pid == 0 || pid == Int64(app.processIdentifier) else { return false }
         let interaction = resultInteraction
         let source = HostShortcutInputSource.currentID
         let valid = { [weak self] in
             self?.resultInteraction == interaction && HostShortcutInputSource.currentID == source &&
                 NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
         }
-        if hostShortcutPanel.isShowingWritingPanel {
-            guard hostShortcutPanel.routeHostResult(action, in: app, isEventValid: valid) else { return false }
-        } else if LiveProofreadController.shared.hasOpenSuggestionCard {
-            guard LiveProofreadController.shared.routeResultKey(action, in: app, isEventValid: valid) else { return false }
-        } else {
-            guard (NSApp.delegate as? AppDelegate)?.routeHostResult(action, in: app, isEventValid: valid) == true else { return false }
+        switch command {
+        case .showSuggestions:
+            guard !hostShortcutPanel.isShowingWritingPanel,
+                  LiveProofreadController.shared.routeSuggestionListKey(row: nil, in: app, isEventValid: valid) else { return false }
+        case .selectSuggestion(let row):
+            guard !hostShortcutPanel.isShowingWritingPanel,
+                  LiveProofreadController.shared.routeSuggestionListKey(row: row, in: app, isEventValid: valid) else { return false }
+        case .write(let action):
+            if hostShortcutPanel.isShowingWritingPanel {
+                guard hostShortcutPanel.routeHostResult(action, in: app, isEventValid: valid) else { return false }
+            } else if LiveProofreadController.shared.hasOpenSuggestionCard {
+                guard LiveProofreadController.shared.routeResultKey(action, in: app, isEventValid: valid) else { return false }
+            } else {
+                guard (NSApp.delegate as? AppDelegate)?.routeHostResult(action, in: app, isEventValid: valid) == true else { return false }
+            }
         }
         consumedResultKeys.insert(code)
         buffer = ""
@@ -1014,8 +1038,10 @@ final class KeywordListener {
         #endif
         guard event.type == .keyDown else { return Unmanaged.passUnretained(event) }
         #if NC_APP
-        MainActor.assumeIsolated {
-            if !hostShortcutPanel.panelIsKey { LiveProofreadController.shared.routeKey(event) }
+        if MainActor.assumeIsolated({ !hostShortcutPanel.panelIsKey && LiveProofreadController.shared.routeKey(event) }) {
+            buffer = ""
+            slashBuf = ""
+            return nil
         }
         #endif
         let flags = event.flags

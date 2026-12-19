@@ -875,7 +875,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
               AXIsProcessTrusted(), NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else { return false }
         let application = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(application, 0.03)
-        if requiresCompositionCheck && Self.chineseCandidateWindowIsAbsent(in: application) != true { return false }
+        if requiresCompositionCheck && AXText.chineseCandidateWindowIsAbsent(in: application) != true { return false }
         var value: CFTypeRef?
         let focus = AXUIElementCopyAttributeValue(application, kAXFocusedUIElementAttribute as CFString, &value)
         guard let field = InputFieldBridge.focusedElement(in: app, application: application, appFocus: (focus, value)) else {
@@ -903,28 +903,6 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         default:
             return false
         }
-    }
-
-    static func chineseCandidateWindowIsAbsent(in application: AXUIElement, canRead: () -> Bool = { true }) -> Bool? {
-        guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
-            as? [[String: Any]] else { return nil }
-        let inputPIDs = Set(NSWorkspace.shared.runningApplications.compactMap { app -> pid_t? in
-            guard let id = app.bundleIdentifier,
-                  id == "com.apple.inputmethod.SCIM" || id == "com.apple.inputmethod.TCIM" else { return nil }
-            return app.processIdentifier
-        })
-        if windows.contains(where: { ($0[kCGWindowOwnerPID as String] as? pid_t).map(inputPIDs.contains) == true }) { return false }
-        guard canRead(), let hostWindows = AXText.attribute(application, kAXWindowsAttribute) as? [AXUIElement] else { return nil }
-        for window in hostWindows {
-            guard canRead() else { return nil }
-            guard AXText.attribute(window, kAXSubroleAttribute) as? String == kAXDialogSubrole else { continue }
-            guard let children = AXText.attribute(window, kAXChildrenAttribute) as? [AXUIElement] else { return nil }
-            for child in children {
-                guard canRead() else { return nil }
-                if AXText.attribute(child, kAXIdentifierAttribute) as? String == "InputMethodCandidateList" { return false }
-            }
-        }
-        return true
     }
 
     func openFromHostShortcut(in app: NSRunningApplication, requiresCompositionCheck: Bool = false,

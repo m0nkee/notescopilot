@@ -314,6 +314,52 @@ enum ProofreadEditFormatting {
     }
 }
 
+enum ProofreadTabWrite {
+    enum Disposition: Equatable {
+        case pass, selectionUncertain, dispatched(acknowledged: Bool)
+    }
+    enum SelectionRequest { case notDispatched, acknowledged, unconfirmed }
+    enum Readback { case verified, unavailable, rejected, changed }
+    enum NoWriteEvidence { case original, restored, unresolved }
+
+    static func matchRange(_ actual: NSRange, expected: NSRange, pendingAt original: NSRange?) -> Readback {
+        if actual == expected { return .verified }
+        return actual == original ? .unavailable : .changed
+    }
+
+    // A missing AX response is not a mismatch. Re-read it once within the
+    // original budget, without ever retrying a contradictory observation.
+    static func verify(canRead: () -> Bool, read: (_ retry: Bool) -> Readback) -> Readback {
+        guard canRead() else { return .unavailable }
+        let first = read(false)
+        let result = first == .unavailable && canRead() ? read(true) : first
+        return result == .verified && !canRead() ? .unavailable : result
+    }
+
+    // The original event can still be returned. A submitted AX request can
+    // take effect even when no acknowledgment arrived. Only independent
+    // readback authorizes a write, and only a proved no-write permits a pass.
+    static func run(select: () -> SelectionRequest, ready: () -> Readback,
+                    resolveWithoutWrite: (SelectionRequest) -> NoWriteEvidence, write: () -> Bool?) -> Disposition {
+        let request = select()
+        if request != .notDispatched {
+            let proof = ready()
+            guard proof != .changed else { return .selectionUncertain }
+            if proof == .verified, let acknowledged = write() {
+                return .dispatched(acknowledged: acknowledged)
+            }
+        }
+        switch resolveWithoutWrite(request) {
+        case .original where request != .unconfirmed:
+            return .pass
+        case .restored where request != .notDispatched:
+            return .pass
+        default:
+            return .selectionUncertain
+        }
+    }
+}
+
 @MainActor
 enum ProofreadSelectionWrite {
     enum Selection: Equatable { case pending, target, changed }
@@ -389,12 +435,51 @@ enum ProofreadGeometry: Equatable {
     }
 }
 
+struct ProofreadKeyboardSelection {
+    static let rowKeys = ["1", "2", "3"]
+    let rows: [UUID]
+    private(set) var explicitRow: UUID?
+
+    var selected: UUID? { explicitRow ?? (rows.count == 1 ? rows.first : nil) }
+
+    init(rows: [UUID] = []) { self.rows = rows }
+
+    func row(at index: Int, in currentRows: [UUID]) -> UUID? {
+        guard currentRows == rows, rows.indices.contains(index) else { return nil }
+        return rows[index]
+    }
+
+    mutating func select(_ id: UUID) {
+        guard rows.contains(id) else { return }
+        explicitRow = id
+    }
+}
+
 struct ProofreadConfirmation {
+    private(set) var tabTarget: UUID?
     private(set) var applying: UUID?
 
-    mutating func claim(_ id: UUID) -> Bool {
-        guard applying == nil else { return false }
+    mutating func activate(_ id: UUID?) { tabTarget = id }
+
+    static func supportsTab(in scope: String, hasWebArea: Bool) -> Bool {
+        scope == "com.apple.TextEdit" && !hasWebArea
+    }
+
+    static func isPlainTab(_ event: CGEvent) -> Bool {
+        event.type == .keyDown && event.getIntegerValueField(.keyboardEventKeycode) == 48 &&
+            event.getIntegerValueField(.keyboardEventAutorepeat) == 0 &&
+            event.flags.intersection([.maskShift, .maskControl, .maskAlternate, .maskCommand, .maskSecondaryFn, .maskAlphaShift, .maskHelp]).isEmpty
+    }
+
+    func tabSuggestion(for event: CGEvent, validate: (UUID) -> Bool) -> UUID? {
+        guard applying == nil, let tabTarget, Self.isPlainTab(event), validate(tabTarget) else { return nil }
+        return tabTarget
+    }
+
+    mutating func claim(_ id: UUID, requiresTabTarget: Bool = false) -> Bool {
+        guard applying == nil, !requiresTabTarget || tabTarget == id else { return false }
         applying = id
+        tabTarget = nil
         return true
     }
 

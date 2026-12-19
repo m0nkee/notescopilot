@@ -42,6 +42,8 @@ for suite in "${SUITES[@]}"; do
       run_suite "$suite" tests/update-tests/main.swift src/AppUpdater.swift src/UpdateInstaller.swift ;;
     selai-tests|writeback-tests)
       run_suite "$suite" "tests/$suite/main.swift" src/SelectionAI.swift src/SelectionToolsView.swift src/Proofread*.swift src/LiveProofread.swift "${COMMON_SOURCES[@]}" ;;
+    writeback-host-fixtures)
+      run_suite "$suite" -parse-as-library tests/writeback-host-fixtures.swift "${COMMON_SOURCES[@]}" ;;
     slashgroup-tests|template-tests|urltitle-tests|template-runner-tests|chat-tests)
       run_suite "$suite" "tests/$suite/main.swift" "${COMMON_SOURCES[@]}" ;;
     library-tests)
