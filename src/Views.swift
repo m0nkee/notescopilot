@@ -2028,6 +2028,7 @@ struct SettingsView: View {
     private var expansionPage: some View {
         VStack(alignment: .leading, spacing: 12) {
             card("checkmark.bubble", L10n.text("Local Chinese Proofreading (Preview)")) { ProofreadSettingsView() }
+            card("globe", L10n.text("Chrome Web Fields")) { ChromeFieldSettingsView() }
             card("textformat.abc", L10n.text("Selection Writing Tools")) {
                 Toggle(L10n.text("Show writing tools when text is selected"), isOn: $selAIEnabled)
                     .toggleStyle(.switch)

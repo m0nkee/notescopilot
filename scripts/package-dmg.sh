@@ -13,6 +13,10 @@ if [ ! -f "$PLIST" ]; then
   echo "应用包不存在：$APP" >&2
   exit 1
 fi
+if /usr/libexec/PlistBuddy -c 'Print :NCChromeFieldDevelopmentBuild' "$PLIST" >/dev/null 2>&1; then
+  echo "包含 Chrome 开发入口的应用包不得分发。" >&2
+  exit 1
+fi
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")"
 if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   echo "无效的发布版本：$VERSION" >&2

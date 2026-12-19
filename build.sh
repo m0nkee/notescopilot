@@ -13,10 +13,17 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 MODULE_CACHE="${TMPDIR:-/private/tmp}/notescopilot-swift-module-cache"
 mkdir -p "$MODULE_CACHE"
+CHROME_DEVELOPMENT=()
+if [ "${NC_CHROME_FIELD_DEVELOPMENT:-0}" = 1 ]; then
+  CHROME_DEVELOPMENT=(-D NC_CHROME_FIELD_DEVELOPMENT)
+fi
 swiftc -O -D NC_APP -sdk "$SDK" -target arm64-apple-macos13 -module-cache-path "$MODULE_CACHE" \
-  -o "$APP/Contents/MacOS/NotesCopilot" \
+  ${CHROME_DEVELOPMENT[@]+"${CHROME_DEVELOPMENT[@]}"} -o "$APP/Contents/MacOS/NotesCopilot" \
   src/*.swift
 cp Info.plist "$APP/Contents/Info.plist"
+if [ "${NC_CHROME_FIELD_DEVELOPMENT:-0}" = 1 ]; then
+  /usr/libexec/PlistBuddy -c 'Add :NCChromeFieldDevelopmentBuild bool true' "$APP/Contents/Info.plist"
+fi
 cp "$ICON" "$APP/Contents/Resources/AppIcon.icns"
 cp -R resources/. "$APP/Contents/Resources/"
 cp LICENSE "$APP/Contents/Resources/NotesCopilot-LICENSE.txt"

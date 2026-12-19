@@ -690,7 +690,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 // MARK: - 入口
 
 #if NC_APP && !NC_APP_TEST
+if let result = ChromeFieldRegistration().runNativeHost() { exit(result) }
+#if NC_CHROME_FIELD_DEVELOPMENT
 if let result = ChromeFieldNativeHost.runIfRequested() { exit(result) }
+#else
+if CommandLine.arguments.dropFirst().first == "--chrome-field-host" { exit(2) }
+#endif
+if CommandLine.arguments.dropFirst().first == "--chrome-field-connection-status" {
+    print(ChromeFieldRegistration().status().state.rawValue)
+    exit(0)
+}
+if CommandLine.arguments.dropFirst().first == "--chrome-field-disconnect" {
+    do { try ChromeFieldRegistration().disconnect(); exit(0) }
+    catch { fputs("Unable to disconnect Chrome. Check NotesCopilot Settings.\n", stderr); exit(2) }
+}
 if let result = UpdateInstaller.handleHelperInvocation(preservePreviousModel: ProofreadModelDelivery.preserveUpdateCopy) {
     exit(result)
 }
