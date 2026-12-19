@@ -2,17 +2,6 @@ import AppKit
 import Carbon
 import SwiftUI
 
-enum ProofreadPreferences {
-    static let enabled = "nc.proofread.enabled", hosts = "nc.proofread.hosts", review = "nc.proofread.review"
-    static func apps(_ defaults: UserDefaults = .standard) -> [String] {
-        defaults.stringArray(forKey: hosts) ?? ["com.apple.Notes", "com.apple.TextEdit"]
-    }
-    static func allows(_ id: String, in defaults: UserDefaults) -> Bool {
-        defaults.bool(forKey: enabled) && apps(defaults).contains(id) && !SelectionScope.isPaused(in: defaults)
-            && SelectionScope.passesAppList(id, in: defaults)
-    }
-}
-
 private final class ProofreadPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
@@ -77,10 +66,12 @@ final class LiveProofreadController: ObservableObject {
     private var hostInteraction = 0
     private var prewriteSelection: (caret: Int, target: NSRange)?
     private var copyOnly = Set<UUID>()
-    private var undo: (item: Suggestion, after: ProofreadSnapshot, automatic: Bool)?
+    private var undoHistory: [(item: Suggestion, after: ProofreadSnapshot, automatic: Bool)] = []
+    private var undo: (item: Suggestion, after: ProofreadSnapshot, automatic: Bool)? { undoHistory.last }
     private let overlay = ProofreadPanel.make()
     private let summaryButton = ProofreadPanel.make()
     private let undoPanel = ProofreadPanel.make()
+    @Published private(set) var inputEvent: ProofreadInputEvent?
     @Published private(set) var status = "未开启"
     @Published private(set) var modelStatus = "未加载"
     @Published private(set) var reviewerStatus = "未启用 Qwen 复核"
@@ -94,17 +85,19 @@ final class LiveProofreadController: ObservableObject {
         injectedStore = store
         overlay.backgroundColor = .windowBackgroundColor
         overlay.hasShadow = true
-        overlay.setAccessibilityLabel("本地校对建议")
+        overlay.setAccessibilityLabel(L10n.text("Local proofreading suggestions"))
         summaryButton.backgroundColor = .clear
-        summaryButton.setAccessibilityLabel("本地校对汇总")
+        summaryButton.setAccessibilityLabel(L10n.text("Local proofreading"))
         undoPanel.backgroundColor = .windowBackgroundColor
         undoPanel.hasShadow = true
-        undoPanel.setAccessibilityLabel("本地校对撤销")
+        undoPanel.setAccessibilityLabel(L10n.text("Undo local correction"))
     }
     func diagnostic(for app: NSRunningApplication?) -> String {
         var lines = ["本地实时校对 · " + modelStatus, reviewerStatus]
-        guard let app, let id = app.bundleIdentifier else { return (lines + [status]).joined(separator: "\n") }
-        guard ProofreadPreferences.allows(id, in: defaults) else { return (lines + ["该应用未启用或已暂停"]).joined(separator: "\n") }
+        guard let app else { return (lines + [status]).joined(separator: "\n") }
+        guard ProofreadPreferences.allows(ProofreadHost.identity(app), in: defaults) else {
+            return (lines + [L10n.text("Live proofreading is paused or excluded here.")]).joined(separator: "\n")
+        }
         guard let live = ProofreadHost.focused(app) else {
             return (lines + ["焦点、编辑权限或文档身份未核实，可用「所选文字本地校对」。"]).joined(separator: "\n")
         }
@@ -121,7 +114,7 @@ final class LiveProofreadController: ObservableObject {
     }
     private func configure() {
         let on = defaults.bool(forKey: ProofreadPreferences.enabled), review = defaults.bool(forKey: ProofreadPreferences.review)
-        let signature = "\(on):\(review):\(ProofreadPreferences.apps(defaults)):\(SelectionScope.isPaused(in: defaults)):\(SelectionScope.privacyMode(in: defaults)):\(SelectionScope.privacyApps(in: defaults))"
+        let signature = "\(on):\(review):\(ProofreadPreferences.scope(defaults)):\(ProofreadPreferences.apps(defaults)):\(SelectionScope.isPaused(in: defaults)):\(SelectionScope.privacyMode(in: defaults)):\(SelectionScope.privacyApps(in: defaults))"
         guard signature != preferenceSignature else { return }
         preferenceSignature = signature
         if enabled { detach(); clearMonitors() }
@@ -132,6 +125,7 @@ final class LiveProofreadController: ObservableObject {
         warm?.cancel()
         if !on || !review { Task { await ProofreadReview.shared.stop() }; reviewerStatus = "未启用 Qwen 复核" }
         guard on else {
+            reportPause(.disabled)
             browserAccess.update(for: nil); status = "未开启"; modelStatus = "未加载"
             Task { await engine.unload(reason: "disabled") }
             return
@@ -171,8 +165,7 @@ final class LiveProofreadController: ObservableObject {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.noteHostInteraction()
-                self.changes.suspend()
-                self.invalidate()
+                self.suspendObservation()
                 self.deferReconciliation(by: 0.12)
             }
         }
@@ -223,7 +216,7 @@ final class LiveProofreadController: ObservableObject {
     private func invalidate() {
         revision &+= 1
         job?.cancel(); job = nil
-        suggestions.removeAll(); geometry.removeAll(); undo = nil; copyOnly.removeAll()
+        suggestions.removeAll(); geometry.removeAll(); undoHistory.removeAll(); copyOnly.removeAll()
         hideMarks(); summaryButton.orderOut(nil); undoPanel.orderOut(nil); closeCard()
     }
 
@@ -242,18 +235,33 @@ final class LiveProofreadController: ObservableObject {
         reconciliation?.cancel(); reconciliation = nil
         schedule = ProofreadReconciliation(); layoutAfter = 0
     }
+
+    private func reportPause(_ reason: ProofreadInputPause) {
+        let event = ProofreadInputEvent.paused(reason)
+        guard inputEvent != event else { return }
+        inputEvent = event
+        ProofreadTrace.record("input-pause", reason.rawValue)
+    }
+
     private func attach() {
         detach()
-        guard enabled, AXIsProcessTrusted() else {
+        guard enabled else { return }
+        guard AXIsProcessTrusted() else {
+            reportPause(.accessibilityUnavailable)
             ProofreadTrace.record("attach", "accessibility-unavailable")
-            status = "需要辅助功能权限"; return
+            browserAccess.update(for: nil); status = L10n.text("Accessibility permission is required."); return
         }
-        guard let app = NSWorkspace.shared.frontmostApplication, let id = app.bundleIdentifier,
-              ProofreadPreferences.allows(id, in: defaults) else {
+        guard let app = NSWorkspace.shared.frontmostApplication else {
+            reportPause(.focusUnavailable)
+            browserAccess.update(for: nil); return
+        }
+        let id = ProofreadHost.identity(app)
+        if let reason = ProofreadPreferences.denial(id, in: defaults) {
+            reportPause(reason)
             ProofreadTrace.record("attach", "app-outside-enabled-scope")
-            browserAccess.update(for: nil); status = "前台应用不在启用范围"; return
+            browserAccess.update(for: nil); status = L10n.text("Live proofreading is paused or excluded here."); return
         }
-        browserAccess.update(for: app)
+        if !IsSecureEventInputEnabled() { browserAccess.update(for: app) }
         let element = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(element, 0.12)
         var created: AXObserver?
@@ -285,28 +293,43 @@ final class LiveProofreadController: ObservableObject {
         ProofreadTrace.record("ax-watch", "\(name) status=\(result.rawValue)")
         return result == .success || result == .notificationAlreadyRegistered
     }
+    private var fieldNotifications: [String] {
+        [kAXValueChangedNotification, kAXSelectedTextChangedNotification, kAXUIElementDestroyedNotification, kAXLayoutChangedNotification]
+    }
+
+    private var windowNotifications: [String] { [kAXMovedNotification, kAXResizedNotification, kAXLayoutChangedNotification] }
+
     private func bindField(_ live: ProofreadHost? = nil) {
-        guard let app = NSWorkspace.shared.frontmostApplication, let id = app.bundleIdentifier,
-              ProofreadPreferences.allows(id, in: defaults), let live = live ?? ProofreadHost.focused(app) else {
-            status = "未发现可校对的焦点编辑器，请手动选择正文"; return
+        guard let app = NSWorkspace.shared.frontmostApplication,
+              ProofreadPreferences.allows(ProofreadHost.identity(app), in: defaults) else { return }
+        if !IsSecureEventInputEnabled() { browserAccess.update(for: app) }
+        guard let live = live ?? ProofreadHost.focused(app, onPause: { reportPause($0) }) else {
+            if inputEvent == .paused(.privateField) {
+                status = L10n.text("Live proofreading skips secure, sensitive, search, and address fields.")
+            } else {
+                status = L10n.text("No editable field is available. Select text for a manual check.")
+            }
+            return
         }
         if live.same(as: host) { return }
         clearField()
         observedField = live.field
-        _ = watch(live.field, kAXValueChangedNotification)
-        _ = watch(live.field, kAXSelectedTextChangedNotification)
-        _ = watch(live.field, kAXUIElementDestroyedNotification)
+        fieldNotifications.forEach { _ = watch(live.field, $0) }
+        windowNotifications.forEach { _ = watch(live.window, $0) }
         host = live
+        inputEvent = nil
         seedObservation(in: live)
-        ProofreadTrace.record("baseline", "\(id) captured=\(lastSample != nil)")
-        status = "已观察 \(ProofreadHost.knownApps[id] ?? id) 编辑器"
+        ProofreadTrace.record("baseline", "\(live.scope) captured=\(lastSample != nil)")
+        if lastSample != nil { status = L10n.format("Watching the focused editor in %@.", app.localizedName ?? live.scope) }
+        deferReconciliation(by: ProofreadReconciliation.notificationDelay)
     }
 
     private func seedObservation(in host: ProofreadHost) {
         changes.reset(to: nil)
         lastSample = nil
         let state = host.composition
-        guard state.permitsSampling, let sample = host.textSample() else { return }
+        guard state == .committed, let sample = host.textSample(canRead: { allowed(host) }),
+              host.composition == .committed else { return }
         if changes.observe(sample, composition: state) == .unchanged {
             lastSample = sample
         }
@@ -316,9 +339,12 @@ final class LiveProofreadController: ObservableObject {
         hostInteraction &+= 1
         invalidate(); resetObservation()
         if let observer, let observedField {
-            for name in [kAXValueChangedNotification, kAXSelectedTextChangedNotification, kAXUIElementDestroyedNotification] {
+            for name in fieldNotifications {
                 AXObserverRemoveNotification(observer, observedField, name as CFString)
             }
+        }
+        if let observer, let host {
+            for name in windowNotifications { AXObserverRemoveNotification(observer, host.window, name as CFString) }
         }
         host = nil; observedField = nil
     }
@@ -328,9 +354,7 @@ final class LiveProofreadController: ObservableObject {
         switch event.type {
         case .scrollWheel:
             noteHostInteraction()
-            guard !suggestions.isEmpty || undo != nil else { return }
-            layoutAfter = ProcessInfo.processInfo.systemUptime + 0.09
-            hideMarks(); geometry.removeAll(); summaryButton.orderOut(nil); undoPanel.orderOut(nil); closeCard()
+            deferLayout()
         case .leftMouseDragged:
             noteHostInteraction()
             updateHover()
@@ -348,6 +372,13 @@ final class LiveProofreadController: ObservableObject {
         if confirmation.applying != nil { hostInteraction &+= 1 }
     }
 
+    private func deferLayout() {
+        guard !suggestions.isEmpty || undo != nil || summaryButton.isVisible else { return }
+        layoutAfter = ProcessInfo.processInfo.systemUptime + 0.09
+        hideMarks(); geometry.removeAll(); summaryButton.orderOut(nil); undoPanel.orderOut(nil); closeCard()
+        deferReconciliation(by: 0.09)
+    }
+
     func routeKey(_ event: CGEvent) -> Bool {
         guard event.type == .keyDown, confirmation.applying == nil else { return false }
         if event.getIntegerValueField(.keyboardEventKeycode) == 53, card != nil { closeCard() }
@@ -362,7 +393,7 @@ final class LiveProofreadController: ObservableObject {
             guard let item = suggestion(id), overlay.isVisible, case .inline(id, _) = card else { return false }
             let target = event.getIntegerValueField(.eventTargetUnixProcessID)
             return (target == 0 || target == Int64(item.snapshot.host.app.processIdentifier)) && hoverContainsPointer() &&
-                allowed(item.snapshot.host) &&
+                allowed(item.snapshot.host) && HostShortcutInputSource.current == .layout &&
                 ProofreadConfirmation.supportsTab(in: item.snapshot.host.scope, hasWebArea: item.snapshot.host.page != nil)
         }), let item = suggestion(expected), !copyOnly.contains(item.id) else {
             closeCard()
@@ -403,8 +434,8 @@ final class LiveProofreadController: ObservableObject {
         case .selectionUncertain:
             confirmation.finish()
             invalidate()
-            status = "未写回，请在原应用检查选区"
-            return true
+            status = L10n.text("No correction was sent. Check the selection in the original app.")
+            return false
         case .dispatched(let acknowledged):
             finishConfirmation(item, replacement: prepared, automatic: false, tabAcknowledged: acknowledged)
             return true
@@ -414,10 +445,17 @@ final class LiveProofreadController: ObservableObject {
     private func changed(_ element: AXUIElement, _ name: String) {
         ProofreadTrace.record("ax-event", name)
         if [kAXFocusedUIElementChangedNotification, kAXFocusedWindowChangedNotification, kAXUIElementDestroyedNotification].contains(name) {
-            if name == kAXUIElementDestroyedNotification, let observedField, CFEqual(observedField, element) { clearField() }
-            if let host, let live = ProofreadHost.focused(host.app) { bindField(live) }
-            else if host != nil { hostInteraction &+= 1; suspendObservation() }
-            else { bindField() }
+            if name == kAXUIElementDestroyedNotification, let observedField, CFEqual(observedField, element) {
+                clearField()
+            } else {
+                noteHostInteraction()
+                deferLayout()
+            }
+            deferReconciliation(by: ProofreadReconciliation.notificationDelay)
+            return
+        }
+        if [kAXLayoutChangedNotification, kAXMovedNotification, kAXResizedNotification].contains(name) {
+            if let host, CFEqual(host.window, element) || CFEqual(host.field, element) { deferLayout() }
             return
         }
         guard let host, CFEqual(host.field, element) else { return }
@@ -435,14 +473,8 @@ final class LiveProofreadController: ObservableObject {
         }
         if name == kAXValueChangedNotification {
             changes.reportValueChange()
-            if !suggestions.isEmpty || undo != nil {
-                if !host.composition.permitsSampling { suspendObservation() }
-                else if host.textSample() != lastSample { invalidate() }
-            }
-        } else {
-            if let lastSample, let caret = AXText.range(of: host.field), caret.location == lastSample.cursor, caret.length == 0 { return }
-            invalidate()
         }
+        deferLayout()
         deferReconciliation(by: ProofreadReconciliation.notificationDelay)
     }
 
@@ -470,15 +502,54 @@ final class LiveProofreadController: ObservableObject {
         ProofreadTrace.record("reconcile-start", "\(trigger) deadline-ms=\(deadline.map { $0 * 1000 } ?? 0)")
         reconciliation?.cancel(); reconciliation = nil
         guard let host else { bindField(); return }
-        guard allowed(host) else { ProofreadTrace.record("reconcile", "scope-or-panel-blocked"); invalidate(); return }
-        guard let live = ProofreadHost.focused(host.app) else { suspendObservation(); return }
+        guard allowed(host) else {
+            let reason = ProofreadPreferences.denial(host.scope, in: defaults) ??
+                (IsSecureEventInputEnabled() ? .privateField : SelectionAIPanel.shared.isShowingWritingPanel ? .writingPanel : .focusUnavailable)
+            reportPause(reason)
+            if reason == .privateField { clearField() }
+            else { suspendObservation() }
+            return
+        }
+        guard let live = ProofreadHost.focused(host.app, onPause: { reportPause($0) }, canRead: { allowed(host) }) else {
+            clearField()
+            return
+        }
         guard host.same(as: live) else { bindField(live); return }
         let input = HostShortcutInputSource.current
         let state = host.compositionState(input: input)
-        guard state.permitsSampling, let sample = host.textSample() else {
+        guard state == .committed else {
             suspendObservation()
             ProofreadTrace.record("reconcile", "\(host.scope) suspended ime=\(state)")
-            status = state.permitsSampling ? "无法读取已提交文字，请手动校对选区" : state.rawValue
+            reportPause(state == .composing ? .compositionActive : .compositionUnverifiable)
+            status = L10n.text(state == .composing ? "Waiting for the input method to commit." :
+                "The input method’s composition state is unavailable.")
+            return
+        }
+        let sample = host.textSample(canRead: { allowed(host) })
+        let afterCapture = host.composition
+        guard afterCapture == .committed else {
+            suspendObservation()
+            reportPause(afterCapture == .composing ? .compositionActive : .compositionUnverifiable)
+            status = L10n.text(afterCapture == .composing ? "Waiting for the input method to commit." :
+                "The input method’s composition state is unavailable.")
+            return
+        }
+        guard let sample else {
+            suspendObservation()
+            reportPause(.textUnavailable)
+            status = L10n.text("Committed text is unavailable. Select text for a manual check.")
+            showManualHint(in: host)
+            return
+        }
+        if case .paused(let previous) = inputEvent, previous != .geometryUnavailable,
+           previous != .memoryPressure || !criticalPressure {
+            inputEvent = nil
+            status = L10n.format("Watching the focused editor in %@.", host.app.localizedName ?? host.scope)
+        }
+        if suggestions.isEmpty { summaryButton.orderOut(nil) }
+        guard lastSample != nil else {
+            changes.reset(to: sample)
+            lastSample = sample
             return
         }
         let captured = ProcessInfo.processInfo.systemUptime
@@ -493,17 +564,20 @@ final class LiveProofreadController: ObservableObject {
         case .unchanged: break
         case .provisional:
             suspendObservation()
-            status = "组词状态未核实，请在提交后重试或手动校对选区"
+            reportPause(.compositionUnverifiable)
+            status = L10n.text("The input method’s composition state is unavailable.")
             return
         case .settle:
             deferReconciliation(by: max(0, changes.settlesAt - ProcessInfo.processInfo.systemUptime))
             return
         case .committed(let range):
+            inputEvent = .committed(utf16Length: range.length)
+            ProofreadTrace.record("input-commit", "utf16-length=\(range.length)")
             pendingAnalysis.record(range, in: sample, excluding: changes.untrustedRanges)
         }
         if let request = pendingAnalysis.matching(sample), job == nil {
             if !criticalPressure { check(request, in: host) }
-            else { ProofreadTrace.record("sentences", "\(host.scope) memory-pressure-blocked") }
+            else { reportPause(.memoryPressure) }
         }
         if now >= layoutAfter { refreshLayout() }
     }
@@ -511,6 +585,7 @@ final class LiveProofreadController: ObservableObject {
     private func suspendObservation() {
         changes.suspend()
         if !suggestions.isEmpty || undo != nil || job != nil { invalidate() }
+        summaryButton.orderOut(nil)
     }
 
     private func check(_ request: ProofreadAnalysisRequest, in host: ProofreadHost) {
@@ -635,6 +710,39 @@ final class LiveProofreadController: ObservableObject {
         return [old, arrow, new]
     }
 
+    private func suggestionView(_ item: Suggestion, writable: Bool, tab: Bool = false) -> NSView {
+        let view = NSStackView()
+        view.orientation = .vertical; view.alignment = .leading; view.spacing = 1
+        view.addArrangedSubview(row(difference(item.edit), buttons: actions(item, writable: writable, tab: tab)))
+        let reason: String
+        switch item.edit.source {
+        case "搭配": reason = "A more common word combination in this context."
+        case "保存的自动改法": reason = "Matches a correction you saved for this app."
+        case "Qwen": reason = "Suggested by the on-device second check."
+        default: reason = "The on-device checker found a likely typo in context."
+        }
+        let label = NSTextField(labelWithString: L10n.text(reason))
+        label.textColor = .secondaryLabelColor
+        label.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        let caption = NSStackView(views: [label])
+        caption.edgeInsets = NSEdgeInsets(top: 0, left: 8, bottom: 6, right: 8)
+        view.addArrangedSubview(caption)
+        return view
+    }
+
+    private func showManualHint(in host: ProofreadHost) {
+        guard let edge = summaryAnchor(host.viewport() ?? host.windowViewport) else { return }
+        panel(row([], buttons: [(L10n.text("Check selected text"), { [weak self] in
+            guard let self, self.allowed(host), host.same(as: self.host) else { return }
+            guard let text = ProofreadManual.selection(in: host.app) else {
+                self.status = L10n.text("Select 1–160 characters of ordinary text for a manual check.")
+                return
+            }
+            self.invalidate()
+            SelectionAIPanel.shared.openLocalProofreading(text, scope: host.scope, deep: false)
+        })]), at: edge, in: summaryButton)
+    }
+
     private func hideMarks() { markPanels.forEach { $0.orderOut(nil) } }
 
     private func tracePanel(_ panel: NSPanel, kind: String, scope: String) {
@@ -645,7 +753,7 @@ final class LiveProofreadController: ObservableObject {
     }
 
     private func refreshLayout() {
-        guard let host, !suggestions.isEmpty || undo != nil else { return }
+        guard let host, allowed(host), !suggestions.isEmpty || undo != nil else { return }
         guard ProcessInfo.processInfo.systemUptime >= layoutAfter else {
             ProofreadTrace.record("visibility", "\(host.scope) layout-deferred-during-scroll")
             return
@@ -694,15 +802,17 @@ final class LiveProofreadController: ObservableObject {
                 tracePanel(mark, kind: "underline", scope: host.scope)
             }
         }
-        guard let edge = summaryAnchor(viewport) else {
+        guard let edge = summaryAnchor(viewport ?? host.windowViewport) else {
             ProofreadTrace.record("paint", "\(host.scope) summary-anchor-unavailable")
             summaryButton.orderOut(nil)
             if card == .summary { closeCard() }
-            status = "无法定位，请使用所选文字本地校对"
+            reportPause(.geometryUnavailable)
+            status = L10n.text("The editor location is unavailable. Select text for a manual check.")
             return
         }
-        let label = "校对 \(suggestions.count)"
-        if (summaryButton.contentView?.subviews.first as? NSButton)?.title != label {
+        if inputEvent == .paused(.geometryUnavailable) { inputEvent = nil }
+        let label = L10n.format("Proofreading (%d)", suggestions.count)
+        if (summaryButton.contentView as? NSStackView)?.arrangedSubviews.compactMap({ $0 as? NSButton }).first?.title != label {
             summaryButton.contentView = row([], buttons: [(label, { [weak self] in self?.toggleSummary() })])
         }
         if let view = summaryButton.contentView {
@@ -761,7 +871,10 @@ final class LiveProofreadController: ObservableObject {
         if hoveredAt == NSEvent.mouseLocation { return }
         for item in suggestions {
             if case .marks(let rects) = geometry[item.id], let rect = rects.first(where: markContainsPointer) {
-                guard allowed(item.snapshot.host), item.snapshot.current() else { invalidate(); return }
+                let host = item.snapshot.host
+                guard allowed(host), item.snapshot.current() else { invalidate(); return }
+                guard case .marks(let current) = item.snapshot.geometry(item.edit, visible: host.visibleCharacters, viewport: host.viewport()),
+                      current.contains(rect) else { deferLayout(); return }
                 show(item, at: rect)
                 return
             }
@@ -785,7 +898,7 @@ final class LiveProofreadController: ObservableObject {
 
     private func actions(_ item: Suggestion, writable: Bool, tab: Bool = false) -> [(String, () -> Void)] {
         return [
-            (writable ? (tab ? "接受  Tab" : "接受") : "复制", { [weak self] in
+            (L10n.text(writable ? (tab ? "Apply (Tab)" : "Apply") : "Copy"), { [weak self] in
                 guard let self, self.valid(item) else { self?.invalidate(); return }
                 if writable {
                     if !self.confirm(item) {
@@ -797,8 +910,8 @@ final class LiveProofreadController: ObservableObject {
                     self.copy(item)
                 }
             }),
-            ("暂时忽略", { [weak self] in self?.dismiss(item) }),
-            ("更多", { [weak self] in self?.more(item) })
+            (L10n.text("Ignore once"), { [weak self] in self?.dismiss(item) }),
+            (L10n.text("More options"), { [weak self] in self?.more(item) })
         ]
     }
 
@@ -807,9 +920,15 @@ final class LiveProofreadController: ObservableObject {
         let prepared = writableReplacement(item)
         // Browser selection can settle after Tab has already been delivered.
         // Notes identity also needs an Apple event outside the key tap.
-        let tab = prepared != nil && ProofreadConfirmation.supportsTab(in: item.snapshot.host.scope,
-                                                                      hasWebArea: item.snapshot.host.page != nil)
-        let view = row(difference(item.edit), buttons: actions(item, writable: prepared != nil, tab: tab))
+        #if NC_APP
+        let tapAvailable = KeywordListener.shared.isRunning
+        #else
+        let tapAvailable = false
+        #endif
+        let tab = prepared != nil && tapAvailable && HostShortcutInputSource.current == .layout &&
+            item.snapshot.host.composition == .committed &&
+            ProofreadConfirmation.supportsTab(in: item.snapshot.host.scope, hasWebArea: item.snapshot.host.page != nil)
+        let view = suggestionView(item, writable: prepared != nil, tab: tab)
         panel(view, at: SelectionAIPanel.screenRect(for: rect), in: overlay)
         guard overlay.isVisible else { return }
         card = .inline(item.id, rect)
@@ -822,12 +941,13 @@ final class LiveProofreadController: ObservableObject {
     }
 
     private func showSummary() {
-        guard let first = suggestions.first, valid(first), let edge = summaryAnchor(first.snapshot.host.viewport()) else { invalidate(); return }
+        guard let first = suggestions.first, valid(first),
+              let edge = summaryAnchor(first.snapshot.host.viewport() ?? first.snapshot.host.windowViewport) else { invalidate(); return }
         closeCard()
         let list = NSStackView()
         list.orientation = .vertical; list.alignment = .leading; list.spacing = 1
         for item in suggestions {
-            list.addArrangedSubview(row(difference(item.edit), buttons: actions(item, writable: writableReplacement(item) != nil)))
+            list.addArrangedSubview(suggestionView(item, writable: writableReplacement(item) != nil))
         }
         panel(list, at: summaryCardAnchor(edge), in: overlay)
         if overlay.isVisible { card = .summary }
@@ -850,18 +970,18 @@ final class LiveProofreadController: ObservableObject {
     }
 
     private func more(_ item: Suggestion) {
-        guard valid(item), let edge = summaryAnchor(item.snapshot.host.viewport()) else { invalidate(); return }
+        guard valid(item), let edge = summaryAnchor(item.snapshot.host.viewport() ?? item.snapshot.host.windowViewport) else { invalidate(); return }
         closeCard()
         let phrase = item.edit.phrase(in: item.snapshot.sentence.text)
         let view = row([], buttons: [
-            ("复制修正句", { [weak self] in self?.copy(item) }),
-            ("这是误报", { [weak self] in
+            (L10n.text("Copy corrected sentence"), { [weak self] in self?.copy(item) }),
+            (L10n.text("Report false alarm"), { [weak self] in
                 guard let self, self.valid(item) else { return }
                 self.feedback(.falseAlarm, item.id, item.edit, item.snapshot); self.dismiss(item)
             }),
-            ("保留「\(phrase)」", { [weak self] in self?.save(item, phrase, nil) }),
-            ("此应用自动改「\(phrase)」", { [weak self] in self?.save(item, phrase, item.edit) }),
-            ("本地再检查", { [weak self] in
+            (L10n.format("Protect “%@” in this app", item.edit.old), { [weak self] in self?.save(item, item.edit.old, nil) }),
+            (L10n.format("Auto-correct “%@” in this app", phrase), { [weak self] in self?.save(item, phrase, item.edit) }),
+            (L10n.text("Check again locally"), { [weak self] in
                 guard let self, self.valid(item) else { return }
                 self.invalidate()
                 SelectionAIPanel.shared.openLocalProofreading(item.snapshot.sentence.text, scope: item.snapshot.host.scope, deep: true)
@@ -905,6 +1025,7 @@ final class LiveProofreadController: ObservableObject {
         pendingAnalysis.clear()
         job?.cancel(); job = nil
         let previous = suggestions
+        let previousUndo = undoHistory
         closeCard(); hideMarks(); summaryButton.orderOut(nil); undoPanel.orderOut(nil)
         let token = revision
         let interaction = hostInteraction
@@ -914,14 +1035,11 @@ final class LiveProofreadController: ObservableObject {
             let snapshot = item.snapshot
             let outcome: ProofreadSnapshot.Outcome
             if let tabAcknowledged {
-                if tabAcknowledged {
-                    outcome = await snapshot.verifyWrite(item.edit, prepared: replacement) {
-                        self.hostInteraction == interaction && self.current(token, snapshot.host) &&
-                            snapshot.host.same(as: ProofreadHost.focused(snapshot.host.app)) &&
-                            snapshot.host.composition.permitsSampling
-                    }
-                } else {
-                    outcome = .uncertain
+                ProofreadTrace.record("write", "tab-acknowledged=\(tabAcknowledged)")
+                outcome = await snapshot.verifyWrite(item.edit, prepared: replacement) {
+                    self.hostInteraction == interaction && self.current(token, snapshot.host) &&
+                        snapshot.host.same(as: ProofreadHost.focused(snapshot.host.app)) &&
+                        snapshot.host.composition == .committed
                 }
             } else {
                 outcome = await snapshot.apply(item.edit, prepared: replacement,
@@ -933,24 +1051,25 @@ final class LiveProofreadController: ObservableObject {
             let sameRevision = revision == token
             switch outcome {
             case .notWritten:
-                status = "未写回，可复制修正句"
+                status = L10n.text("No correction was sent. You can copy the corrected sentence.")
                 if sameRevision {
                     if item.snapshot.current() { copyOnly.insert(item.id); refreshLayout() }
                     else { invalidate() }
                 }
             case .uncertain:
                 if sameRevision { invalidate() }
-                status = "写回未确认，请在原应用检查"
+                status = L10n.text("The correction could not be verified. Check the original app.")
                 if sameRevision, item.snapshot.host.same(as: ProofreadHost.focused(item.snapshot.host.app)) {
                     seedObservation(in: item.snapshot.host)
                 }
             case .verified(let after):
                 if sameRevision { invalidate() }
-                status = "写回已核验"
+                status = L10n.text("Correction verified.")
                 if !automatic { feedback(.accepted, item.id, item.edit, item.snapshot) }
                 guard sameRevision else { return }
                 lastSample = after.sample; changes.adoptVerifiedWrite(after.sample)
-                undo = (item, after, automatic)
+                if previousUndo.last?.after.sample == snapshot.sample { undoHistory = Array(previousUndo.suffix(4)) }
+                undoHistory.append((item, after, automatic))
                 suggestions = previous.compactMap { option in
                     guard option.id != item.id,
                           let revised = option.snapshot.sentence.rebasing(option.edit, after: item.edit,
@@ -977,15 +1096,15 @@ final class LiveProofreadController: ObservableObject {
         let anchor: CGRect
         if case .marks(let rects) = after.geometry(edit, visible: visible, viewport: viewport), let rect = rects.first {
             anchor = SelectionAIPanel.screenRect(for: rect)
-        } else if let edge = summaryAnchor(viewport) {
+        } else if let edge = summaryAnchor(viewport ?? after.host.windowViewport) {
             anchor = edge
         } else {
             undoPanel.orderOut(nil)
             return
         }
         let view = undoPanel.isVisible ? undoPanel.contentView : nil
-        panel(view ?? row([NSTextField(labelWithString: "已改为「\(item.edit.new)」")], buttons: [
-            ("撤销本次", { [weak self] in self?.reverse(edit) })
+        panel(view ?? row([NSTextField(labelWithString: L10n.format("Changed to “%@”", item.edit.new))], buttons: [
+            (L10n.text("Undo correction"), { [weak self] in self?.reverse(edit) })
         ]), at: anchor, in: undoPanel)
     }
 
@@ -996,16 +1115,24 @@ final class LiveProofreadController: ObservableObject {
         watchSelectionBeforeDispatch(replacement, caret: undo.after.sample.cursor)
         closeCard()
         Task {
-            defer { confirmation.finish(); prewriteSelection = nil; if revision == token { invalidate() } }
+            defer { confirmation.finish(); prewriteSelection = nil }
+            let previousUndo = undoHistory.dropLast()
             switch await undo.after.apply(edit, prepared: replacement, ownsOperation: { self.hostInteraction == interaction },
                                           beginDispatch: { self.prewriteSelection = nil },
                                           valid: { self.current(token, undo.after.host) }) {
             case .verified(let restored):
+                guard revision == token else { return }
+                invalidate()
                 lastSample = restored.sample; changes.adoptVerifiedWrite(restored.sample)
                 if !undo.automatic { feedback(.undone, undo.item.id, undo.item.edit, undo.item.snapshot) }
-                status = "已核验撤销"
-            case .notWritten: status = "无法安全撤销，请在原应用检查"
-            case .uncertain: status = "撤销结果未确认"
+                status = L10n.text("Undo verified.")
+                if previousUndo.last?.after.sample == restored.sample { undoHistory = Array(previousUndo); refreshLayout() }
+            case .notWritten:
+                if revision == token { invalidate() }
+                status = L10n.text("Undo could not be applied safely. Check the original app.")
+            case .uncertain:
+                if revision == token { invalidate() }
+                status = L10n.text("Undo could not be verified. Check the original app.")
             }
         }
     }

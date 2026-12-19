@@ -4,13 +4,28 @@ import Carbon
 @MainActor
 enum ProofreadManual {
     static func selection(in app: NSRunningApplication) -> String? {
-        guard AXIsProcessTrusted(), !IsSecureEventInputEnabled(), let id = app.bundleIdentifier,
-              SelectionScope.passesAppList(id), NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else { return nil }
-        let ax = AXUIElementCreateApplication(app.processIdentifier)
-        guard let field = InputFieldBridge.focusedElement(in: app, application: ax), !AXText.isProtected(field) else { return nil }
-        if ["com.apple.Safari", "com.google.Chrome"].contains(id) && ExplainCapture.webArea(of: field) == nil { return nil }
-        if let range = AXText.range(of: field), !(1...640).contains(range.length) { return nil }
-        guard let text = AXText.attribute(field, kAXSelectedTextAttribute) as? String, (1...160).contains(text.count) else { return nil }
+        guard SelectionScope.passesAppList(ProofreadHost.identity(app)),
+              let host = ProofreadHost.focused(app, forManualSelection: true),
+              host.composition == .committed, !IsSecureEventInputEnabled() else { return nil }
+        let text: String
+        if let range = host.selectedRange {
+            guard (1...640).contains(range.length),
+                  let selected = AXText.attribute(host.field, kAXSelectedTextAttribute) as? String,
+                  selected.utf16.count == range.length, host.selectedRange == range else { return nil }
+            text = selected
+        } else {
+            guard let raw = AXText.attribute(host.field, "AXSelectedTextMarkerRange"),
+                  CFGetTypeID(raw) == AXTextMarkerRangeGetTypeID(),
+                  let length = (AXText.parameter(host.field, "AXLengthForTextMarkerRange", raw) as? NSNumber)?.intValue,
+                  (1...640).contains(length),
+                  let selected = AXText.parameter(host.field, "AXStringForTextMarkerRange", raw) as? String,
+                  selected.utf16.count == length,
+                  let after = AXText.attribute(host.field, "AXSelectedTextMarkerRange"), CFEqual(after, raw) else { return nil }
+            text = selected
+        }
+        guard (1...160).contains(text.count),
+              host.same(as: ProofreadHost.focused(app, forManualSelection: true)),
+              host.composition == .committed else { return nil }
         return text
     }
 
@@ -39,7 +54,9 @@ struct ProofreadSettingsView: View {
     @ObservedObject private var live = LiveProofreadController.shared
     @AppStorage(ProofreadPreferences.enabled) private var enabled = false
     @AppStorage(ProofreadPreferences.review) private var review = false
+    @State private var liveScope = ProofreadPreferences.scope()
     @State private var hosts = ProofreadPreferences.apps()
+    @State private var newHost = ""
     @State private var expanded = false
     @State private var clearAlert = false
     @State private var terms: [ProofreadFeedbackStore.Term] = []
@@ -58,16 +75,34 @@ struct ProofreadSettingsView: View {
             Text(L10n.text("Checks committed Chinese text on this Mac. Suggestions can be incorrect or missing. For a manual check, select text and choose Proofread Selected Text Locally (Preview) from the status menu."))
                 .font(.caption).foregroundStyle(.secondary)
             if enabled {
-                Text(L10n.text("Hover over an underline to review the suggestion. In TextEdit, press Tab to apply it only if the card shows Tab. In Chrome and Safari, click Apply (接受) when offered. Tab still moves focus as usual in those browsers. Use the proofreading button beside the editor to see all suggestions."))
+                Text(L10n.text("Hover over a red underline for the suggestion and its reason. Apply by clicking, or press Tab when the card offers it. Use the proofreading button beside the editor to see all suggestions."))
                     .font(.caption).foregroundStyle(.secondary)
-                Text(L10n.text("Apps for Live Proofreading")).font(.headline)
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), alignment: .leading)], alignment: .leading) {
-                    ForEach(ProofreadHost.knownApps.keys.sorted(), id: \.self) { id in
-                        Toggle(ProofreadHost.knownApps[id] ?? id, isOn: Binding(get: { hosts.contains(id) }, set: { on in
-                            hosts.removeAll { $0 == id }
-                            if on { hosts.append(id) }
+                Picker(L10n.text("Apps for Live Proofreading"), selection: $liveScope) {
+                    Text(L10n.text("All eligible apps")).tag(ProofreadPreferences.Scope.global)
+                    Text(L10n.text("Selected apps")).tag(ProofreadPreferences.Scope.selected)
+                }
+                .onChange(of: liveScope) { UserDefaults.standard.set($0.rawValue, forKey: ProofreadPreferences.scopeKey) }
+                Text(L10n.text("Pause and app privacy exclusions still apply. Secure, sensitive, search, and address fields are skipped."))
+                    .font(.caption).foregroundStyle(.secondary)
+                if liveScope == .selected {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), alignment: .leading)], alignment: .leading) {
+                        ForEach(appIDs, id: \.self) { id in
+                            Toggle(appName(id), isOn: Binding(get: { hosts.contains(id) }, set: { on in
+                                hosts.removeAll { $0 == id }
+                                if on { hosts.append(id) }
+                                UserDefaults.standard.set(hosts, forKey: ProofreadPreferences.hosts)
+                            }))
+                        }
+                    }
+                    HStack {
+                        TextField(L10n.text("App bundle identifier"), text: $newHost)
+                        Button(L10n.text("Add app")) {
+                            let id = newHost.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !id.isEmpty, !hosts.contains(id) else { return }
+                            hosts.append(id)
                             UserDefaults.standard.set(hosts, forKey: ProofreadPreferences.hosts)
-                        }))
+                            newHost = ""
+                        }.disabled(newHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
                 Toggle(L10n.text("Review with a Verified Local Qwen3.5 9B Model"), isOn: $review)
@@ -78,7 +113,7 @@ struct ProofreadSettingsView: View {
                 VStack(alignment: .leading, spacing: 7) {
                     Picker("应用范围", selection: $scope) {
                         Text("全部应用").tag("*")
-                        ForEach(ProofreadHost.knownApps.keys.sorted(), id: \.self) { id in Text(ProofreadHost.knownApps[id] ?? id).tag(id) }
+                        ForEach(appIDs, id: \.self) { id in Text(appName(id)).tag(id) }
                     }
                     HStack {
                         TextField("保留的词或搭配", text: $word)
@@ -86,7 +121,7 @@ struct ProofreadSettingsView: View {
                     }
                     ForEach(terms) { t in
                         HStack {
-                            Text("\(ProofreadHost.knownApps[t.scope] ?? t.scope) · \(t.phrase)" + (t.kind == "auto" ? " → \(t.new)" : "（保护）"))
+                            Text("\(appName(t.scope)) · \(t.phrase)" + (t.kind == "auto" ? " → \(t.new)" : "（保护）"))
                             Spacer(); Button("删除") { perform { try store?.removeTerm(t.id) } }
                         }
                     }
@@ -123,6 +158,14 @@ struct ProofreadSettingsView: View {
             Button("清空", role: .destructive) { perform { try store?.clear() } }
         }
     }
+    private var appIDs: [String] {
+        Set(ProofreadHost.knownApps.keys).union(hosts).union(terms.map(\.scope).filter { $0 != "*" }).sorted()
+    }
+
+    private func appName(_ id: String) -> String {
+        ProofreadHost.knownApps[id].map(L10n.text) ?? id
+    }
+
     private func refresh() {
         do {
             terms = try store?.terms() ?? []

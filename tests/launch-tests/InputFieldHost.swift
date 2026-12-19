@@ -131,6 +131,17 @@ final class InputFieldHostApp {
             composing.setMarkedText("拼音", selectedRange: NSRange(location: 2, length: 0),
                                     replacementRange: composing.selectedRange())
             shortcutKeys = ""
+        case "proofreadDraft":
+            composing.unmarkText()
+            composing.string = "准备安排。"
+            select(in: composing, range: NSRange(location: composing.string.utf16.count, length: 0))
+        case "proofreadMarked":
+            composing.setMarkedText("以经", selectedRange: NSRange(location: 2, length: 0),
+                                    replacementRange: composing.selectedRange())
+        case "proofreadCommit":
+            composing.unmarkText()
+            let range = NSRange(location: composing.string.utf16.count, length: 0)
+            composing.insertText("完成。\n请确认审批留成。", replacementRange: range)
         case "translateDraft":
             first.stringValue = "草稿：这是什么？"
             select(in: first, range: (first.stringValue as NSString).range(of: "这是什么？"))
@@ -218,7 +229,8 @@ final class InputFieldHostApp {
     func writeState(_ command: String, webValue: String = "", edits: Int = 0, bold: String? = nil) {
         var state = ["command": command, "first": first.currentEditor()?.string ?? first.stringValue, "second": second.stringValue,
                      "multiline": multiline.string, "readonly": readonly.string, "edits": String(edits),
-                     "shortcutKeys": shortcutKeys, "hasMarkedText": String(composing.hasMarkedText())]
+                     "shortcutKeys": shortcutKeys, "hasMarkedText": String(composing.hasMarkedText()),
+                     "proofreadDraft": composing.string]
         state["bold"] = bold
         if let webField { state[webField] = webValue }
         if let data = try? JSONEncoder().encode(state) { try? data.write(to: report, options: .atomic) }

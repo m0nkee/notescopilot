@@ -32,7 +32,7 @@ if [ "$#" -gt 0 ]; then SUITES=("$@"); fi
 for suite in "${SUITES[@]}"; do
   case "$suite" in
     proofread-inline-tests)
-      run_suite "$suite" tests/proofread-inline-tests/main.swift src/ProofreadInline.swift src/ProofreadSentence.swift src/ProofreadEngine.swift src/ProofreadContext.swift ;;
+      run_suite "$suite" tests/proofread-inline-tests/main.swift src/ProofreadInline.swift src/ProofreadInputPolicy.swift src/ProofreadSentence.swift src/ProofreadEngine.swift src/ProofreadContext.swift ;;
     proofread-tests)
       run_suite "$suite" tests/proofread-tests/main.swift src/ProofreadEngine.swift src/ProofreadContext.swift src/ProofreadFeedback.swift ;;
     update-tests)

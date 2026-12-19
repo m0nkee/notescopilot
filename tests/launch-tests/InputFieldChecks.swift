@@ -662,5 +662,34 @@ extension LaunchTests {
               && panel.explainPreview.fields == wireReferences.last && !panel.canWrite,
               "same-word replacement tab drops both source passages at regeneration and disables A/R")
         panel.hide()
+
+        try await send("proofreadDraft")
+        guard let editable = ProofreadHost.focused(host), let before = editable.textSample() else {
+            check(false, "live proofreading binds an AppKit editor outside the legacy app list")
+            return
+        }
+        check(before.text == "准备安排。" && editable.composition == .committed,
+              "live proofreading reads the bound AppKit editor in UTF-16")
+        try await send("proofreadMarked")
+        check(state()["hasMarkedText"] == "true" && editable.composition == .composing,
+              "an actual NSTextInputClient marked Han range blocks automatic inference")
+        try await send("proofreadCommit")
+        guard let after = editable.textSample(), editable.composition == .committed else {
+            check(false, "live proofreading can read the committed multiline edit")
+            return
+        }
+        var textChanges = ProofreadTextChanges()
+        textChanges.reset(to: before)
+        let settled = textChanges.observe(after) == .settle
+        if case .committed(let range) = textChanges.observe(after) {
+            check(settled && ProofreadSentence.changed(in: after, range: range).map(\.text) == ["以经完成。", "请确认审批留成。"],
+                  "a synthetic non-key AppKit commit schedules just the affected lines")
+        } else {
+            check(false, "non-key AppKit edit settles as one commit")
+        }
+        try await send("password")
+        var pause: ProofreadInputPause?
+        check(ProofreadHost.focused(host, onPause: { pause = $0 }) == nil && pause == .privateField,
+              "the live host binding rejects password fields before capture")
     }
 }

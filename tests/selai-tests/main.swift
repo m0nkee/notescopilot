@@ -348,8 +348,22 @@ do {
     check(!ProofreadPreferences.allows("com.apple.Notes", in: s), "Live proofreading starts disabled")
     s.set(true, forKey: ProofreadPreferences.enabled)
     check(ProofreadPreferences.allows("com.apple.TextEdit", in: s), "Native text editor is available when enabled")
+    let other = "local.proofread.unknown-editor"
+    check(ProofreadPreferences.scope(s) == .global && ProofreadPreferences.allows(other, in: s),
+          "Absent a saved legacy limit, enabling live proofreading admits an unknown app")
+    s.set(["com.apple.Notes", "com.apple.TextEdit"], forKey: ProofreadPreferences.hosts)
+    check(ProofreadPreferences.scope(s) == .selected && !ProofreadPreferences.allows(other, in: s),
+          "A persisted legacy list is explicit even when it matches the old built-in list")
+    s.set([String](), forKey: ProofreadPreferences.hosts)
+    check(!ProofreadPreferences.allows("com.apple.TextEdit", in: s), "An explicitly empty legacy list remains empty")
+    s.set(ProofreadPreferences.Scope.global.rawValue, forKey: ProofreadPreferences.scopeKey)
+    s.set([other], forKey: SelectionScope.privacyAppsKey)
+    check(ProofreadPreferences.denial(other, in: s) == .privacyExcluded, "Global scope respects the privacy blocklist")
+    s.set(SelectionScope.PrivacyMode.allowlist.rawValue, forKey: SelectionScope.PrivacyMode.defaultsKey)
+    check(ProofreadPreferences.allows(other, in: s) && !ProofreadPreferences.allows("com.apple.TextEdit", in: s),
+          "Global scope also respects the privacy allowlist")
     s.set(true, forKey: SelectionScope.pausedKey)
-    check(!ProofreadPreferences.allows("com.apple.TextEdit", in: s), "Existing pause invalidates live proofreading permission")
+    check(ProofreadPreferences.denial(other, in: s) == .paused, "Existing pause invalidates live proofreading permission")
 }
 
 print("")

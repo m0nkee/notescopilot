@@ -15,12 +15,36 @@ struct ProofreadTextSample: Equatable {
     let length: Int
     let offset: Int
     let text: String
+    let selectionLength: Int?
 
     var end: Int { offset + text.utf16.count }
+    var isComplete: Bool { offset == 0 && end == length }
+    var hasCaret: Bool { selectionLength == 0 }
+
+    init(cursor: Int, length: Int, offset: Int, text: String, selectionLength: Int? = 0) {
+        self.cursor = cursor; self.length = length; self.offset = offset; self.text = text
+        self.selectionLength = selectionLength
+    }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.cursor == rhs.cursor && lhs.length == rhs.length && lhs.offset == rhs.offset &&
+        lhs.cursor == rhs.cursor && lhs.selectionLength == rhs.selectionLength &&
+            lhs.length == rhs.length && lhs.offset == rhs.offset &&
             lhs.text.utf16.elementsEqual(rhs.text.utf16)
+    }
+
+    static let wholeFieldLimit = 2_048
+
+    static func captureRange(length: Int, selection: NSRange?) -> NSRange? {
+        guard length >= 0, length < Int.max - wholeFieldLimit else { return nil }
+        if let selection {
+            guard selection.location >= 0, selection.location <= length, selection.length >= 0,
+                  selection.length <= length - selection.location else { return nil }
+        }
+        if length <= wholeFieldLimit { return NSRange(location: 0, length: length) }
+        guard let selection else { return nil }
+        let start = max(0, selection.location - 640)
+        let end = min(length, selection.location + 160)
+        return NSRange(location: start, length: end - start)
     }
 
     private func text(in span: NSRange) -> String? {
@@ -54,9 +78,7 @@ struct ProofreadTextSample: Equatable {
         let endOfOverlap = min(end, previous.end)
         // Moving the caret can move the sampling window without editing it.
         if length == previous.length {
-            guard start < endOfOverlap else {
-                return reported ? NSRange(location: offset, length: new.count) : nil
-            }
+            guard start < endOfOverlap else { return nil }
             guard (start..<endOfOverlap).contains(where: { new[$0 - offset] != old[$0 - previous.offset] }) else { return nil }
         }
         var left = min(start, end)
@@ -68,6 +90,8 @@ struct ProofreadTextSample: Equatable {
         // Nonoverlapping windows are expected after a large paste. Prefer the
         // bounded inserted span ending at the new caret over untouched context.
         if start >= endOfOverlap || (delta > 0 && right - left < delta) {
+            guard delta > 0, hasCaret, let previousSelection = previous.selectionLength,
+                  cursor == previous.cursor + previousSelection + delta else { return nil }
             let insertionEnd = min(end, max(offset, cursor))
             return NSRange(location: max(offset, insertionEnd - max(delta, 0)), length: min(insertionEnd - offset, max(delta, 0)))
         }
@@ -173,21 +197,73 @@ extension ProofreadTextSample {
 
 struct ProofreadAnalysisRequest: Equatable {
     let sample: ProofreadTextSample
-    let range: NSRange
+    let ranges: [NSRange]
     let excluded: [NSRange]
 
-    var sentences: [ProofreadSentence] { ProofreadSentence.changed(in: sample, range: range, excluding: excluded) }
+    init(sample: ProofreadTextSample, range: NSRange, excluded: [NSRange]) {
+        self.init(sample: sample, ranges: [range], excluded: excluded)
+    }
+
+    init(sample: ProofreadTextSample, ranges: [NSRange], excluded: [NSRange]) {
+        self.sample = sample; self.ranges = ranges; self.excluded = excluded
+    }
+
+    var range: NSRange { ranges.dropFirst().reduce(ranges[0], NSUnionRange) }
+
+    var sentences: [ProofreadSentence] {
+        var offsets = Set<Int>()
+        return ranges.flatMap { ProofreadSentence.changed(in: sample, range: $0, excluding: excluded) }
+            .filter { offsets.insert($0.offset).inserted }
+    }
 }
 
 struct ProofreadPendingAnalysis {
     private var request: ProofreadAnalysisRequest?
 
     mutating func record(_ range: NSRange, in sample: ProofreadTextSample, excluding ranges: [NSRange] = []) {
-        request = ProofreadAnalysisRequest(sample: sample, range: range, excluded: ranges)
+        var combined = [range]
+        if let prior = request {
+            let delta = sample.length - prior.sample.length
+            let oldLength = range.length - delta
+            if oldLength >= 0, range.location < Int.max - oldLength {
+                let oldEnd = range.location + oldLength
+                for affected in prior.ranges {
+                    let updated: NSRange
+                    if NSMaxRange(affected) <= range.location { updated = affected }
+                    else if affected.location >= oldEnd {
+                        updated = NSRange(location: affected.location + delta, length: affected.length)
+                    } else {
+                        // The incoming edit already covers the overlapping part.
+                        let start = min(affected.location, range.location)
+                        let end = max(NSMaxRange(affected) + delta, NSMaxRange(range))
+                        updated = NSRange(location: start, length: end - start)
+                    }
+                    guard updated.location >= sample.offset, NSMaxRange(updated) <= sample.end else { continue }
+                    if !combined.contains(updated) { combined.append(updated) }
+                }
+            }
+        }
+        // Coalesce intersecting ranges. Keep disjoint ranges disjoint so
+        // unrelated paragraphs never enter inference because of a union.
+        var merged: [NSRange] = []
+        for affected in combined.sorted(by: { $0.location < $1.location }) {
+            if let last = merged.last, affected.location <= NSMaxRange(last) {
+                merged[merged.count - 1] = NSUnionRange(last, affected)
+            } else {
+                merged.append(affected)
+            }
+        }
+        request = ProofreadAnalysisRequest(sample: sample, ranges: merged, excluded: ranges)
     }
 
     mutating func matching(_ sample: ProofreadTextSample) -> ProofreadAnalysisRequest? {
-        if request?.sample != sample { request = nil }
+        if let prior = request, prior.sample != sample {
+            if prior.sample.isComplete, sample.isComplete, prior.sample.text.utf16.elementsEqual(sample.text.utf16) {
+                request = ProofreadAnalysisRequest(sample: sample, ranges: prior.ranges, excluded: prior.excluded)
+            } else {
+                request = nil
+            }
+        }
         return request
     }
 
