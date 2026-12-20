@@ -109,6 +109,10 @@ function connect(tabId, page, port) {
         port.postMessage({type: reply.type, id: leaseId, granted: page.leaseGranted});
         return;
       }
+      if (reply?.type === 'model-invalidated' && leaseId === page.lease) {
+        port.postMessage({type: reply.type, id: leaseId});
+        return;
+      }
       if (!pending || reply?.id !== pending.id) return;
       if (pending.lease === page.lease && page.tabActive && page.leaseGranted) port.postMessage(reply);
       finishRequest();
@@ -144,6 +148,8 @@ function connect(tabId, page, port) {
       page.lease = undefined;
       page.leaseGranted = false;
       if (message.type === 'ownership-revoke') page.lastLease = undefined;
+      clearTimeout(timer);
+      pending = undefined;
       queued = undefined;
       return;
     }

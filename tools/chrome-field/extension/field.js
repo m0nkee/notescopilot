@@ -697,6 +697,13 @@
         return;
       }
       if (message?.type === 'ownership-held') { ownershipReply(message); return; }
+      if (message?.type === 'model-invalidated') {
+        if (ownership?.id === message.id) {
+          ready = undefined;
+          hideMarker();
+        }
+        return;
+      }
       if (message?.type?.startsWith('desktop-')) { desktopMessage(message); return; }
       if (message?.id !== snapshot?.id || !matches(snapshot) || !editIsValid(message.edit, snapshot.text)) return;
       ready = {source: snapshot, edit: message.edit};

@@ -194,6 +194,10 @@ enum ChromeFieldResidentClient {
                         return
                     }
                     _ = fcntl(fd, F_SETFL, 0)
+                    var sendTimeout = timeval(tv_sec: 3, tv_usec: 0)
+                    var recvTimeout = timeval(tv_sec: 11, tv_usec: 0)
+                    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, socklen_t(MemoryLayout.size(ofValue: sendTimeout)))
+                    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &recvTimeout, socklen_t(MemoryLayout.size(ofValue: recvTimeout)))
                     // No request bytes have been sent. A different app build cannot
                     // receive the text, and the original per-host engine can still serve it.
                     guard let peer = ChromeFieldResidentPeer(), peer.verifiedPID(fd) != nil else {
@@ -214,12 +218,13 @@ final class ChromeFieldResidentService {
         struct State: Equatable {
             var generation = UUID()
             var awake = true
-            var normalPressure = true
+            var pressure = LocalProofreader.Pressure.normal
             var renewedAfter: TimeInterval = 0
         }
 
         private let lock = NSLock()
         private var value = State()
+        private var pressureSequence = 0
 
         func snapshot() -> State { lock.withLock { value } }
 
@@ -231,10 +236,14 @@ final class ChromeFieldResidentService {
             }
         }
 
-        func setNormalPressure(_ normal: Bool) {
+        func setPressure(_ pressure: LocalProofreader.Pressure) -> Int {
             lock.withLock {
-                value.generation = UUID()
-                value.normalPressure = normal
+                pressureSequence += 1
+                if value.pressure != pressure {
+                    value.generation = UUID()
+                    value.pressure = pressure
+                }
+                return pressureSequence
             }
         }
 
@@ -287,6 +296,7 @@ final class ChromeFieldResidentService {
     private var observers: [NSObjectProtocol] = []
     private var lastFeedback: ChromeFieldFeedbackRevision?
     private var feedbackGeneration = UUID()
+    private var pressureUpdate: Task<Void, Never>?
     private let pressureSource = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical], queue: .main)
 
     static func startIfConfigured() -> ChromeFieldResidentService? {
@@ -323,21 +333,30 @@ final class ChromeFieldResidentService {
         observers.append(workspaceEvents.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
             object: nil, queue: .main) { [fence] _ in fence.invalidate() })
         let memory = pressureSource
-        memory.setEventHandler { [fence, engine] in
-            Self.applyPressure(memory.data, fence: fence, engine: engine)
+        memory.setEventHandler { [weak self] in
+            self?.applyPressure(memory.data)
         }
         memory.resume()
     }
 
-    private nonisolated static func applyPressure(_ pressure: DispatchSource.MemoryPressureEvent,
-                                                   fence: RuntimeFence, engine: LocalProofreader) {
-        fence.setNormalPressure(!pressure.contains(.critical) && !pressure.contains(.warning))
-        if pressure.contains(.critical) { Task { await engine.unload(reason: "chrome-resident-pressure") } }
+    @discardableResult
+    private func applyPressure(_ pressure: DispatchSource.MemoryPressureEvent) -> Task<Void, Never> {
+        let mode: LocalProofreader.Pressure = pressure.contains(.critical) ? .critical :
+            pressure.contains(.warning) ? .warning : .normal
+        let sequence = fence.setPressure(mode)
+        let previous = pressureUpdate
+        let task = Task { [engine] in
+            await previous?.value
+            if mode == .critical { await engine.unload(reason: "chrome-resident-pressure") }
+            await engine.setPressure(mode, sequence: sequence)
+        }
+        pressureUpdate = task
+        return task
     }
 
     #if NC_APP_TEST
-    func fixturePressure(_ pressure: DispatchSource.MemoryPressureEvent) {
-        Self.applyPressure(pressure, fence: fence, engine: engine)
+    func fixturePressure(_ pressure: DispatchSource.MemoryPressureEvent) async {
+        await applyPressure(pressure).value
     }
     #endif
 
@@ -394,7 +413,7 @@ final class ChromeFieldResidentService {
         let fence = self.fence
         let state = fence.snapshot()
         let authorized: @Sendable () -> Bool = {
-            state.awake && state.normalPressure && state == fence.snapshot() && connection.isOpen() &&
+            state.awake && state.pressure != .critical && state == fence.snapshot() && connection.isOpen() &&
                 authorizes(request.authorization) && owner.current(request.lease, renewedAfter: state.renewedAfter) &&
                 !IsSecureEventInputEnabled() && !SelectionScope.isPaused() && SelectionScope.passesAppList("com.google.Chrome")
         }

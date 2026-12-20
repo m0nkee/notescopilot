@@ -90,7 +90,7 @@ enum ChromeFieldNativeHost {
         let done = DispatchSemaphore(value: 0)
         Task.detached {
             defer { done.signal() }
-            do { try await serve(engine, channel: channel, first: first, ownership: ownership,
+            do { try await serve(engine, directory: directory, channel: channel, first: first, ownership: ownership,
                                  authorization: authorization, socket: socket, stillRegistered: stillRegistered) }
             catch { ProofreadTrace.record("chrome-field-host", "transport-closed") }
         }
@@ -98,23 +98,128 @@ enum ChromeFieldNativeHost {
         return 0
     }
 
-    private static func serve(_ engine: LocalProofreader, channel: ChromeFieldChannel, first: Data,
+    private final class ModelDirectoryWatcher: @unchecked Sendable {
+        private let directory: URL
+        private let onInvalidate: @Sendable () -> Void
+        private let lock = NSLock()
+        private var source: DispatchSourceFileSystemObject?
+        private var lastDirectoryStamp: ProofreadModelFile.Stamp?
+        private var lastManifestStamp: ProofreadModelFile.Stamp?
+        private var stopped = false
+
+        init(directory: URL, onInvalidate: @escaping @Sendable () -> Void) {
+            self.directory = directory.standardizedFileURL
+            self.onInvalidate = onInvalidate
+            lock.withLock {
+                (lastDirectoryStamp, lastManifestStamp) = Self.sample(self.directory)
+                armLocked()
+            }
+        }
+
+        private static func sample(_ directory: URL) -> (ProofreadModelFile.Stamp?, ProofreadModelFile.Stamp?) {
+            let dirStamp = try? ProofreadModelFile.directoryStamp(directory)
+            let manifestStamp = (try? ProofreadModelFile.openRead("manifest.json", in: directory))
+                .flatMap { try? ProofreadModelFile.Stamp($0) }
+            return (dirStamp, manifestStamp)
+        }
+
+        private func armLocked() {
+            guard !stopped else { return }
+            source?.cancel()
+            source = nil
+            let fd = open(directory.path, O_EVTONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { return }
+            let watcher = DispatchSource.makeFileSystemObjectSource(
+                fileDescriptor: fd, eventMask: [.write, .delete, .rename, .revoke],
+                queue: DispatchQueue.global(qos: .utility)
+            )
+            watcher.setEventHandler { [weak self, weak watcher] in
+                guard let self, let watcher else { return }
+                let flags = watcher.data
+                let changed = self.handleEvent(rearm: !flags.intersection([.delete, .rename, .revoke]).isEmpty)
+                if changed { self.onInvalidate() }
+            }
+            watcher.setCancelHandler { close(fd) }
+            source = watcher
+            watcher.resume()
+        }
+
+        private func handleEvent(rearm: Bool) -> Bool {
+            lock.withLock {
+                guard !stopped else { return false }
+                let (dirStamp, manifestStamp) = Self.sample(directory)
+                let changed = dirStamp != lastDirectoryStamp || manifestStamp != lastManifestStamp
+                if changed {
+                    lastDirectoryStamp = dirStamp
+                    lastManifestStamp = manifestStamp
+                }
+                if rearm || source == nil { armLocked() }
+                return changed
+            }
+        }
+
+        func checkNow() {
+            let changed = handleEvent(rearm: false)
+            if changed { onInvalidate() }
+        }
+
+        func refresh() {
+            lock.withLock {
+                guard !stopped else { return }
+                (lastDirectoryStamp, lastManifestStamp) = Self.sample(directory)
+                if source == nil { armLocked() }
+            }
+        }
+
+        func stop() {
+            lock.withLock {
+                stopped = true
+                source?.cancel()
+                source = nil
+            }
+        }
+    }
+
+    private static func serve(_ engine: LocalProofreader, directory: URL, channel: ChromeFieldChannel, first: Data,
                               ownership: ChromeFieldOwnership?, authorization: ChromeFieldRegistration.Authorization?,
                               socket: URL?, stillRegistered: @escaping @Sendable () -> Bool) async throws {
         let lease = ownership.map(ChromeFieldBrowserLease.init)
+        let watcher = ModelDirectoryWatcher(directory: directory) {
+            Task {
+                await lease?.clearCachedAnalysis()
+                if let active = await lease?.activeID() {
+                    ProofreadTrace.record("chrome-field-host", "model-invalidated")
+                    try? channel.send(OwnershipMessage(type: "model-invalidated", id: active))
+                }
+            }
+        }
         var packet: Data? = first
         var analysis: Task<Void, Never>?
-        defer { analysis?.cancel() }
+        defer {
+            watcher.stop()
+            analysis?.cancel()
+        }
         while let body = packet {
             if let message = try? JSONDecoder().decode(OwnershipMessage.self, from: body) {
                 switch message.type {
                 case "ownership-hold":
                     let permitted = stillRegistered() && !SelectionScope.isPaused(in: .standard) &&
                         ownership?.bundleID.map { SelectionScope.passesAppList($0, in: .standard) } == true
-                    if !permitted { await lease?.end(message.id) }
+                    if !permitted {
+                        analysis?.cancel()
+                        analysis = nil
+                        await lease?.end(message.id)
+                    }
                     let granted = permitted ? await lease?.renew(message.id) == true : false
+                    if !granted {
+                        analysis?.cancel()
+                        analysis = nil
+                    }
                     try channel.send(OwnershipMessage(type: "ownership-held", id: message.id, granted: granted))
+                    if granted { watcher.checkNow() }
                 case "ownership-yield", "ownership-revoke":
+                    analysis?.cancel()
+                    analysis = nil
                     await lease?.end(message.id, revoked: message.type == "ownership-revoke")
                     try channel.send(OwnershipMessage(type: "ownership-ended", id: message.id))
                 default: return
@@ -137,7 +242,7 @@ enum ChromeFieldNativeHost {
                         ownership.current(capturedLease) && stillRegistered() && permitted(ownership)
                     }
                     edit = await analyze(request, id: requestID, with: engine, lease: lease, leaseID: capturedLease,
-                                         socket: socket, authorization: authorization, isCurrent: current)
+                                         socket: socket, authorization: authorization, watcher: watcher, isCurrent: current)
                 } else { edit = nil }
                 #if NC_APP_TEST
                 await pauseFixtureReply()
@@ -188,9 +293,10 @@ enum ChromeFieldNativeHost {
     static func desktopResult(_ text: String, engine: LocalProofreader, isCurrent: @Sendable () -> Bool = { true }) async throws -> String {
         guard text.contains(where: ProofreadTokenizer.isHan) else { return text }
         let feedback = ChromeFieldFeedbackRevision()
-        _ = await engine.cachedChromeRevision()
+        let before = await engine.currentChromeRevision()
         let result = try await edits(text, usage: .explicit, engine: engine, isCurrent: isCurrent)
-        guard await engine.cachedChromeRevision() != nil,
+        guard let after = await engine.currentChromeRevision(),
+              before == nil || before?.pack == after.pack,
               feedback == ChromeFieldFeedbackRevision() else { throw CancellationError() }
         return applying(result, to: text)
     }
@@ -217,6 +323,7 @@ enum ChromeFieldNativeHost {
     private static func analyze(_ request: Request, id: UUID, with engine: LocalProofreader,
                                 lease: ChromeFieldBrowserLease, leaseID: UUID, socket: URL?,
                                 authorization: ChromeFieldRegistration.Authorization?,
+                                watcher: ModelDirectoryWatcher,
                                 isCurrent: @Sendable () -> Bool) async -> Edit? {
         let text = request.text
         guard (1...640).contains(text.utf16.count), !text.utf16.contains(0),
@@ -241,17 +348,21 @@ enum ChromeFieldNativeHost {
                     guard cached?.revision == revision else { return nil }
                     ProofreadTrace.record("chrome-field-host", "analysis-cache-hit resident=true")
                     result = cached?.edit
-                } else { result = reply.edits?.first }
+                } else {
+                    result = reply.edits?.first
+                    watcher.refresh()
+                }
             } else if residentReply != nil {
                 return nil
-            } else if let version = await engine.cachedChromeRevision(), cached?.revision == .local(version) {
+            } else if let version = await engine.currentChromeRevision(), cached?.revision == .local(version) {
                 ProofreadTrace.record("chrome-field-host", "analysis-cache-hit")
                 revision = .local(version)
                 result = cached?.edit
             } else {
                 result = try await edits(text, usage: request.live ? .live : .explicit, engine: engine, isCurrent: isCurrent).first
-                guard let version = await engine.cachedChromeRevision() else { return nil }
+                guard let version = await engine.currentChromeRevision() else { return nil }
                 revision = .local(version)
+                watcher.refresh()
             }
         } catch {
             return nil

@@ -121,6 +121,15 @@ enum ProofreadModelFile {
         }
     }
 
+    static func directoryStamp(_ url: URL) throws -> Stamp {
+        let fd = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw posix() }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { throw ProofreadModelFailure.invalid }
+        return Stamp(info)
+    }
+
     static func posix() -> NSError { NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
 
     static func hex(_ digest: SHA256.Digest) -> String {

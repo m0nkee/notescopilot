@@ -97,6 +97,144 @@ func feedbackTests() throws {
     check(try reopened.terms().isEmpty && reopened.recordedExamples().isEmpty, "clear learned material")
 }
 
+func residentRecoveryTests(sourcePack: URL) async throws {
+    let fm = FileManager.default
+    let workspace = fm.temporaryDirectory.appendingPathComponent("nc-resident-recovery-\(UUID().uuidString)", isDirectory: true)
+    try fm.createDirectory(at: workspace, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: workspace) }
+
+    let packDir = workspace.appendingPathComponent("pack-a", isDirectory: true)
+    try fm.copyItem(at: sourcePack, to: packDir)
+    let digest = try ProofreadDigest.sha256(packDir.appendingPathComponent("manifest.json"))
+    let sentence = "审批留成需要重新确认。"
+
+    // 1. Cold start via residentChromeCandidates (never pre-warmed, local-only reload)
+    let engine = LocalProofreader(pack: packDir, digest: digest)
+    let cold = try await engine.residentChromeCandidates(sentence, usage: .live, directory: packDir, digest: digest, cached: nil, isCurrent: { true })
+    guard let cold, let coldEdits = cold.edits, coldEdits.contains(where: { $0.old == "留成" && $0.new == "流程" }) else {
+        check(false, "resident cold start loads and predicts")
+        return
+    }
+    check(true, "resident cold start loads and predicts")
+
+    // 2. Warm reuse (same revision memo hit + fresh sentence without reload)
+    let memoHit = try await engine.residentChromeCandidates(sentence, usage: .live, directory: packDir, digest: digest, cached: cold.revision, isCurrent: { true })
+    check(memoHit?.revision == cold.revision && memoHit?.edits == nil, "resident warm memo hit returns unchanged with same revision")
+    let warmOther = try await engine.residentChromeCandidates("今天新情很好。", usage: .live, directory: packDir, digest: digest, cached: nil, isCurrent: { true })
+    check(warmOther?.revision == cold.revision && warmOther?.edits?.contains(where: { $0.old == "新" && $0.new == "心" }) == true,
+          "resident warm reuse serves another sentence on same revision")
+
+    // 3. Manifest inode replacement (identical bytes, new inode) -> unloads, reloads, mints new revision, rejects stale memo
+    let manifestURL = packDir.appendingPathComponent("manifest.json")
+    let originalManifest = try Data(contentsOf: manifestURL)
+    let manifestReplacement = packDir.appendingPathComponent("manifest.json.new")
+    try originalManifest.write(to: manifestReplacement)
+    guard rename(manifestReplacement.path, manifestURL.path) == 0 else { throw ProofreadModelFile.posix() }
+    let afterManifestSwap = try await engine.residentChromeCandidates(sentence, usage: .live, directory: packDir, digest: digest, cached: cold.revision, isCurrent: { true })
+    check(afterManifestSwap != nil && afterManifestSwap?.revision != cold.revision &&
+          afterManifestSwap?.edits?.contains(where: { $0.old == "留成" && $0.new == "流程" }) == true,
+          "resident recovers after manifest inode replacement and rejects stale memo")
+    let manifestSwapMemo = try await engine.residentChromeCandidates(sentence, usage: .live, directory: packDir, digest: digest, cached: afterManifestSwap?.revision, isCurrent: { true })
+    check(manifestSwapMemo?.revision == afterManifestSwap?.revision && manifestSwapMemo?.edits == nil,
+          "resident reuses new revision after manifest inode replacement")
+
+    // 4. Model file inode replacement (ranker.json replaced with identical bytes on new inode)
+    let rankerURL = packDir.appendingPathComponent("ranker.json")
+    if fm.fileExists(atPath: rankerURL.path) {
+        let originalRanker = try Data(contentsOf: rankerURL)
+        let rankerReplacement = packDir.appendingPathComponent("ranker.json.new")
+        try originalRanker.write(to: rankerReplacement)
+        guard rename(rankerReplacement.path, rankerURL.path) == 0 else { throw ProofreadModelFile.posix() }
+        let afterRankerSwap = try await engine.residentChromeCandidates(sentence, usage: .live, directory: packDir, digest: digest, cached: afterManifestSwap?.revision, isCurrent: { true })
+        check(afterRankerSwap != nil && afterRankerSwap?.revision != afterManifestSwap?.revision &&
+              afterRankerSwap?.edits?.contains(where: { $0.old == "留成" && $0.new == "流程" }) == true,
+              "resident recovers after model file inode replacement")
+    }
+
+    // 5. Directory swap (renamex_np RENAME_SWAP) and path change
+    let packB = workspace.appendingPathComponent("pack-b", isDirectory: true)
+    try fm.copyItem(at: sourcePack, to: packB)
+    let beforeDirSwap = await engine.currentChromeRevision()
+    guard renamex_np(packB.path, packDir.path, UInt32(RENAME_SWAP)) == 0 else { throw ProofreadModelFile.posix() }
+    let afterDirSwap = try await engine.residentChromeCandidates(sentence, usage: .live, directory: packDir, digest: digest, cached: beforeDirSwap?.pack, isCurrent: { true })
+    check(afterDirSwap != nil && afterDirSwap?.revision != beforeDirSwap?.pack &&
+          afterDirSwap?.edits?.contains(where: { $0.old == "留成" && $0.new == "流程" }) == true,
+          "resident detects directory inode swap and recovers")
+    let afterPathChange = try await engine.residentChromeCandidates(sentence, usage: .live, directory: packB, digest: digest, cached: afterDirSwap?.revision, isCurrent: { true })
+    check(afterPathChange != nil && afterPathChange?.revision != afterDirSwap?.revision &&
+          afterPathChange?.edits?.contains(where: { $0.old == "留成" && $0.new == "流程" }) == true,
+          "resident detects model path change and recovers")
+
+    // 6. Corruption (truncated manifest + content-hash change + corrupted model file) -> rejects cleanly, then restores deterministically
+    let corruptTmp = packDir.appendingPathComponent("manifest.json.corrupt")
+    try Data("{\n".utf8).write(to: corruptTmp)
+    guard rename(corruptTmp.path, manifestURL.path) == 0 else { throw ProofreadModelFile.posix() }
+    do {
+        _ = try await engine.residentChromeCandidates(sentence, usage: .live, directory: packDir, digest: digest, cached: afterDirSwap?.revision, isCurrent: { true })
+        check(false, "resident rejects corrupted manifest")
+    } catch ProofreadFailure.mismatch {
+        check(true, "resident rejects corrupted manifest without stale cache")
+    }
+    let restoreTmp = packDir.appendingPathComponent("manifest.json.restore")
+    try originalManifest.write(to: restoreTmp)
+    guard rename(restoreTmp.path, manifestURL.path) == 0 else { throw ProofreadModelFile.posix() }
+    let afterRestore = try await engine.residentChromeCandidates(sentence, usage: .live, directory: packDir, digest: digest, cached: afterDirSwap?.revision, isCurrent: { true })
+    check(afterRestore != nil && afterRestore?.revision != afterDirSwap?.revision &&
+          afterRestore?.edits?.contains(where: { $0.old == "留成" && $0.new == "流程" }) == true,
+          "resident deterministically reloads after atomic manifest restore")
+
+    // 7. Revocation (isCurrent == false) cancels cleanly without corrupting resident state
+    do {
+        _ = try await engine.residentChromeCandidates(sentence, usage: .live, directory: packDir, digest: digest, cached: nil, isCurrent: { false })
+        check(false, "resident cancels revoked request")
+    } catch is CancellationError {
+        check(true, "resident cancels revoked request")
+    }
+    let afterRevoke = try await engine.residentChromeCandidates(sentence, usage: .live, directory: packDir, digest: digest, cached: afterRestore?.revision, isCurrent: { true })
+    check(afterRevoke?.revision == afterRestore?.revision && afterRevoke?.edits == nil, "resident remains usable after revoked request")
+
+    // 8. Pressure transitions: warning preserves direct-mode edits + distinct revision; critical evicts & rejects; normal recovers automatically
+    await engine.setPressure(.warning, sequence: 1)
+    let warnRev = await engine.currentChromeRevision()
+    check(warnRev?.pressure == .warning && warnRev?.pack == afterRestore?.revision, "warning pressure retains pack with distinct pressure revision")
+    let warnResult = try await engine.residentChromeCandidates(sentence, usage: .live, directory: packDir, digest: digest, cached: nil, isCurrent: { true })
+    check(warnResult?.edits?.contains(where: { $0.old == "留成" && $0.new == "流程" }) == true, "warning pressure still produces direct-ranker edits")
+
+    await engine.setPressure(.critical, sequence: 2)
+    check(await engine.currentChromeRevision() == nil, "critical pressure evicts pack")
+    do {
+        _ = try await engine.residentChromeCandidates(sentence, usage: .live, directory: packDir, digest: digest, cached: nil, isCurrent: { true })
+        check(false, "critical pressure rejects resident inference")
+    } catch ProofreadFailure.memoryPressure {
+        check(true, "critical pressure rejects resident inference")
+    }
+    await engine.setPressure(.normal, sequence: 3)
+    let afterPressure = try await engine.residentChromeCandidates(sentence, usage: .live, directory: packDir, digest: digest, cached: afterRestore?.revision, isCurrent: { true })
+    check(afterPressure != nil && afterPressure?.revision != afterRestore?.revision &&
+          afterPressure?.edits?.contains(where: { $0.old == "留成" && $0.new == "流程" }) == true,
+          "resident automatically reloads and recovers after returning from critical pressure")
+
+    // 9. Local candidates() resolve() path also detects manifest replacement and corruption/restore
+    let localEngine = LocalProofreader(pack: packDir, digest: digest)
+    let localInitial = try await localEngine.candidates(sentence, usage: .live)
+    let localRev1 = await localEngine.currentChromeRevision()
+    check(localInitial.contains(where: { $0.old == "留成" && $0.new == "流程" }) && localRev1 != nil, "local engine cold start succeeds")
+    try Data("{}".utf8).write(to: corruptTmp)
+    guard rename(corruptTmp.path, manifestURL.path) == 0 else { throw ProofreadModelFile.posix() }
+    do {
+        _ = try await localEngine.candidates(sentence, usage: .live)
+        check(false, "local engine rejects corrupted manifest after load")
+    } catch {
+        check(true, "local engine rejects corrupted manifest after load")
+    }
+    try originalManifest.write(to: restoreTmp)
+    guard rename(restoreTmp.path, manifestURL.path) == 0 else { throw ProofreadModelFile.posix() }
+    let localRestored = try await localEngine.candidates(sentence, usage: .live)
+    let localRev2 = await localEngine.currentChromeRevision()
+    check(localRestored.contains(where: { $0.old == "留成" && $0.new == "流程" }) && localRev2?.pack != localRev1?.pack,
+          "local engine reloads deterministically after manifest restore")
+}
+
 Task { @MainActor in
     do {
         if let path = ProcessInfo.processInfo.environment["NC_PROOFREAD_RESTART_STORE"] {
@@ -179,6 +317,7 @@ Task { @MainActor in
             catch is CancellationError { check(true, "obsolete inference exits through cancellation") }
             let wrong = LocalProofreader(pack: pack, digest: "incorrect")
             do { try await wrong.warm(); check(false, "digest mismatch") } catch { check(true, "refuses changed manifest") }
+            try await residentRecoveryTests(sourcePack: pack)
         }
         exit(0)
     } catch { print("FAIL", error); exit(1) }

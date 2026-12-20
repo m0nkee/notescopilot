@@ -101,16 +101,20 @@ struct DesktopFixture {
     @MainActor
     private static func runResidentFixture() {
         let arguments = CommandLine.arguments
-        guard arguments.count == 6, let store = try? ProofreadModelStore.standard() else { exit(2) }
-        let url = URL(fileURLWithPath: arguments[2])
-        let model = URL(fileURLWithPath: arguments[3], isDirectory: true)
-        let ready = URL(fileURLWithPath: arguments[4])
-        let origin = arguments[5]
+        let cold = arguments.contains("--cold")
+        let positional = arguments.filter { $0 != "--cold" }
+        guard positional.count == 6, let store = try? ProofreadModelStore.standard() else { exit(2) }
+        let url = URL(fileURLWithPath: positional[2])
+        let model = URL(fileURLWithPath: positional[3], isDirectory: true)
+        let ready = URL(fileURLWithPath: positional[4])
+        let origin = positional[5]
         let engine = LocalProofreader(pack: model, digest: store.index.modelManifestSHA256)
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
         Task { @MainActor in
-            do { try await engine.warm() } catch { exit(3) }
+            if !cold {
+                do { try await engine.warm() } catch { exit(3) }
+            }
             guard let service = ChromeFieldResidentService(url: url, engine: engine, directory: model,
                     digest: store.index.modelManifestSHA256, authorizes: {
                         $0.origin == origin && residentAuthorization(origin, at: ready.deletingLastPathComponent())?.registration == $0.registration
@@ -130,8 +134,9 @@ struct DesktopFixture {
                         NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.willSleepNotification, object: nil)
                     case "wake":
                         NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
-                    case "pressure": service.fixturePressure(.critical)
-                    case "normal": service.fixturePressure(.normal)
+                    case "pressure": await service.fixturePressure(.critical)
+                    case "warning": await service.fixturePressure(.warning)
+                    case "normal": await service.fixturePressure(.normal)
                     case "rewarm":
                         do { try await engine.warm() } catch { exit(5) }
                     default: exit(6)

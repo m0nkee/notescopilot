@@ -152,7 +152,7 @@ struct ChromeFieldResidentRevision: Codable, Equatable, Sendable {
 
 actor ChromeFieldBrowserLease {
     struct Analysis {
-        enum Revision: Equatable { case local(UUID), resident(ChromeFieldResidentRevision) }
+        enum Revision: Equatable { case local(LocalProofreader.ChromePackRevision), resident(ChromeFieldResidentRevision) }
         let text: String
         let live: Bool
         let edit: ProofreadEdit?
@@ -220,6 +220,8 @@ actor ChromeFieldBrowserLease {
         guard !Task.isCancelled, activeID() == lease else { return }
         lastAnalysis = analysis
     }
+
+    func clearCachedAnalysis() { lastAnalysis = nil }
 
     /// Even if the helper dies abruptly, the last published deadline fences
     /// the renderer's earlier grant before AX can present another suggestion.

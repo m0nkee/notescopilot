@@ -64,7 +64,7 @@ final class ProofreadModelDelivery: ObservableObject {
     func allowRetry() { retryAfter = nil }
 
     func invalidate(_ location: URL) {
-        guard cached?.directory == location else { return }
+        guard cached?.directory.standardizedFileURL == location.standardizedFileURL else { return }
         cached = nil
         phase = .failed(.invalid)
     }
