@@ -582,6 +582,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
 
     var isShowingWritingPanel: Bool { panel?.isVisible == true && phase != .launcher }
     var panelIsKey: Bool { panel?.isKeyWindow == true }
+    var hasMarkedText: Bool { panel?.hasMarkedText == true }
     var isServiceSession: Bool {
         if case .service = request.selection { return true }
         return false
@@ -940,23 +941,17 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         guard !AXText.isProtected(field) else { return false }
         if !requiresCompositionCheck { return !AXText.isComposing(field) }
 
-        var marked: CFTypeRef?
-        let markedStatus = AXUIElementCopyAttributeValue(field, "AXMarkedTextRange" as CFString, &marked)
-        switch markedStatus {
-        case .success:
-            guard let marked, CFGetTypeID(marked) == AXValueGetTypeID() else { return false }
-            var range = CFRange()
-            return AXValueGetValue(marked as! AXValue, .cfRange, &range) && range.length == 0
-        case .noValue:
+        switch AXText.markedTextState(field) {
+        case .empty:
             return true
-        case .attributeUnsupported, .notImplemented:
+        case .unavailable:
             // Built-in Chinese input methods show candidates while composing in
             // standard controls, which often omit the marked-range attribute.
             // A custom or unidentified editor may have invisible composition.
             let role = AXText.attribute(field, kAXRoleAttribute) as? String
             return [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole, kAXStaticTextRole,
                     kAXButtonRole, kAXWindowRole, kAXApplicationRole].contains(role ?? "")
-        default:
+        case .composing, .unknown:
             return false
         }
     }
@@ -1133,14 +1128,21 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
               ? L10n.text(hasInsertionTarget ? ResultWriteAction.manualWrite : ResultWriteAction.unavailable) : "")
         resultVersion = UUID()
         if showsWriteControls && !result.isEmpty && request.lastError == nil {
-            switch request.selection {
-            case .notes(let target): staleSelection = notes.readNotesSnapshot().map(target.matches) != true
-            case .input(let target):
-                staleSelection = !InputFieldBridge.isCurrent(target)
-                    && !(panelIsKey && InputFieldBridge.selectionSurvivesFocusHandoff(target))
-            default: break
+            let targetStale: Bool
+            if let target = insertionTarget, target.hasInvalidated {
+                targetStale = true
+            } else {
+                switch request.selection {
+                case .notes(let target): targetStale = notes.readNotesSnapshot().map(target.matches) != true
+                case .input(let target):
+                    targetStale = !InputFieldBridge.isCurrent(target)
+                        && !(panelIsKey && InputFieldBridge.selectionSurvivesFocusHandoff(target))
+                case .instruction, .service:
+                    targetStale = insertionTarget.map { !$0.isCurrentForReview(panelIsKey: panelIsKey) } ?? false
+                default: targetStale = false
+                }
             }
-            if staleSelection { markStale() }
+            if staleSelection || targetStale { markStale() }
         }
         present(.review)
     }
@@ -1213,15 +1215,19 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
 
     @discardableResult
     func performResultKey(_ intent: ResultWriteAction, isEventValid: @escaping () -> Bool = { true }) -> Bool {
-        guard (intent == .insert ? canInsert : canWrite), isEventValid() else { return false }
+        guard (intent == .insert ? canInsert : canWrite), isEventValid(), panel?.hasMarkedText != true else { return false }
         if let chromeTarget {
-            guard phase == .review, isEventValid(), panel?.hasMarkedText != true else { return false }
+            let expectedPhase = phase
+            let expectedFollowUp = isComposingFollowUp
+            guard expectedPhase == .review || (expectedPhase == .menu && expectedFollowUp),
+                  isEventValid(), panel?.hasMarkedText != true else { return false }
             let session = sessionID
             let version = resultVersion
             let text = result
             let isCurrent: () -> Bool = { [weak self] in
                 guard let self, self.sessionID == session, self.resultVersion == version,
-                      self.phase == .review, self.isSourceAllowed, !self.request.busy else { return false }
+                      self.phase == expectedPhase, self.isComposingFollowUp == expectedFollowUp,
+                      self.isSourceAllowed, !self.request.busy, self.panel?.hasMarkedText != true else { return false }
                 return self.result.utf16.elementsEqual(text.utf16)
             }
             writing = chromeTarget.submit(intent, text, isCurrent)

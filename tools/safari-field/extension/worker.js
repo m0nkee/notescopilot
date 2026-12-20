@@ -55,8 +55,29 @@ browser.tabs.onUpdated?.addListener((id, change) => {
 });
 browser.tabs.onRemoved.addListener((id) => pages.get(id)?.close());
 browser.tabs.onDetached?.addListener((id) => pages.get(id)?.close());
-browser.permissions?.onRemoved?.addListener(() => {
-  for (const page of pages.values()) page.close(true);
+function originRemoved(url, origins) {
+  if (!Array.isArray(origins) || !origins.length) return true;
+  let parsed;
+  try { parsed = new URL(url); } catch { return true; }
+  return origins.some((pattern) => {
+    if (pattern === '<all_urls>') return true;
+    const match = /^(\*|https?):\/\/([^/]+)(\/.*)?$/i.exec(pattern);
+    if (!match) return false;
+    const [, scheme, host] = match;
+    if (scheme !== '*' && parsed.protocol !== scheme.toLowerCase() + ':') return false;
+    if (host === '*') return true;
+    if (host.startsWith('*.')) {
+      const suffix = host.slice(2).toLowerCase();
+      return parsed.hostname.toLowerCase() === suffix || parsed.hostname.toLowerCase().endsWith('.' + suffix);
+    }
+    return parsed.hostname.toLowerCase() === host.toLowerCase();
+  });
+}
+browser.permissions?.onRemoved?.addListener((removed) => {
+  const origins = removed?.origins;
+  for (const page of pages.values()) {
+    if (originRemoved(page.url, origins)) page.close(true);
+  }
 });
 
 function connect(tabId, page, port) {
@@ -104,6 +125,11 @@ function connect(tabId, page, port) {
       if (!current()) return;
       const outgoing = response?.command;
       if (outgoing?.id === session.id) {
+        if (outgoing.type === 'desktop-prepare') {
+          if (!['i', 'r'].includes(outgoing.mode) || (outgoing.mode === 'r' && !session.selected) ||
+              typeof outgoing.text !== 'string' || outgoing.text.length < 1 || outgoing.text.length > 4096 ||
+              !outgoing.text.isWellFormed() || /[\u0000\r]/.test(outgoing.text)) break;
+        }
         if (outgoing.type === 'desktop-commit' && !(await focusedSource())) break;
         if (!current()) return;
         port.postMessage(outgoing);
@@ -122,7 +148,7 @@ function connect(tabId, page, port) {
         message.text.length <= 640 && !message.text.includes('\0') &&
         (message.selected ? message.text.trim() : message.text === '')) {
       const command = {type, id, workflow: 'writing', text: message.text, selected: message.selected};
-      desktop = {id, lease, queue: [command], until: Date.now() + 90000};
+      desktop = {id, lease, selected: message.selected, queue: [command], until: Date.now() + 90000};
       void pump(desktop);
     } else if (desktop?.id === id && type === 'desktop-cancel') {
       cancelDesktop(false);

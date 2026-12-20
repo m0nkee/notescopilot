@@ -1171,6 +1171,105 @@ Task { @MainActor in
     check(ProofreadEdit.locate(old: "留成", new: "流程", sentence: "留成与留成", confidence: 1, source: "搭配") == nil,
           "Duplicate proofread originals are never written")
 
+    // Marked-text state × input-source matrix (Simplified Pinyin, keyboard layout, unsupported IME).
+    check(AXText.permitsMarkedText(state: .empty, input: .layout) &&
+          AXText.permitsMarkedText(state: .empty, input: .chineseIME) &&
+          AXText.permitsMarkedText(state: .unavailable, input: .layout),
+          "empty marked text is permitted for layout and committed Chinese IME; unavailable only for keyboard layout")
+    check(!AXText.permitsMarkedText(state: .unavailable, input: .chineseIME) &&
+          !AXText.permitsMarkedText(state: .composing(NSRange(location: 0, length: 5)), input: .layout) &&
+          !AXText.permitsMarkedText(state: .composing(NSRange(location: 0, length: 5)), input: .chineseIME) &&
+          !AXText.permitsMarkedText(state: .composing(nil), input: .chineseIME) &&
+          !AXText.permitsMarkedText(state: .unknown, input: .layout) &&
+          !AXText.permitsMarkedText(state: .unknown, input: .chineseIME),
+          "active composition, unavailable Chinese IME marked state, and unknown state never permit writing")
+
+    // Window identity mismatch in NotesBridge.SelectionSnapshot even with identical noteID, text, range, and element.
+    let windowA = AXUIElementCreateApplication(22001)
+    let windowB = AXUIElementCreateApplication(22002)
+    let sharedElement = AXUIElementCreateApplication(22003)
+    let snapWinA = NotesBridge.SelectionSnapshot(element: sharedElement, range: CFRange(location: 0, length: 8),
+                                                 text: "original", bounds: .zero, noteID: "note-same",
+                                                 documentText: "original", window: windowA)
+    let snapWinB = NotesBridge.SelectionSnapshot(element: sharedElement, range: CFRange(location: 0, length: 8),
+                                                 text: "original", bounds: .zero, noteID: "note-same",
+                                                 documentText: "original", window: windowB)
+    let snapWinNil = NotesBridge.SelectionSnapshot(element: sharedElement, range: CFRange(location: 0, length: 8),
+                                                   text: "original", bounds: .zero, noteID: "note-same",
+                                                   documentText: "original", window: nil)
+    check(snapWinA.matches(snapWinA) && !snapWinA.matches(snapWinB) && !snapWinA.matches(snapWinNil) && !snapWinNil.matches(snapWinA),
+          "same Notes noteID and text in a different or unverified window is rejected as stale")
+
+    // Monotonic staleness across follow-up / regenerate in SelectionAIPanel:
+    // once the target goes stale (e.g., edited/switched window), returning to matching text on follow-up cannot resurrect writeback.
+    do {
+        let baseSnap = snapshot(noteID: "note-followup", text: "原文待改写。", location: 0, length: 6)
+        var liveSnap: NotesBridge.SelectionSnapshot? = baseSnap
+        var panelWrites = 0
+        let panelBridge = NotesBridge(snapshotReader: { liveSnap }, replacementWriter: { _, _, _, _ in
+            panelWrites += 1
+            return nil
+        })
+        let gate1 = CompletionGate()
+        let gate2 = CompletionGate()
+        var turn = 0
+        let panelReq = SelectionAIRequest(conversationCompletion: { _, _, _ in
+            turn += 1
+            return turn == 1 ? await gate1.wait() : await gate2.wait()
+        })
+        let panel = SelectionAIPanel(request: panelReq, notes: panelBridge)
+        panelReq.select(.notes(baseSnap))
+        panel.run(selectionQuickActions[0])
+        await gate1.waitUntilStarted()
+        // Host text changed (e.g. paste/delete/window switch) while round 1 is in flight.
+        liveSnap = snapshot(noteID: "note-followup", text: "已被用户粘贴改写。", location: 0, length: 6)
+        gate1.finish("第一轮结果")
+        await panelReq.task?.value
+        check(panel.staleSelection && !panel.canWrite && !panel.canInsert,
+              "host change during async generation marks SelectionAIPanel stale and disables writeback")
+        // User undoes the host edit back to the original text and runs a follow-up.
+        liveSnap = baseSnap
+        panel.beginFollowUp()
+        panel.customInstruction = "再精简一点"
+        panel.runCustom()
+        await gate2.waitUntilStarted()
+        gate2.finish("第二轮追问结果")
+        await panelReq.task?.value
+        check(panel.staleSelection && !panel.canWrite && !panel.canInsert && !panel.performResultKey(.replace) && panelWrites == 0,
+              "continuous follow-up never clears prior staleness even if host text later reverts to match")
+        panel.hide()
+    }
+
+    // Chrome/Safari follow-up submission cancels if phase moves or result changes before commit.
+    do {
+        var submitted: [(ResultWriteAction, String, () -> Bool)] = []
+        let chromeReq = SelectionAIRequest(conversationCompletion: { prompt, _, _ in
+            prompt.contains("追问") ? "追问成稿" : "首轮成稿"
+        })
+        let panel = SelectionAIPanel(request: chromeReq)
+        panel.openChromeField("原始选中内容", selected: true, localProofreading: false, safari: true,
+                              canUseSource: { true },
+                              submit: { action, text, isCurrent in
+                                  submitted.append((action, text, isCurrent))
+                                  return true
+                              }, cancel: {})
+        panel.run(selectionQuickActions[1])
+        await chromeReq.task?.value
+        check(panel.canInsert && panel.canWrite && panel.canAppendInChrome,
+              "Safari/Chrome writing review exposes insert, append, and replace controls")
+        panel.beginFollowUp()
+        check(panel.isComposingFollowUp && panel.canInsert && panel.canWrite,
+              "Safari/Chrome writing panel preserves confirmed writeback while composing follow-up")
+        panel.customInstruction = "追问精简"
+        panel.runCustom()
+        await chromeReq.task?.value
+        check(panel.result == "追问成稿" && panel.performResultKey(.replace) && submitted.count == 1 &&
+              submitted[0].0 == .replace && submitted[0].1 == "追问成稿" && submitted[0].2(),
+              "follow-up result submits latest draft with live validity token")
+        panel.hide()
+        check(submitted[0].2() == false, "closing or invalidating panel immediately revokes browser write validity token")
+    }
+
     print(fail == 0 ? "全部通过：\(pass) 项" : "失败 \(fail) 项 / 共 \(pass + fail) 项")
     if skipped > 0 { print("环境限制跳过：\(skipped) 项（需要单独验收）") }
     exit(fail == 0 ? 0 : 1)

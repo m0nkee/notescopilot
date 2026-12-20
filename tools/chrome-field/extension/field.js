@@ -41,7 +41,10 @@
     let deadline;
     let marker;
     let version = 0;
+    let docVersion = 0;
     let composing = false;
+    let justEndedComposition = false;
+    let consumedKeyCode;
     let writing = false;
     let trustedEdit = false;
     let lastSelection;
@@ -163,8 +166,8 @@
     }
 
     function matches(source) {
-      return !!source && source.field === field && source.version === version && canRead(field) && ownsField() &&
-        sameSelection(source.selection, selection(field)) && field.value === source.value;
+      return !!source && source.field === field && source.version === version && source.docVersion === docVersion &&
+        canRead(field) && ownsField() && sameSelection(source.selection, selection(field)) && field.value === source.value;
     }
 
     function hideMarker() {
@@ -186,6 +189,10 @@
       invalidateProofread();
     }
 
+    function bumpDocVersion() {
+      docVersion++;
+    }
+
     function analyze() {
       invalidate();
       refreshOwnership();
@@ -196,7 +203,7 @@
       if (!excerpt || /[\u0000\r\n]/.test(excerpt.text) || !/\p{Script=Han}/u.test(excerpt.text)) return;
       const {start, text, explicit} = excerpt;
       const id = randomID();
-      const source = {id, field, value, version, selection: lastSelection, start, text, explicit};
+      const source = {id, field, value, version, docVersion, selection: lastSelection, start, text, explicit};
       snapshot = source;
       deadline = setTimeout(() => {
         if (matches(source)) port.postMessage({id: source.id, text, live: !explicit});
@@ -251,7 +258,8 @@
     }
 
     function desktopMatches(source) {
-      return source?.field === field && source.version === version && performance.now() < source.expires &&
+      return source?.field === field && source.version === version && source.docVersion === docVersion &&
+        performance.now() < source.expires &&
         ownsField() && boundField(field) && field.value === source.value && sameSelection(source.selection, selection(field)) &&
         sameSelection(source.entry, entryStamp());
     }
@@ -278,7 +286,7 @@
       }
       invalidateProofread();
       lastSelection = selectedRange;
-      const source = {id: randomID(), field, value, version, selection: selectedRange, ...excerpt,
+      const source = {id: randomID(), field, value, version, docVersion, selection: selectedRange, ...excerpt,
         entry: entryStamp(), expires: performance.now() + 90000};
       const observer = new MutationObserver((changes) => {
         if (desktop !== session) return;
@@ -546,14 +554,26 @@
         }
         return verified;
       } finally {
+        bumpDocVersion();
         lastSelection = canRead(element) ? selection(element) : undefined;
         invalidateProofread();
         writing = false;
       }
     }
 
+    function isCompositionInputType(type) {
+      return type === 'insertCompositionText' || type === 'deleteCompositionText';
+    }
+
     function handleKey(event) {
-      if (!authorization.active || !event.isTrusted || event.defaultPrevented || event.isComposing || event.keyCode === 229 || composing) return;
+      if (!authorization.active || !event.isTrusted || event.defaultPrevented || event.isComposing ||
+          event.keyCode === 229 || event.key === 'Process' || event.key === 'Dead' ||
+          composing || justEndedComposition) return;
+      if (event.repeat && consumedKeyCode && event.code === consumedKeyCode) {
+        event.preventDefault();
+        return;
+      }
+      if (!event.repeat) consumedKeyCode = undefined;
       const chord = event.ctrlKey && event.shiftKey && !event.metaKey && !event.altKey;
       const target = document.activeElement;
       if (chord && event.code === 'KeyE' && !event.repeat && canRead(target)) {
@@ -574,17 +594,29 @@
         // The focused, explicitly enabled field opened the native panel.
       } else if (!desktop && chord && !event.repeat && (event.code === 'KeyI' || event.code === 'KeyR') && field &&
                  apply(event.code === 'KeyI' ? 'insert' : 'replace', event)) {
+        consumedKeyCode = event.code;
         return;
       } else if (!desktop && event.key === 'Tab' && !event.repeat && !event.ctrlKey && !event.shiftKey && !event.metaKey && !event.altKey &&
                  field && apply('suggestion', event)) {
+        consumedKeyCode = event.code;
         return;
       } else {
-        if (desktop || target === field && (/^(Arrow|Home|End|Page)/.test(event.key) ||
-            event.code === 'KeyA' && (event.ctrlKey || event.metaKey))) invalidate();
+        const bareModifier = ['Control', 'Shift', 'Meta', 'Alt'].includes(event.key);
+        if (!bareModifier && (desktop || target === field && (
+            /^(Arrow|Home|End|Page)/.test(event.key) ||
+            ['Escape', 'Backspace', 'Delete', 'Enter', 'CapsLock'].includes(event.key) ||
+            event.code === 'Space' && event.ctrlKey ||
+            ['KeyA', 'KeyV', 'KeyX', 'KeyZ', 'KeyY'].includes(event.code) && (event.ctrlKey || event.metaKey)))) {
+          invalidate();
+        }
         return;
       }
       event.preventDefault();
     }
+
+    listen(window, 'keyup', (event) => {
+      if (consumedKeyCode && event.code === consumedKeyCode) consumedKeyCode = undefined;
+    });
 
     listen(window, 'keydown', (event) => {
       if (!event.isTrusted) return;
@@ -602,6 +634,24 @@
       window.addEventListener('keydown', afterPage, {signal: listeners.signal});
     });
 
+    listen(document, 'beforeinput', (event) => {
+      if (!event.isTrusted || event.target !== field) return;
+      if (writing) return;
+      finishReadback('interrupted');
+      bumpDocVersion();
+      if (event.isComposing || isCompositionInputType(event.inputType)) {
+        composing = true;
+      }
+      invalidate();
+    });
+    for (const type of ['paste', 'cut', 'drop']) {
+      listen(document, type, (event) => {
+        if (!event.isTrusted || event.target !== field) return;
+        finishReadback('interrupted');
+        bumpDocVersion();
+        invalidate();
+      });
+    }
     listen(document, 'input', (event) => {
       if (event.target !== field) return;
       if (writing) {
@@ -609,10 +659,19 @@
         return;
       }
       if (event.isTrusted) finishReadback('interrupted');
+      bumpDocVersion();
+      if (event.isComposing || isCompositionInputType(event.inputType)) {
+        composing = true;
+        invalidate();
+        return;
+      }
       analyze();
     });
     listen(document, 'selectionchange', () => {
-      if (!writing && boundField(field) && !sameSelection(lastSelection, selection(field))) analyze();
+      if (!writing && boundField(field) && !sameSelection(lastSelection, selection(field))) {
+        bumpDocVersion();
+        analyze();
+      }
     });
     listen(document, 'pointerdown', (event) => {
       if (event.isTrusted) { finishReadback('interrupted'); if (field) invalidate(); }
@@ -643,8 +702,11 @@
     listen(document, 'focusout', (event) => {
       if (event.target === hover?.element) clearHover();
       finishReadback('interrupted');
+      consumedKeyCode = undefined;
       composing = false;
+      justEndedComposition = false;
       if (!desktop || event.relatedTarget) {
+        bumpDocVersion();
         invalidate();
         endOwnership();
       }
@@ -653,8 +715,11 @@
       if (event.target !== window) return;
       finishReadback('interrupted');
       clearHover();
+      consumedKeyCode = undefined;
       composing = false;
+      justEndedComposition = false;
       if (!desktop || desktop.phase !== 'working' || desktop.away) {
+        bumpDocVersion();
         invalidate();
         endOwnership();
       } else { desktop.away = true; hideMarker(); }
@@ -662,11 +727,25 @@
     listen(window, 'focus', (event) => {
       if (event.target !== window) return;
       if (desktop?.phase === 'commit') commitDesktop();
-      else if (desktop && !['open', 'returning'].includes(desktop.phase)) invalidate();
+      else if (desktop && !['open', 'returning'].includes(desktop.phase)) { bumpDocVersion(); invalidate(); }
       else if (!desktop && field) analyze();
     });
-    listen(document, 'visibilitychange', () => { finishReadback('interrupted'); clearHover(); invalidate(); refreshOwnership(); });
-    const onNavigation = () => { finishReadback('interrupted'); invalidate(); endOwnership(); field = undefined; };
+    listen(document, 'visibilitychange', () => {
+      finishReadback('interrupted');
+      clearHover();
+      consumedKeyCode = undefined;
+      bumpDocVersion();
+      invalidate();
+      refreshOwnership();
+    });
+    const onNavigation = () => {
+      finishReadback('interrupted');
+      consumedKeyCode = undefined;
+      bumpDocVersion();
+      invalidate();
+      endOwnership();
+      field = undefined;
+    };
     if (window.navigation) listen(window.navigation, 'currententrychange', onNavigation);
     if (safari) {
       listen(window, 'popstate', onNavigation);
@@ -675,23 +754,49 @@
     function stop() {
       finishDesktop(null, false);
       finishReadback('interrupted', false);
+      consumedKeyCode = undefined;
+      composing = false;
+      justEndedComposition = false;
       if (ownership) { clearInterval(ownership.heartbeat); clearTimeout(ownership.expiry); ownership = undefined; }
       showNotice();
       clearHover();
       authorization.active = false;
       authorization.tabActive = false;
       field = undefined;
+      bumpDocVersion();
       invalidate();
       listeners.abort();
     }
     listen(window, 'pagehide', () => { stop(); port.disconnect(); });
-    listen(window, 'compositionstart', () => { composing = true; invalidate(); });
-    listen(window, 'compositionend', () => { composing = false; if (field) analyze(); });
+    listen(window, 'compositionstart', () => {
+      composing = true;
+      justEndedComposition = false;
+      bumpDocVersion();
+      invalidate();
+    });
+    listen(window, 'compositionupdate', () => {
+      composing = true;
+      justEndedComposition = false;
+      bumpDocVersion();
+      invalidate();
+    });
+    listen(window, 'compositionend', () => {
+      composing = false;
+      justEndedComposition = true;
+      bumpDocVersion();
+      invalidate();
+      queueMicrotask(() => {
+        justEndedComposition = false;
+        if (!composing && field && canRead(field)) analyze();
+      });
+    });
 
     port.onMessage.addListener((message) => {
       if (message?.type === 'tab-active') {
         authorization.tabActive = message.tabActive === true;
         clearHover();
+        consumedKeyCode = undefined;
+        bumpDocVersion();
         invalidate();
         refreshOwnership();
         return;

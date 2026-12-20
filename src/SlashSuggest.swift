@@ -438,7 +438,14 @@ extension SlashSuggestPanel {
             $0.bundleIdentifier == "com.apple.Notes"
         }) else { return false }
         let axApp = AXUIElementCreateApplication(notes.processIdentifier)
-        return AXText.element(axApp, kAXFocusedUIElementAttribute).map(AXText.isComposing) == true
+        if AXText.element(axApp, kAXFocusedUIElementAttribute).map(AXText.isComposing) == true {
+            return true
+        }
+        if HostShortcutInputSource.current == .chineseIME,
+           AXText.chineseCandidateWindowIsAbsent(timeout: 0.03, in: axApp) != true {
+            return true
+        }
+        return false
     }
 }
 

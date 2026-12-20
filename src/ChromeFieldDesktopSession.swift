@@ -177,9 +177,18 @@ final class ChromeFieldDesktopSession {
 
     private var committedInput: Bool {
         let application = AXUIElementCreateApplication(ownPID)
-        return !IsSecureEventInputEnabled() &&
+        return !IsSecureEventInputEnabled() && !panel.hasMarkedText &&
             AXText.permitsWriting(input: .current, hasNoMarkedText: true,
                                  candidateWindowIsAbsent: AXText.chineseCandidateWindowIsAbsent(in: application))
+    }
+
+    private var committedBrowserInput: Bool {
+        guard !IsSecureEventInputEnabled(), !panel.hasMarkedText else { return false }
+        if harness != nil { return true }
+        guard let chrome else { return false }
+        let application = AXUIElementCreateApplication(chrome.processIdentifier)
+        return AXText.permitsWriting(input: .current, hasNoMarkedText: true,
+                                     candidateWindowIsAbsent: AXText.chineseCandidateWindowIsAbsent(in: application))
     }
 
     private func prepare(_ mode: ResultWriteAction, text: String, isCurrent: @escaping () -> Bool) -> Bool {
@@ -204,7 +213,8 @@ final class ChromeFieldDesktopSession {
         } else {
             restored = false
         }
-        guard phase == .restoring, restored, ownsLease(), sourcePermitted, submitIsCurrent?() == true else { finish(); return }
+        guard phase == .restoring, restored, ownsLease(), sourcePermitted,
+              committedBrowserInput, submitIsCurrent?() == true else { finish(); return }
         phase = .committed
         _ = send("desktop-commit")
     }

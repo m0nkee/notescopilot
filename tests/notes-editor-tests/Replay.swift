@@ -194,6 +194,7 @@ enum Replay {
 
         func enter(_ text: String) {
             let key = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)!
+            key.flags = []
             controller.noteNativeKey(key)
             let view = Fixture.current.view
             view.insertText(text, replacementRange: view.selectedRange())
@@ -488,7 +489,9 @@ enum Replay {
         controller.pollNotesFixture()
         let noDocument = await waitFor(.notesDocumentUnverified)
         let beforeUnknown = NotesFixture.bodyReads
-        controller.noteNativeKey(CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)!)
+        let plainKey = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)!
+        plainKey.flags = []
+        controller.noteNativeKey(plainKey)
         editor.view.insertText("。", replacementRange: editor.selection)
         changed()
         try? await Task.sleep(nanoseconds: 180_000_000)
