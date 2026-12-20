@@ -185,12 +185,21 @@ extension FixtureMain {
             let ax = NSRunningApplication.current
             let node = AXUIElementCreateApplication(pid)
             let window = AXUIElementCreateSystemWide()
+            let otherWindow = AXUIElementCreateApplication(pid + 1)
             let url = "https://fixture.invalid/first"
             let host = ProofreadHost(app: ax, field: node, window: window, page: window, document: url, scope: "com.apple.Safari")
+            let sameURLOtherWindow = ProofreadHost(app: ax, field: node, window: otherWindow, page: otherWindow,
+                                                   document: url, scope: "com.apple.Safari")
             let otherHost = ProofreadHost(app: ax, field: node, window: window, page: window,
                                           document: "https://fixture.invalid/second", scope: "com.apple.Safari")
+            let frameA = CGRect(x: 100, y: 120, width: 900, height: 680)
+            let frameB = CGRect(x: 340, y: 180, width: 900, height: 680)
             var identifier = "draft"
-            let source = ProofreadSafariOwnership(identifier: { _ in identifier })
+            var ambiguousWindow = false
+            let source = ProofreadSafariOwnership(identifier: { _ in identifier }, windowGeometry: { candidate in
+                let frame = CFEqual(candidate.window, window) ? frameA : frameB
+                return .init(frame: frame, ambiguous: ambiguousWindow)
+            })
             let scope = { fallback.activeLease(pid: pid) }
             record("no Safari extension leaves the existing desktop editor eligible",
                    fallback.claim(pid: pid, focus: "first", rememberExtensionOptOut: false))
@@ -208,8 +217,21 @@ extension FixtureMain {
             record("desktop editor excluded while browser holds the lease", exclusive)
             record("unverified Safari attribution is a handoff, not an active-field label",
                    source.pause(lease: scope(), host: host) == .safariFieldHandoff)
-            source.bind(lease: lease, host: host, pageURL: url, fieldID: "draft")
+            source.bind(lease: lease, host: sameURLOtherWindow, pageURL: url, fieldID: "draft")
+            record("descriptor without window proof cannot label same-URL same-ID window",
+                   source.pause(lease: scope(), host: sameURLOtherWindow) == .safariFieldHandoff)
+            source.bind(lease: lease, host: sameURLOtherWindow, pageURL: url, fieldID: "draft", windowFrame: frameA)
+            record("mismatched window geometry cannot misattribute same-URL same-ID window",
+                   source.pause(lease: scope(), host: sameURLOtherWindow) == .safariFieldHandoff)
+            ambiguousWindow = true
+            source.bind(lease: lease, host: host, pageURL: url, fieldID: "draft", windowFrame: frameA)
+            record("ambiguous overlapping Safari windows fail closed to handoff",
+                   source.pause(lease: scope(), host: host) == .safariFieldHandoff)
+            ambiguousWindow = false
+            source.bind(lease: lease, host: host, pageURL: url, fieldID: "draft", windowFrame: frameA)
             record("live Safari owner reports the exact AX field", source.pause(lease: scope(), host: host) == .safariFieldAdapter)
+            record("same-URL same-ID other window remains handoff after binding window A",
+                   source.pause(lease: scope(), host: sameURLOtherWindow) == .safariFieldHandoff)
             record("current document changes cannot inherit the old field status",
                    source.pause(lease: scope(), host: otherHost) == .safariFieldHandoff)
             identifier = "otherDraft"
@@ -278,7 +300,20 @@ extension FixtureMain {
             fallback.release()
             let resumed = await query(.hold, id: renewed)
             let stale = await query(.poll, id: pending, leaseIdentifier: renewed)
-            record("a heartbeat after expiry cannot reuse a prior analysis", resumed.granted && !stale.pending && stale.edit == nil)
+            record("expired heartbeat cannot re-acquire lease or reuse prior analysis",
+                   !resumed.granted && !stale.pending && stale.edit == nil &&
+                   fallback.claim(pid: pid, focus: "second", rememberExtensionOptOut: false))
+            fallback.release()
+            let successor = UUID()
+            let successorReply = await query(.hold, id: successor)
+            let oldDuringSuccessor = await query(.hold, id: renewed)
+            _ = await query(.yield, id: successor)
+            let oldAfterYield = await query(.hold, id: renewed)
+            let freshAfterYield = await query(.hold, id: UUID())
+            let staleAfterFresh = await query(.poll, id: pending, leaseIdentifier: renewed)
+            record("expired heartbeat stays retired after successor yields while fresh lease succeeds",
+                   successorReply.granted && !oldDuringSuccessor.granted && !oldAfterYield.granted &&
+                   freshAfterYield.granted && !staleAfterFresh.pending && staleAfterFresh.edit == nil)
             bridge.stop()
             let report: [String: Any] = ["driver": "native-wire", "pid": getpid(), "cases": results]
             do {

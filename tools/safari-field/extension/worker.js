@@ -7,6 +7,19 @@ browser.action.onClicked.addListener(async (tab) => {
   if (!Number.isInteger(tab.id) || !tab.active) return;
   const previous = pages.get(tab.id);
   previous?.close(true);
+  for (const [id, other] of pages) {
+    if (other.windowId === tab.windowId) {
+      if (other.active && id !== tab.id) {
+        other.active = false;
+        other.cancelDesktop?.();
+        other.port?.postMessage({type: 'tab-active', tabActive: false});
+      }
+    } else if (other.focused) {
+      other.focused = false;
+      other.cancelDesktop?.();
+      other.port?.postMessage({type: 'tab-active', tabActive: false});
+    }
+  }
   const page = {windowId: tab.windowId, active: true, focused: true, close() {
     if (pages.get(tab.id) === page) pages.delete(tab.id);
   }};
@@ -55,28 +68,46 @@ browser.tabs.onUpdated?.addListener((id, change) => {
 });
 browser.tabs.onRemoved.addListener((id) => pages.get(id)?.close());
 browser.tabs.onDetached?.addListener((id) => pages.get(id)?.close());
-function originRemoved(url, origins) {
-  if (!Array.isArray(origins) || !origins.length) return true;
+const requiredPermissions = new Set(['activeTab', 'scripting', 'nativeMessaging']);
+function patternMatchesOrigin(parsed, pattern) {
+  if (pattern === '<all_urls>') return true;
+  const match = /^(\*|https?):\/\/(\*|(?:\*\.)?[^/:]+|\[[^\]]+\])(?::(\d+|\*))?(\/.*)?$/i.exec(pattern);
+  if (!match) return false;
+  const [, scheme, rawHost, rawPort, rawPath] = match;
+  if (scheme !== '*' && parsed.protocol !== scheme.toLowerCase() + ':') return false;
+  const host = rawHost.toLowerCase();
+  const actualHost = parsed.hostname.toLowerCase();
+  if (host !== '*') {
+    if (host.startsWith('*.')) {
+      const suffix = host.slice(2);
+      if (actualHost !== suffix && !actualHost.endsWith('.' + suffix)) return false;
+    } else if (actualHost !== host) {
+      return false;
+    }
+  }
+  if (rawPort && rawPort !== '*') {
+    const actualPort = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
+    if (actualPort !== rawPort) return false;
+  }
+  if (rawPath && rawPath !== '/*' && rawPath !== '/') {
+    const escaped = rawPath.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+    if (!new RegExp('^' + escaped + '$').test(parsed.pathname + parsed.search)) return false;
+  }
+  return true;
+}
+function shouldRevokePage(url, removed) {
+  if (!removed || typeof removed !== 'object') return true;
+  const perms = Array.isArray(removed.permissions) ? removed.permissions : [];
+  if (perms.some((perm) => requiredPermissions.has(perm))) return true;
+  const origins = removed.origins;
+  if (!Array.isArray(origins) || !origins.length) return !perms.length;
   let parsed;
   try { parsed = new URL(url); } catch { return true; }
-  return origins.some((pattern) => {
-    if (pattern === '<all_urls>') return true;
-    const match = /^(\*|https?):\/\/([^/]+)(\/.*)?$/i.exec(pattern);
-    if (!match) return false;
-    const [, scheme, host] = match;
-    if (scheme !== '*' && parsed.protocol !== scheme.toLowerCase() + ':') return false;
-    if (host === '*') return true;
-    if (host.startsWith('*.')) {
-      const suffix = host.slice(2).toLowerCase();
-      return parsed.hostname.toLowerCase() === suffix || parsed.hostname.toLowerCase().endsWith('.' + suffix);
-    }
-    return parsed.hostname.toLowerCase() === host.toLowerCase();
-  });
+  return origins.some((pattern) => typeof pattern === 'string' && patternMatchesOrigin(parsed, pattern));
 }
 browser.permissions?.onRemoved?.addListener((removed) => {
-  const origins = removed?.origins;
-  for (const page of pages.values()) {
-    if (originRemoved(page.url, origins)) page.close(true);
+  for (const page of [...pages.values()]) {
+    if (shouldRevokePage(page.url, removed)) page.close(true);
   }
 });
 
@@ -196,10 +227,38 @@ function connect(tabId, page, port) {
       }
       if (lease !== message.id) { cancelDesktop(); granted = false; }
       lease = lastLease = message.id;
+      let windowFrame;
+      if (browser.tabs?.get && browser.windows?.get) {
+        try {
+          const [tab, win] = await Promise.all([browser.tabs.get(tabId), browser.windows.get(page.windowId)]);
+          if (closed || !page.active || !page.focused || lease !== message.id) return;
+          const tabMatches = !!tab?.active && tab.windowId === page.windowId && win?.id === page.windowId;
+          // While the native writing panel is open, Safari is temporarily not frontmost,
+          // so win.focused is false until desktop-return restores Safari focus.
+          if (!tabMatches || (!desktop && !win?.focused)) {
+            page.active = !!tab?.active && tab.windowId === page.windowId;
+            if (!desktop) page.focused = win?.id === page.windowId && !!win?.focused;
+            cancelDesktop();
+            granted = false;
+            port.postMessage({type: 'tab-active', tabActive: page.active && page.focused});
+            return;
+          }
+          if ([win.left, win.top, win.width, win.height].every(Number.isFinite) && win.width > 0 && win.height > 0) {
+            windowFrame = {x: win.left, y: win.top, width: win.width, height: win.height};
+          }
+        } catch {
+          if (closed || !page.active || !page.focused || lease !== message.id) return;
+        }
+      }
       const field = typeof message.fieldID === 'string' && message.fieldID.length > 0 && message.fieldID.length <= 128 &&
-        page.url.length <= 2048 ? {pageURL: page.url, id: message.fieldID} : undefined;
+        page.url.length <= 2048 ? {pageURL: page.url, id: message.fieldID, ...(windowFrame && {windowFrame})} : undefined;
       const response = await native({kind: 'hold', id: lease, document: page.nonce, ...(field && {field})}).catch(() => null);
-      if (closed || !page.active || !page.focused || lease !== message.id) return;
+      if (closed || !page.active || !page.focused || lease !== message.id) {
+        if (!closed && response?.granted === true) {
+          native({kind: 'yield', id: message.id, document: page.nonce}).catch(() => {});
+        }
+        return;
+      }
       granted = response?.granted === true;
       if (!granted) cancelDesktop();
       port.postMessage({type: 'ownership-held', id: message.id, granted});

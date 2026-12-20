@@ -1,3 +1,4 @@
+import CoreGraphics
 import Darwin
 import Foundation
 import Security
@@ -50,9 +51,24 @@ enum SafariFieldWire {
 
     enum Kind: String, Codable { case hold, yield, revoke, check, poll, desktop }
 
+    struct WindowFrame: Codable, Equatable {
+        let x: Double
+        let y: Double
+        let width: Double
+        let height: Double
+
+        var rect: CGRect? {
+            guard x.isFinite, y.isFinite, width.isFinite, height.isFinite,
+                  width > 0, height > 0, abs(x) < 100_000, abs(y) < 100_000,
+                  width < 100_000, height < 100_000 else { return nil }
+            return CGRect(x: x, y: y, width: width, height: height)
+        }
+    }
+
     struct Field: Codable {
         let pageURL: String
         let id: String
+        var windowFrame: WindowFrame? = nil
     }
 
     struct Request: Codable {

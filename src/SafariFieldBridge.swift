@@ -211,26 +211,32 @@ final class SafariFieldBridge {
                 guard await lease.activeID() == nil, self.binding == binding,
                       browserPID == pid, frontPID() == pid else { return .init() }
                 retire(binding)
+                self.binding = nil
                 cancelDesktop()
                 analysis = nil
                 fieldOwnership.clear(lease: binding.id)
             } else if binding == target, await lease.activeID() == nil {
-                // A resumed heartbeat begins a new observation. A result
-                // retained from before the deadline can no longer be polled.
-                guard !isRetired(target), frontPID() == pid else { return .init() }
+                // An expired lease must never re-acquire the browser lock on a
+                // stale heartbeat; retire it so only a fresh lease can take over.
+                retire(target)
                 binding = nil
                 cancelDesktop()
                 analysis = nil
                 fieldOwnership.clear(lease: target.id)
+                return .init()
             }
             guard !isRetired(target) else { return .init() }
             let newBinding = binding != target
+            var attributedHost: ProofreadHost?
             if newBinding, let field = request.field,
                field.pageURL.utf16.count <= 2048, field.id.utf16.count <= 128, !field.id.isEmpty,
+               let windowFrame = field.windowFrame?.rect,
                let app = NSRunningApplication(processIdentifier: pid), app.bundleIdentifier == "com.apple.Safari",
                ProofreadPreferences.allows("com.apple.Safari", in: .standard),
                let host = ProofreadHost.focused(app, applicationTimeout: 0.04, canRead: { self.frontPID() == pid }) {
-                fieldOwnership.bind(lease: target.id, host: host, pageURL: field.pageURL, fieldID: field.id)
+                fieldOwnership.bind(lease: target.id, host: host, pageURL: field.pageURL,
+                                    fieldID: field.id, windowFrame: windowFrame)
+                attributedHost = host
             }
             binding = target
             let granted = await lease.renew(target.id)
@@ -239,6 +245,12 @@ final class SafariFieldBridge {
                 if binding == target { binding = nil; cancelDesktop(); analysis = nil }
                 await lease.end(target.id)
                 return .init()
+            }
+            if let attributedHost,
+               let app = NSRunningApplication(processIdentifier: pid),
+               let currentHost = ProofreadHost.focused(app, applicationTimeout: 0.04, canRead: { self.frontPID() == pid }),
+               !currentHost.same(as: attributedHost) {
+                fieldOwnership.clear(lease: target.id)
             }
             return .init(granted: true)
         case .yield, .revoke:
@@ -258,11 +270,30 @@ final class SafariFieldBridge {
             return .init()
         case .desktop:
             guard request.lease != nil, request.text == nil, request.live == nil, binding == target,
-                  let pid = browserPID, await lease?.activeID() == target.id, binding == target else { return .init() }
+                  let pid = browserPID else { return .init() }
+            guard await lease?.activeID() == target.id, binding == target else {
+                if binding == target {
+                    retire(target)
+                    binding = nil
+                    cancelDesktop()
+                    analysis = nil
+                    fieldOwnership.clear(lease: target.id)
+                }
+                return .init()
+            }
             return desktopReply(request, target: target, pid: pid)
         case .check, .poll:
-            guard request.lease != nil, binding == target, let pid = frontPID(), pid == browserPID,
-                  await lease?.activeID() == target.id, binding == target, frontPID() == pid else { return .init() }
+            guard request.lease != nil, binding == target, let pid = frontPID(), pid == browserPID else { return .init() }
+            guard await lease?.activeID() == target.id, binding == target, frontPID() == pid else {
+                if binding == target, await lease?.activeID() == nil {
+                    retire(target)
+                    binding = nil
+                    cancelDesktop()
+                    analysis = nil
+                    fieldOwnership.clear(lease: target.id)
+                }
+                return .init()
+            }
             if request.kind == .poll {
                 guard request.text == nil, request.live == nil, let analysis, analysis.id == request.id else { return .init() }
                 if analysis.deadline <= .now { self.analysis = nil; return .init() }

@@ -148,11 +148,17 @@
         }
         lease.expires = 0;
         invalidate();
+        if (safari && ownership === lease && (!message.granted || expires <= performance.now())) {
+          endOwnership();
+        }
         return;
       }
       lease.expires = expires;
       lease.expiry = setTimeout(() => {
-        if (ownership === lease) invalidate();
+        if (ownership === lease) {
+          invalidate();
+          if (safari) endOwnership();
+        }
       }, Math.max(0, expires - performance.now()));
       if (!previous && !desktop) analyze();
     }

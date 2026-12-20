@@ -22,7 +22,7 @@ function background({result, handler} = {}) {
   let focusing = 8;
   let injectionDenied = false;
   tabs.get = async () => ({active: true, windowId: 8});
-  windows.get = async (id) => ({id, focused: focusing === id});
+  windows.get = async (id) => ({id, focused: focusing === id, left: 100, top: 120, width: 900, height: 680});
   const permissions = {onRemoved: event()};
   const fromField = event();
   const onDisconnect = event();
@@ -48,7 +48,7 @@ function background({result, handler} = {}) {
     connections.push({id, ...options});
     return port;
   };
-  runInContext(worker, createContext({browser, setTimeout}));
+  runInContext(worker, createContext({browser, setTimeout, URL}));
   return {
     click: (id = 17) => action.onClicked.fire({active: true, id, windowId: 8}),
     fromField: (message) => fromField.fire(message),
@@ -212,6 +212,7 @@ test('field attribution goes only to the native lease, and navigation ends the o
   const field = fixture.native[0].field;
   assert.equal(field.pageURL, pageURL);
   assert.equal(field.id, 'draft');
+  assert.deepEqual(JSON.parse(JSON.stringify(field.windowFrame)), {x: 100, y: 120, width: 900, height: 680});
   fixture.navigate();
   assert.equal(fixture.native.at(-1).kind, 'yield');
   assert.equal(fixture.native.at(-1).document, pageNonce);
@@ -227,6 +228,7 @@ test('an in-flight hold reply after revocation cannot grant browser control agai
   }});
   await fixture.click();
   const pending = fixture.fromField(hold);
+  await waitFor(() => release);
   fixture.removePermission();
   release({granted: true});
   await pending;
@@ -241,9 +243,12 @@ test('per-origin permission removal revokes only matching origin and keeps anoth
   const permissions = {onRemoved: event()};
   const native = [];
   const pages = new Map([
-    [17, {nonce: pageNonce, url: 'https://site-a.invalid/form', fromField: event(), onDisconnect: event(), commands: []}],
-    [29, {nonce: '60000000-1111-4111-a111-222222222222', url: 'https://site-b.invalid/form', fromField: event(), onDisconnect: event(), commands: []}],
+    [17, {windowId: 8, nonce: pageNonce, url: 'https://site-a.invalid/form', fromField: event(), onDisconnect: event(), commands: []}],
+    [29, {windowId: 9, nonce: '60000000-1111-4111-a111-222222222222', url: 'https://site-b.invalid/form', fromField: event(), onDisconnect: event(), commands: []}],
   ]);
+  let focusedWindow = 8;
+  tabs.get = async (tabId) => ({active: true, windowId: pages.get(tabId).windowId});
+  windows.get = async (id) => ({id, focused: focusedWindow === id, left: id * 100, top: 80, width: 800, height: 600});
   const browser = {
     action, tabs, windows, permissions,
     scripting: {async executeScript({target: {tabId}}) {
@@ -266,8 +271,10 @@ test('per-origin permission removal revokes only matching origin and keeps anoth
   };
   runInContext(worker, createContext({browser, setTimeout, URL}));
   await action.onClicked.fire({active: true, id: 17, windowId: 8});
-  await action.onClicked.fire({active: true, id: 29, windowId: 9});
   await pages.get(17).fromField.fire({type: 'ownership-hold', id: lease});
+  focusedWindow = 9;
+  windows.onFocusChanged.fire(9);
+  await action.onClicked.fire({active: true, id: 29, windowId: 9});
   const leaseB = '70000000-1111-4111-a111-222222222222';
   await pages.get(29).fromField.fire({type: 'ownership-hold', id: leaseB});
   permissions.onRemoved.fire({origins: ['https://site-a.invalid/*']});
@@ -275,6 +282,74 @@ test('per-origin permission removal revokes only matching origin and keeps anoth
   assert.equal(pages.get(29).disconnected, undefined);
   assert(native.some((m) => m.kind === 'revoke' && m.id === lease));
   assert(!native.some((m) => m.kind === 'revoke' && m.id === leaseB));
+});
+
+test('port-scoped origin revocation and API permission removal handle separate windows accurately', async () => {
+  const action = {onClicked: event()};
+  const tabs = {onActivated: event(), onRemoved: event(), onDetached: event(), onUpdated: event()};
+  const windows = {onFocusChanged: event()};
+  const permissions = {onRemoved: event()};
+  const native = [];
+  const pages = new Map([
+    [17, {windowId: 8, nonce: pageNonce, url: 'http://127.0.0.1:8080/a', fromField: event(), onDisconnect: event(), commands: []}],
+    [29, {windowId: 9, nonce: '60000000-1111-4111-a111-222222222222', url: 'http://127.0.0.1:9090/b', fromField: event(), onDisconnect: event(), commands: []}],
+  ]);
+  let focusedWindow = 8;
+  tabs.get = async (tabId) => ({active: true, windowId: pages.get(tabId).windowId});
+  windows.get = async (id) => ({id, focused: focusedWindow === id, left: id * 100, top: 80, width: 800, height: 600});
+  const browser = {
+    action, tabs, windows, permissions,
+    scripting: {async executeScript({target: {tabId}}) {
+      const entry = pages.get(tabId);
+      return [{result: {nonce: entry.nonce, url: entry.url}}];
+    }},
+    runtime: {async sendNativeMessage(name, message) {
+      native.push({name, ...message});
+      return {granted: true};
+    }},
+  };
+  tabs.connect = (id) => {
+    const entry = pages.get(id);
+    return {
+      onMessage: entry.fromField,
+      onDisconnect: entry.onDisconnect,
+      postMessage: (message) => entry.commands.push(message),
+      disconnect: () => { entry.disconnected = true; entry.onDisconnect.fire(); },
+    };
+  };
+  runInContext(worker, createContext({browser, setTimeout, URL}));
+  await action.onClicked.fire({active: true, id: 17, windowId: 8});
+  await pages.get(17).fromField.fire({type: 'ownership-hold', id: lease});
+  focusedWindow = 9;
+  windows.onFocusChanged.fire(9);
+  await action.onClicked.fire({active: true, id: 29, windowId: 9});
+  const leaseB = '70000000-1111-4111-a111-222222222222';
+  await pages.get(29).fromField.fire({type: 'ownership-hold', id: leaseB});
+  permissions.onRemoved.fire({permissions: ['tabs']});
+  assert.equal(pages.get(17).disconnected, undefined);
+  assert.equal(pages.get(29).disconnected, undefined);
+  permissions.onRemoved.fire({origins: ['http://127.0.0.1:8080/*']});
+  assert.equal(pages.get(17).disconnected, true);
+  assert.equal(pages.get(29).disconnected, undefined);
+  permissions.onRemoved.fire({permissions: ['scripting']});
+  assert.equal(pages.get(29).disconnected, true);
+  assert(native.some((m) => m.kind === 'revoke' && m.id === leaseB));
+});
+
+test('late granted hold after window switch is immediately yielded on native bridge', async () => {
+  let releaseHold;
+  const fixture = background({handler(message) {
+    if (message.kind === 'hold') return new Promise((resolve) => { releaseHold = resolve; });
+    return {};
+  }});
+  await fixture.click();
+  const pending = fixture.fromField({...hold, fieldID: 'draft'});
+  await waitFor(() => releaseHold);
+  fixture.switchWindow(19);
+  releaseHold({granted: true});
+  await pending;
+  assert(!fixture.commands.some(({type}) => type === 'ownership-held'));
+  assert(fixture.native.some((m) => m.kind === 'yield' && m.id === lease));
 });
 
 test('desktop-prepare with invalid mode for caret-only session is rejected', async () => {
