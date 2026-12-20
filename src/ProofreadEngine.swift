@@ -284,7 +284,7 @@ actor LocalProofreader {
         return stamps
     }
 
-    private func resolve(isCurrent: @Sendable () -> Bool = { true }) async throws -> Pack {
+    private func resolve(localOnly: Bool = false, isCurrent: @Sendable () -> Bool = { true }) async throws -> Pack {
         if let loaded {
             if loaded.filesAreCurrent() { return loaded }
             unload(reason: "installed-pack-changed")
@@ -294,7 +294,11 @@ actor LocalProofreader {
             return try load(pack, digest: digest, isCurrent: isCurrent)
         }
         let delivery = await ProofreadModelDelivery.shared
-        let location = try await delivery.requireModel()
+        let location = if localOnly {
+            try await delivery.requireLocalModel()
+        } else {
+            try await delivery.requireModel()
+        }
         try Task.checkCancellation()
         guard isCurrent() else { throw CancellationError() }
         guard pressure != .critical else { throw ProofreadFailure.memoryPressure }
@@ -382,6 +386,15 @@ actor LocalProofreader {
     }
 
     func warm() async throws { _ = try await candidates("预热。") }
+
+    func prepareLocal() async throws {
+        guard pressure != .critical else { throw ProofreadFailure.memoryPressure }
+        let previouslyLoaded = loaded?.filesAreCurrent() == true
+        let pack = try await resolve(localOnly: true)
+        if pressure == .normal, let context = pack.context {
+            _ = try masked(for: context, in: pack.directory, reverify: previouslyLoaded)
+        }
+    }
 
     func unload(reason: String) {
         ProofreadTrace.record("model-cache", "unload reason=\(reason) pack=\(loaded != nil) masked=\(maskedModel != nil)")

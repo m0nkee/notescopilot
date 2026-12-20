@@ -243,7 +243,12 @@ struct ProofreadHost {
         }
         guard foreground() else { onPause(.focusUnavailable); return nil }
         if id == NotesBridge.notesBundleID, !forManualSelection {
-            ProofreadTrace.record("binding", "\(id) bound ax-editor document-reference=\(editor.notesDocument != nil)")
+            let source = editor.notesDocument.map { doc -> String in
+                if doc.hasPrefix("notes-window://single/") { return "single-window" }
+                if doc.hasPrefix("x-coredata://") { return "main-selection" }
+                return "ax-document"
+            } ?? "none"
+            ProofreadTrace.record("binding", "\(id) bound ax-editor document-reference=\(editor.notesDocument != nil) source=\(source)")
             return Self(app: app, field: field, window: window, page: nil, document: nil, scope: id,
                         notesDocument: editor.notesDocument)
         }
@@ -275,19 +280,24 @@ struct ProofreadHost {
     var composition: ProofreadComposition { compositionState() }
 
     func compositionState(input: HostShortcutInputSource = .current, onMarkedText: (NSRange) -> Void = { _ in },
+                          verifyMetadata: Bool = true,
                           canRead: () -> Bool = { true }) -> ProofreadComposition {
-        Self.composition(of: editorFocus, input: input, onMarkedText: onMarkedText, canRead: canRead)
+        Self.composition(of: editorFocus, input: input, onMarkedText: onMarkedText,
+                         verifyMetadata: verifyMetadata, canRead: canRead)
     }
 
     static func composition(of editor: ProofreadEditorFocus, input: HostShortcutInputSource = .current,
                             onMarkedText: (NSRange) -> Void = { _ in },
+                            verifyMetadata: Bool = true,
                             canRead: () -> Bool = { true }) -> ProofreadComposition {
         let (app, field) = (editor.app, editor.field)
         let scope = identity(app)
         ProofreadTrace.record("ime-start", "\(scope) source=\(input)")
         guard canRead(), !IsSecureEventInputEnabled(), input != .unsupported else { return .unknown }
-        let metadata = FieldMetadata(field, canRead: canRead)
-        guard metadata.role != nil, !metadata.isPrivate, canRead() else { return .unknown }
+        if verifyMetadata {
+            let metadata = FieldMetadata(field, canRead: canRead)
+            guard metadata.role != nil, !metadata.isPrivate, canRead() else { return .unknown }
+        }
         let candidateWindowIsAbsent: Bool?
         if input == .chineseIME {
             let application = AXUIElementCreateApplication(app.processIdentifier)
@@ -357,7 +367,7 @@ struct ProofreadHost {
             let target = ProofreadNotesAX.Focus(window: window, field: field, document: notesDocument)
             return Self.notesQuery(app, endingBy: deadline, canRead: canRead, onPause: onPause) { ax, timeout, allowed in
                 let sample = try ProofreadNotesAX.system.capture(target, app: ax, timeout: timeout, canRead: allowed) {
-                    compositionState(canRead: allowed)
+                    compositionState(verifyMetadata: false, canRead: allowed)
                 }
                 ProofreadTrace.record("capture", "\(scope) bounded offset=\(sample.offset) span=\(sample.end - sample.offset)")
                 return sample
@@ -467,6 +477,13 @@ struct ProofreadSnapshot {
     func verifiedSample(requireSameSelection: Bool, selected expected: NSRange? = nil, timeout: Float? = nil,
                         onPause: (ProofreadInputPause) -> Void = { _ in },
                         canRead: () -> Bool = { true }) -> ProofreadTextSample? {
+        // Notes' bounded capture already validates focus, privacy and
+        // composition on both sides of the range read.
+        if host.isNotesObservation, expected == nil {
+            guard let observed = host.textSample(onPause: onPause, canRead: canRead),
+                  requireSameSelection ? observed == sample : observed.sameText(as: sample) else { return nil }
+            return observed
+        }
         guard host.same(as: ProofreadHost.focused(host.app, applicationTimeout: timeout, onPause: onPause, canRead: canRead)),
               host.compositionState(canRead: canRead) == .committed,
               expected == nil || (canRead() && host.selectedRange == expected),
