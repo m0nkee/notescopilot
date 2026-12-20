@@ -55,6 +55,10 @@ def run(source, profile, output, pack):
                                      "if ManualEntryFixture.diagnostic() == .alertSecondButtonReturn, let action {")
                             + "\n@MainActor extension AppDelegate { func buildManualFixtureMenu() { buildStatusMenu() } }\n")
         live.write_text(live.read_text() + "\n" + (HERE / "Driver.swift").read_text())
+        local_prepare = "if localOnly { try await engine.prepareLocal() }"
+        if local_prepare in live.read_text():
+            replace_once(live, local_prepare,
+                         "if localOnly { try await engine.prepareLocal(); await NotesFixture.localModelGate?() }")
         replace_once(live, "let raw = try await engine.candidates(sentence.text, usage: .live)",
                      "let raw = try await engine.candidates(sentence.text, usage: .live)\n                    NotesFixture.finishInference?()")
         layout_trace = 'ProofreadTrace.record("layout", "\\(host.scope) started")'
@@ -65,7 +69,7 @@ def run(source, profile, output, pack):
         replace_once(panel, "guard badge.isVisible else { return }", "guard NotesFixture.rendered != nil else { return }")
         replace_once(panel, "display(details, at: frame)", "ManualEntryFixture.details = details.contentView")
         adapter_path = overlay / "ProofreadNotesEditor.swift"
-        for name in ("AXUIElementCopyAttributeValue", "AXUIElementCopyParameterizedAttributeValue",
+        for name in ("AXUIElementCopyAttributeValue", "AXUIElementCopyMultipleAttributeValues", "AXUIElementCopyParameterizedAttributeValue",
                      "AXUIElementIsAttributeSettable", "AXUIElementSetMessagingTimeout",
                      "AXUIElementCopyElementAtPosition"):
             adapter_path.write_text(adapter_path.read_text().replace(name + "(", "NotesFixture." + name + "("))
@@ -90,7 +94,7 @@ def run(source, profile, output, pack):
             replace_once(note_host_adapter, before, before.replace("Fixture.", "NotesFixture."))
             bounded_ime = "AXText.chineseCandidateWindowIsAbsent(timeout: 0.04, in:"
             if bounded_ime in note_host_adapter.read_text():
-                replace_once(note_host_adapter, bounded_ime, "Fixture.candidateAbsent(in:")
+                replace_once(note_host_adapter, bounded_ime, "NotesFixture.candidateAbsent(in:")
     (overlay / "NativeEditor.swift").write_text(native)
     (output / "adapter.json").write_text(json.dumps({"stage": adapter, "profile": profile}, indent=2))
 

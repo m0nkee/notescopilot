@@ -1,10 +1,21 @@
 import ApplicationServices
 import Foundation
 
-// Notes' scripting selection belongs to its note list. A live check is scoped
-// to the visible editor's AX window and field and carries no persistent note ID.
+// Notes does not populate AXDocument on macOS 15+/26+ because ICNote is
+// CoreData-backed rather than NSDocument-backed. Resolve a public document
+// identity in strict priority order:
+// 1. Window AXDocument URL when populated by the host.
+// 2. Single-note standalone window (IMCSingleNoteWindowIdentifier without a
+//    note-list table) scoped to its AXWindow instance.
+// 3. Main Notes window whose split group shows one selected note-list row,
+//    corroborated by a non-prompting bounded Notes scripting selection URI.
+// Otherwise fail closed to nil (manual-only checking, zero automatic reads).
 @MainActor
 struct ProofreadNotesAX {
+    static let bodyIdentifier = "Note Body Text View"
+    static let singleNoteWindowIdentifier = "IMCSingleNoteWindowIdentifier"
+    static let noteListIdentifierPrefix = "ICMNoteListTableView"
+
     struct Focus {
         let window: AXUIElement
         let field: AXUIElement
@@ -25,9 +36,17 @@ struct ProofreadNotesAX {
         }
     }
 
+    private struct ValidatedEditor {
+        let surface: [String: CFTypeRef]
+        let editor: [String: CFTypeRef]
+        let bodyScrollArea: AXUIElement?
+        let splitGroup: AXUIElement?
+    }
+
     let attribute: (AXUIElement, String) throws -> CFTypeRef?
     let settable: (AXUIElement, String) throws -> Bool
     let substring: (AXUIElement, NSRange) throws -> String?
+    let selectedMainNote: (TimeInterval) -> String?
 
     struct Failure: Error {
         let pause: ProofreadInputPause
@@ -61,6 +80,9 @@ struct ProofreadNotesAX {
             let status = AXUIElementCopyParameterizedAttributeValue(
                 element, kAXStringForRangeParameterizedAttribute as CFString, parameter, &result)
             return try check(status) ? result as? String : nil
+        },
+        selectedMainNote: { timeout in
+            NotesBridge.shared.selectedNoteIDWithoutPrompt(timeout: timeout)
         })
 
     private func element(_ value: CFTypeRef?) -> AXUIElement? {
@@ -76,10 +98,42 @@ struct ProofreadNotesAX {
         return NSRange(location: result.location, length: result.length)
     }
 
+    private func properties(_ node: AXUIElement, _ keys: [String],
+                            canRead: () -> Bool) throws -> [String: CFTypeRef] {
+        guard canRead() else { throw Failure(.focusUnavailable) }
+        var raw: CFArray?
+        let status = AXUIElementCopyMultipleAttributeValues(node, keys as CFArray, [], &raw)
+        guard canRead() else { throw Failure(.focusUnavailable) }
+        if status == .notImplemented || status == .attributeUnsupported {
+            var values: [String: CFTypeRef] = [:]
+            for key in keys {
+                guard canRead() else { throw Failure(.focusUnavailable) }
+                values[key] = try attribute(node, key)
+            }
+            return values
+        }
+        guard try Self.check(status), let values = raw as? [AnyObject], values.count == keys.count else {
+            throw Failure(.focusUnavailable)
+        }
+        var result: [String: CFTypeRef] = [:]
+        for (key, value) in zip(keys, values) {
+            if value is NSNull { continue }
+            if CFGetTypeID(value) == AXValueGetTypeID(), AXValueGetType(value as! AXValue) == .axError {
+                var error = AXError.failure
+                guard AXValueGetValue(value as! AXValue, .axError, &error) else { throw Failure(.focusUnavailable) }
+                _ = try Self.check(error)
+            } else {
+                result[key] = value
+            }
+        }
+        return result
+    }
+
     private func query(_ app: AXUIElement, timeout: Float, canRead: () -> Bool) throws -> Focus {
         _ = AXUIElementSetMessagingTimeout(app, timeout)
-        guard canRead(), let window = element(try attribute(app, kAXFocusedWindowAttribute)), canRead(),
-              let field = element(try attribute(app, kAXFocusedUIElementAttribute)), canRead()
+        let pair = try properties(app, [kAXFocusedWindowAttribute, kAXFocusedUIElementAttribute], canRead: canRead)
+        guard let window = element(pair[kAXFocusedWindowAttribute]),
+              let field = element(pair[kAXFocusedUIElementAttribute]), canRead()
         else { throw Failure(.focusUnavailable) }
         _ = AXUIElementSetMessagingTimeout(window, timeout)
         _ = AXUIElementSetMessagingTimeout(field, timeout)
@@ -88,29 +142,129 @@ struct ProofreadNotesAX {
 
     func document(in window: AXUIElement, canRead: () -> Bool) throws -> String? {
         guard canRead() else { throw Failure(.focusUnavailable) }
-        let value = try attribute(window, kAXDocumentAttribute)
+        return documentReference(try attribute(window, kAXDocumentAttribute))
+    }
+
+    private func documentReference(_ value: CFTypeRef?) -> String? {
         let name = (value as? URL)?.absoluteString ?? value as? String
         guard let name, name.utf8.count <= 4096, let url = URLComponents(string: name), url.scheme != nil,
               (!url.path.isEmpty && url.path != "/") || url.query?.isEmpty == false else { return nil }
         return name
     }
 
+    private func windowContainsNoteList(_ container: AXUIElement, canRead: () -> Bool) throws -> Bool {
+        guard let children = try attribute(container, kAXChildrenAttribute) as? [AXUIElement] else { return false }
+        for child in children.prefix(16) {
+            guard canRead() else { throw Failure(.focusUnavailable) }
+            let info = try properties(child, [kAXRoleAttribute, kAXIdentifierAttribute, kAXChildrenAttribute], canRead: canRead)
+            let role = info[kAXRoleAttribute] as? String
+            let identifier = info[kAXIdentifierAttribute] as? String
+            if role == kAXTableRole || role == kAXOutlineRole || identifier?.hasPrefix(Self.noteListIdentifierPrefix) == true {
+                return true
+            }
+            if role == kAXScrollAreaRole, let nested = info[kAXChildrenAttribute] as? [AXUIElement] {
+                for item in nested.prefix(8) {
+                    guard canRead() else { throw Failure(.focusUnavailable) }
+                    let nestedInfo = try properties(item, [kAXRoleAttribute, kAXIdentifierAttribute], canRead: canRead)
+                    let nestedRole = nestedInfo[kAXRoleAttribute] as? String
+                    let nestedID = nestedInfo[kAXIdentifierAttribute] as? String
+                    if nestedRole == kAXTableRole || nestedRole == kAXOutlineRole ||
+                        nestedID?.hasPrefix(Self.noteListIdentifierPrefix) == true {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private func mainSplitHasSingleSelectedNote(_ splitGroup: AXUIElement, excluding bodyScrollArea: AXUIElement?,
+                                              canRead: () -> Bool) throws -> Bool {
+        guard let children = try attribute(splitGroup, kAXChildrenAttribute) as? [AXUIElement] else { return false }
+        var verifiedListCount = 0
+        var singleSelection = false
+        for child in children.prefix(16) {
+            guard canRead() else { throw Failure(.focusUnavailable) }
+            if let bodyScrollArea, CFEqual(child, bodyScrollArea) { continue }
+            let info = try properties(child, [kAXRoleAttribute, kAXChildrenAttribute], canRead: canRead)
+            guard info[kAXRoleAttribute] as? String == kAXScrollAreaRole,
+                  let nested = info[kAXChildrenAttribute] as? [AXUIElement] else { continue }
+            for item in nested.prefix(8) {
+                guard canRead() else { throw Failure(.focusUnavailable) }
+                let meta = try properties(item, [kAXRoleAttribute, kAXIdentifierAttribute], canRead: canRead)
+                guard meta[kAXRoleAttribute] as? String == kAXTableRole,
+                      (meta[kAXIdentifierAttribute] as? String)?.hasPrefix(Self.noteListIdentifierPrefix) == true else { continue }
+                verifiedListCount += 1
+                let rows = try attribute(item, kAXSelectedRowsAttribute) as? [AXUIElement]
+                singleSelection = rows?.count == 1
+            }
+        }
+        return verifiedListCount == 1 && singleSelection && canRead()
+    }
+
+    private func resolveDocument(window: AXUIElement, surface: [String: CFTypeRef], editor: [String: CFTypeRef],
+                                 bodyScrollArea: AXUIElement?, splitGroup: AXUIElement?,
+                                 timeout: Float, canRead: () -> Bool) throws -> String? {
+        guard canRead() else { throw Failure(.focusUnavailable) }
+        if let direct = documentReference(surface[kAXDocumentAttribute]) { return direct }
+        guard editor[kAXIdentifierAttribute] as? String == Self.bodyIdentifier else { return nil }
+        let windowID = surface[kAXIdentifierAttribute] as? String
+        if windowID == Self.singleNoteWindowIdentifier {
+            guard try !windowContainsNoteList(splitGroup ?? window, canRead: canRead), canRead() else { return nil }
+            return documentReference("notes-window://single/\(CFHash(window))" as CFString)
+        }
+        guard surface[kAXMainAttribute] as? Bool == true,
+              let splitGroup,
+              try mainSplitHasSingleSelectedNote(splitGroup, excluding: bodyScrollArea, canRead: canRead),
+              canRead(),
+              let selected = selectedMainNote(min(Double(timeout), 0.05)),
+              let verified = documentReference(selected as CFString),
+              verified.hasPrefix("x-coredata://"),
+              canRead() else { return nil }
+        return verified
+    }
+
+    private func documentMatches(_ target: Focus, surface: [String: CFTypeRef], timeout: Float,
+                                 canRead: () -> Bool) throws -> Bool {
+        guard canRead() else { throw Failure(.focusUnavailable) }
+        if let direct = documentReference(surface[kAXDocumentAttribute]) {
+            return direct == target.document
+        }
+        guard let expected = target.document else { return true }
+        if expected.hasPrefix("notes-window://single/") {
+            return surface[kAXIdentifierAttribute] as? String == Self.singleNoteWindowIdentifier &&
+                expected == "notes-window://single/\(CFHash(target.window))"
+        }
+        if expected.hasPrefix("x-coredata://") {
+            guard surface[kAXMainAttribute] as? Bool == true,
+                  let selected = selectedMainNote(min(Double(timeout), 0.05)),
+                  canRead() else { return false }
+            return selected == expected
+        }
+        return false
+    }
+
     func requireCurrent(_ target: Focus, app: AXUIElement, timeout: Float, canRead: () -> Bool) throws {
-        guard try target.sameEditor(as: query(app, timeout: timeout, canRead: canRead)),
-              try document(in: target.window, canRead: canRead) == target.document, canRead()
+        guard try target.sameEditor(as: query(app, timeout: timeout, canRead: canRead)) else {
+            throw Failure(.focusUnavailable)
+        }
+        let surface = try properties(target.window, windowKeys, canRead: canRead)
+        guard try documentMatches(target, surface: surface, timeout: timeout, canRead: canRead), canRead()
         else { throw Failure(.focusUnavailable) }
     }
 
     func focus(_ app: AXUIElement, timeout: Float, checkDocument: Bool = true, canRead: () -> Bool) throws -> Focus {
         let target = try query(app, timeout: timeout, canRead: canRead)
-        try validateEditor(target, requireFocused: true, canRead: canRead)
+        let validated = try validateEditor(target, requireFocused: true, canRead: canRead)
         guard checkDocument else {
             guard try target.sameEditor(as: query(app, timeout: timeout, canRead: canRead)), canRead()
             else { throw Failure(.focusUnavailable) }
             return target
         }
-        let identified = Focus(window: target.window, field: target.field,
-                               document: try document(in: target.window, canRead: canRead))
+        let doc = try resolveDocument(window: target.window, surface: validated.surface, editor: validated.editor,
+                                      bodyScrollArea: validated.bodyScrollArea, splitGroup: validated.splitGroup,
+                                      timeout: timeout, canRead: canRead)
+        let identified = Focus(window: target.window, field: target.field, document: doc)
         try requireCurrent(identified, app: app, timeout: timeout, canRead: canRead)
         return identified
     }
@@ -139,70 +293,86 @@ struct ProofreadNotesAX {
         let fieldPresent = try matches(kAXFocusedUIElementAttribute, target.field)
         let fullyPresent = windowPresent && fieldPresent
         guard fullyPresent || target.document != nil else { throw Failure(.focusUnavailable) }
-        guard try document(in: target.window, canRead: canRead) == target.document else { throw Failure(.focusUnavailable) }
-        try validateEditor(target, requireFocused: fullyPresent, canRead: canRead)
+        let validated = try validateEditor(target, requireFocused: fullyPresent, canRead: canRead)
+        guard try resolveDocument(window: target.window, surface: validated.surface, editor: validated.editor,
+                                  bodyScrollArea: validated.bodyScrollArea, splitGroup: validated.splitGroup,
+                                  timeout: timeout, canRead: canRead) == target.document
+        else { throw Failure(.focusUnavailable) }
         let windowStillPresent = try matches(kAXFocusedWindowAttribute, target.window)
         let fieldStillPresent = try matches(kAXFocusedUIElementAttribute, target.field)
-        guard try document(in: target.window, canRead: canRead) == target.document, canRead()
+        let refreshedSurface = try properties(target.window, windowKeys, canRead: canRead)
+        guard try documentMatches(target, surface: refreshedSurface, timeout: timeout, canRead: canRead),
+              canRead()
         else { throw Failure(.focusUnavailable) }
         if fullyPresent, windowStillPresent, fieldStillPresent { return .confirmed }
         guard target.document != nil else { throw Failure(.focusUnavailable) }
         return .pending
     }
 
-    private func validateEditor(_ target: Focus, requireFocused: Bool, canRead: () -> Bool) throws {
+    private var windowKeys: [String] {
+        [kAXRoleAttribute, kAXMinimizedAttribute, kAXModalAttribute,
+         kAXDocumentAttribute, kAXIdentifierAttribute, kAXMainAttribute]
+    }
+
+    private func validateEditor(_ target: Focus, requireFocused: Bool, includeExtent: Bool = false,
+                                canRead: () -> Bool) throws -> ValidatedEditor {
         let (field, window) = (target.field, target.window)
-        func value(_ element: AXUIElement, _ key: String) throws -> CFTypeRef? {
-            guard canRead() else { throw Failure(.focusUnavailable) }
-            return try attribute(element, key)
-        }
-        guard try value(window, kAXRoleAttribute) as? String == kAXWindowRole,
-              try value(window, kAXMinimizedAttribute) as? Bool != true,
-              try value(window, kAXModalAttribute) as? Bool != true,
-              let owner = element(try value(field, kAXWindowAttribute)), CFEqual(owner, window),
-              let top = element(try value(field, kAXTopLevelUIElementAttribute)), CFEqual(top, window)
+        let identity = [kAXRoleAttribute, kAXSubroleAttribute, kAXIdentifierAttribute,
+                        "AXProtectedContent", "AXSecureTextEntry", kAXParentAttribute]
+        let surface = try properties(window, windowKeys, canRead: canRead)
+        guard surface[kAXRoleAttribute] as? String == kAXWindowRole,
+              surface[kAXMinimizedAttribute] as? Bool != true,
+              surface[kAXModalAttribute] as? Bool != true
         else { throw Failure(.focusUnavailable) }
-        let role = try value(field, kAXRoleAttribute) as? String
-        let subrole = try value(field, kAXSubroleAttribute) as? String
-        let identifier = try value(field, kAXIdentifierAttribute) as? String
-        let protected = try value(field, "AXProtectedContent") as? Bool == true
-        let secure = try value(field, "AXSecureTextEntry") as? Bool == true
-        guard !ProofreadFieldPolicy.isPrivate(role: role, subrole: subrole, identifier: identifier,
-                                              protected: protected, secureEntry: secure, toolbar: false)
-        else { throw Failure(.privateField) }
-        guard role == kAXTextAreaRole else { throw Failure(.noEditableField) }
-        if requireFocused {
-            guard try value(field, kAXFocusedAttribute) as? Bool == true, canRead() else { throw Failure(.focusUnavailable) }
+        let editorKeys = identity + [kAXWindowAttribute, kAXTopLevelUIElementAttribute,
+                                    kAXFocusedAttribute, kAXEnabledAttribute, "AXEditable"]
+        let editor = try properties(field, includeExtent ? editorKeys + extentKeys : editorKeys, canRead: canRead)
+        guard let owner = element(editor[kAXWindowAttribute]), CFEqual(owner, window),
+              let top = element(editor[kAXTopLevelUIElementAttribute]), CFEqual(top, window)
+        else { throw Failure(.focusUnavailable) }
+        func isPrivate(_ properties: [String: CFTypeRef]) -> Bool {
+            ProofreadFieldPolicy.isPrivate(role: properties[kAXRoleAttribute] as? String,
+                subrole: properties[kAXSubroleAttribute] as? String, identifier: properties[kAXIdentifierAttribute] as? String,
+                protected: properties["AXProtectedContent"] as? Bool == true,
+                secureEntry: properties["AXSecureTextEntry"] as? Bool == true, toolbar: false)
         }
-        guard try value(field, kAXEnabledAttribute) as? Bool != false,
-              try value(field, "AXEditable") as? Bool != false,
+        guard !isPrivate(editor) else { throw Failure(.privateField) }
+        guard editor[kAXRoleAttribute] as? String == kAXTextAreaRole else { throw Failure(.noEditableField) }
+        guard !requireFocused || editor[kAXFocusedAttribute] as? Bool == true else { throw Failure(.focusUnavailable) }
+        guard editor[kAXEnabledAttribute] as? Bool != false, editor["AXEditable"] as? Bool != false,
               canRead(), try settable(field, kAXValueAttribute)
         else { throw Failure(.notesReadOnly) }
         // Notes search fields, sidebars and sheets are outside an ordinary
         // document path, even if they happen to expose an editable text area.
-        var node = element(try value(field, kAXParentAttribute))
+        let bodyScrollArea = element(editor[kAXParentAttribute])
+        var splitGroup: AXUIElement?
+        var node = bodyScrollArea
         for _ in 0..<24 {
             guard let current = node, !CFEqual(current, window) else { break }
-            let role = try value(current, kAXRoleAttribute) as? String
-            let subrole = try value(current, kAXSubroleAttribute) as? String
-            let identifier = try value(current, kAXIdentifierAttribute) as? String
-            let protected = try value(current, "AXProtectedContent") as? Bool == true
-            let secure = try value(current, "AXSecureTextEntry") as? Bool == true
+            let parent = try properties(current, identity, canRead: canRead)
+            let role = parent[kAXRoleAttribute] as? String
             guard ![kAXSheetRole, kAXDrawerRole, kAXToolbarRole].contains(role ?? ""),
-                  !ProofreadFieldPolicy.isPrivate(role: role, subrole: subrole, identifier: identifier,
-                                                  protected: protected, secureEntry: secure, toolbar: false)
+                  !isPrivate(parent)
             else { throw Failure(.privateField) }
             guard role != nil, role != kAXApplicationRole, role != kAXWindowRole
             else { throw Failure(.focusUnavailable) }
-            node = element(try value(current, kAXParentAttribute))
+            if role == kAXSplitGroupRole, splitGroup == nil { splitGroup = current }
+            node = element(parent[kAXParentAttribute])
         }
-        guard let node, CFEqual(node, window) else { throw Failure(.focusUnavailable) }
+        guard let node, CFEqual(node, window), canRead() else { throw Failure(.focusUnavailable) }
+        return ValidatedEditor(surface: surface, editor: editor, bodyScrollArea: bodyScrollArea, splitGroup: splitGroup)
     }
 
+    private var extentKeys: [String] { [kAXSelectedTextRangesAttribute, kAXSelectedTextRangeAttribute, kAXNumberOfCharactersAttribute] }
+
     func extent(of field: AXUIElement, canRead: () -> Bool) throws -> Extent {
-        guard canRead(), ((try attribute(field, kAXSelectedTextRangesAttribute) as? [Any])?.count ?? 0) <= 1,
-              canRead(), let selection = range(try attribute(field, kAXSelectedTextRangeAttribute)),
-              canRead(), let length = try attribute(field, kAXNumberOfCharactersAttribute) as? NSNumber,
+        try extent(from: properties(field, extentKeys, canRead: canRead))
+    }
+
+    private func extent(from values: [String: CFTypeRef]) throws -> Extent {
+        guard (values[kAXSelectedTextRangesAttribute] as? [Any] ?? []).count <= 1,
+              let selection = range(values[kAXSelectedTextRangeAttribute]),
+              let length = values[kAXNumberOfCharactersAttribute] as? NSNumber,
               ProofreadTextSample.captureRange(length: length.intValue, selection: selection) != nil
         else { throw Failure(.textUnavailable) }
         return Extent(selection: selection, length: length.intValue)
@@ -252,9 +422,15 @@ struct ProofreadNotesAX {
 
     func capture(_ target: Focus, app: AXUIElement, timeout: Float, canRead: () -> Bool,
                  composition: () -> ProofreadComposition) throws -> ProofreadTextSample {
-        func requireFocus() throws {
-            guard try target.same(as: focus(app, timeout: timeout, canRead: canRead)), canRead()
+        func editorExtent() throws -> Extent {
+            guard try target.sameEditor(as: query(app, timeout: timeout, canRead: canRead))
             else { throw Failure(.focusUnavailable) }
+            let validated = try validateEditor(target, requireFocused: true, includeExtent: true, canRead: canRead)
+            guard try resolveDocument(window: target.window, surface: validated.surface, editor: validated.editor,
+                                      bodyScrollArea: validated.bodyScrollArea, splitGroup: validated.splitGroup,
+                                      timeout: timeout, canRead: canRead) == target.document,
+                  canRead() else { throw Failure(.focusUnavailable) }
+            return try extent(from: validated.editor)
         }
         func requireCommit() throws {
             let state = composition()
@@ -262,20 +438,19 @@ struct ProofreadNotesAX {
                 throw Failure(state == .composing ? .compositionActive : .compositionUnverifiable)
             }
         }
-        try requireFocus()
-        let before = try extent(of: target.field, canRead: canRead)
+        // Verify composition and full editor/document/extent state strictly
+        // before and after the single bounded body IPC.
+        try requireCommit()
+        let before = try editorExtent()
         let (selection, length) = (before.selection, before.length)
         guard let span = ProofreadTextSample.captureRange(length: length, selection: selection)
         else { throw Failure(.textUnavailable) }
-        try requireCommit()
-        // Recheck the focused pair immediately before the only body IPC.
-        try requireCurrent(target, app: app, timeout: timeout, canRead: canRead)
+        ProofreadTrace.record("notes-read", "bounded IPC")
         guard let text = try substring(target.field, span), text.utf16.count == span.length
         else { throw Failure(.textUnavailable) }
-        guard try extent(of: target.field, canRead: canRead) == before else { throw Failure(.focusUnavailable) }
-        try requireFocus()
         try requireCommit()
-        guard canRead() else { throw Failure(.focusUnavailable) }
+        guard try editorExtent() == before, canRead() else { throw Failure(.focusUnavailable) }
+        ProofreadTrace.record("notes-read", "verified")
         return ProofreadTextSample(cursor: selection.location, length: length, offset: span.location,
                                    text: text, selectionLength: selection.length)
     }

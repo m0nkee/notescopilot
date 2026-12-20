@@ -26,11 +26,62 @@ enum ProofreadModelAvailability: Equatable {
     }
 }
 
-enum ProofreadCheckPhase: Equatable {
+enum ProofreadSentenceDeadlineState: String {
+    case waiting, ready, authorized, expired, invalidated
+}
+
+// A manual sentence request has one immutable deadline. Model readiness may
+// authorize a body read only strictly before that deadline. Keeping this
+// transition separate from wall-clock sleeps makes the boundary testable and
+// prevents a late preparation callback from reaching the text pipeline.
+struct ProofreadSentenceDeadline: Equatable {
+    let deadline: TimeInterval
+    private(set) var state: ProofreadSentenceDeadlineState = .waiting
+
+    init(deadline: TimeInterval) {
+        self.deadline = deadline
+    }
+
+    @discardableResult
+    mutating func modelReady(at now: TimeInterval) -> Bool {
+        guard state == .waiting else { return state == .ready || state == .authorized }
+        guard now < deadline else {
+            state = .expired
+            return false
+        }
+        state = .ready
+        return true
+    }
+
+    @discardableResult
+    mutating func authorizeBodyRead(at now: TimeInterval) -> Bool {
+        guard state == .waiting || state == .ready else { return false }
+        guard now < deadline else {
+            state = .expired
+            return false
+        }
+        state = .authorized
+        return true
+    }
+
+    @discardableResult
+    mutating func expire(at now: TimeInterval) -> Bool {
+        guard (state == .waiting || state == .ready), now >= deadline else { return false }
+        state = .expired
+        return true
+    }
+
+    mutating func invalidate() {
+        guard state != .authorized else { return }
+        state = .invalidated
+    }
+}
+
+enum ProofreadCheckPhase: String, Equatable {
     case waiting, settling, composing, compositionUnknown, checking, checked, ignored
     case merged, superseded, unverified, noEligibleSentence
     case disabled, outsideScope, privacy, paused, permissions, secureInput, protectedField, unreadable, unlocated, chromeFieldAdapter, safariFieldAdapter
-    case safariFieldHandoff, editorTimedOut, notesReadOnly, notesDocumentUnverified, notesEditUnverified
+    case safariFieldHandoff, editorTimedOut, notesReadOnly, notesDocumentUnverified, notesEditUnverified, notesFocusUnverified, notesSentenceUnreadable, notesModelRetry
     case preparing, downloading, verifyingModel, loadingModel, modelUnavailable, memoryPressure, feedbackUnavailable, failed, timedOut
 
     var title: String {
@@ -61,6 +112,9 @@ enum ProofreadCheckPhase: Equatable {
         case .notesReadOnly: return L10n.text("The focused Notes editor is read-only")
         case .notesDocumentUnverified: return L10n.text("Notes did not identify the current document for automatic checking")
         case .notesEditUnverified: return L10n.text("This Notes change could not be verified as a local edit")
+        case .notesFocusUnverified: return L10n.text("The requested Notes editor could not be verified")
+        case .notesSentenceUnreadable: return L10n.text("The current sentence could not be read from Notes")
+        case .notesModelRetry: return L10n.text("Local model ready. The sentence has not been checked.")
         case .unlocated: return L10n.text("No safe space beside this editor")
         case .preparing: return L10n.text("Preparing the local proofreading model")
         case .downloading: return L10n.text("Downloading the local proofreading model")
@@ -76,7 +130,8 @@ enum ProofreadCheckPhase: Equatable {
 
     var retryable: Bool {
         [.timedOut, .failed, .feedbackUnavailable, .unverified, .unreadable, .waiting,
-         .notesDocumentUnverified, .notesEditUnverified].contains(self)
+         .notesDocumentUnverified, .notesEditUnverified, .notesFocusUnverified, .notesSentenceUnreadable,
+         .editorTimedOut, .compositionUnknown, .notesModelRetry].contains(self)
     }
 
     var allowsSentenceCheck: Bool {
@@ -242,11 +297,29 @@ struct ProofreadCheckReport: Equatable {
     var placementUnavailable = false
     var downloadProgress: Double?
     var modelIssue: String?
+    var manualModelFollowUp = false
 
     var title: String { record.flatMap { $0.phase == phase ? $0.title : nil } ?? phase.title }
 
     var details: String {
         var lines: [String] = []
+        switch phase {
+        case .notesFocusUnverified, .editorTimedOut:
+            lines.append(L10n.text("Click in the Notes body and choose Check Current Sentence again."))
+        case .notesSentenceUnreadable:
+            lines.append(L10n.text("Place the caret in one complete sentence and try again."))
+        case .notesDocumentUnverified:
+            lines.append(L10n.text("Place the caret in the Notes body and choose Check Current Sentence."))
+        case .notesReadOnly:
+            lines.append(L10n.text("Move the caret to ordinary editable text."))
+        case .compositionUnknown, .composing:
+            lines.append(L10n.text("Commit or cancel the unfinished input, then choose Check Current Sentence."))
+        default: break
+        }
+        if manualModelFollowUp {
+            if phase == .notesModelRetry { lines.append(L10n.text("Click in the Notes body and choose Check Current Sentence again.")) }
+            else if phase != .modelUnavailable { lines.append(L10n.text("When the local model is ready, click in the Notes body and choose Check Current Sentence again.")) }
+        }
         if phase == .downloading, let progress = downloadProgress, progress.isFinite, (0...1).contains(progress) {
             lines.append(L10n.format("Model download · %d%%", Int((progress * 100).rounded())))
         }

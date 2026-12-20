@@ -276,14 +276,18 @@ actor LocalProofreader {
         return stamps
     }
 
-    private func resolve() async throws -> Pack {
+    private func resolve(localOnly: Bool = false) async throws -> Pack {
         if let loaded { return loaded }
         if !usesDelivery {
             guard let pack, let digest else { throw ProofreadFailure.unavailable }
             return try load(pack, digest: digest)
         }
         let delivery = await ProofreadModelDelivery.shared
-        let location = try await delivery.requireModel()
+        let location = if localOnly {
+            try await delivery.requireLocalModel()
+        } else {
+            try await delivery.requireModel()
+        }
         try Task.checkCancellation()
         guard pressure != .critical else { throw ProofreadFailure.memoryPressure }
         if let loaded { return loaded }
@@ -351,6 +355,15 @@ actor LocalProofreader {
     }
 
     func warm() async throws { _ = try await candidates("预热。") }
+
+    func prepareLocal() async throws {
+        guard pressure != .critical else { throw ProofreadFailure.memoryPressure }
+        let previouslyLoaded = loaded != nil
+        let pack = try await resolve(localOnly: true)
+        if pressure == .normal, let context = pack.context {
+            _ = try masked(for: context, in: pack.directory, reverify: previouslyLoaded)
+        }
+    }
 
     func unload(reason: String) {
         ProofreadTrace.record("model-cache", "unload reason=\(reason) pack=\(loaded != nil) masked=\(maskedModel != nil)")

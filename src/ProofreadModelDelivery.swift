@@ -36,6 +36,17 @@ final class ProofreadModelDelivery: ObservableObject {
         Task { _ = try? await wait(for: operation) }
     }
 
+    func requireLocalModel() async throws -> Location {
+        try Task.checkCancellation()
+        if let cached { return cached }
+        // A previously requested download can finish independently. The
+        // one-shot Notes command never begins or waits for network delivery.
+        guard running?.downloads != true,
+              let local = try await wait(for: start(downloads: false)) else { throw ProofreadModelFailure.missing }
+        try Task.checkCancellation()
+        return local
+    }
+
     func requireModel() async throws -> Location {
         try Task.checkCancellation()
         if let cached { return cached }

@@ -914,3 +914,13 @@
 "Safari could not use this result. You can still copy it." = "Safari 无法写入此结果。仍可复制。";
 "Insert after the original selection in Safari." = "插入到 Safari 原选区之后。";
 "Insert at the original cursor in Safari." = "插入到 Safari 原光标处。";
+
+"The requested Notes editor could not be verified" = "无法核实本次请求对应的备忘录正文";
+"The current sentence could not be read from Notes" = "无法从备忘录读取当前句";
+"Click in the Notes body and choose Check Current Sentence again." = "点击备忘录正文，再选「检查当前句」。";
+"Place the caret in one complete sentence and try again." = "将光标放在一句完整的正文中，再试一次。";
+"Place the caret in the Notes body and choose Check Current Sentence." = "将光标放在备忘录正文里，再选「检查当前句」。";
+"Commit or cancel the unfinished input, then choose Check Current Sentence." = "提交或取消尚未完成的输入，再选「检查当前句」。";
+"Local model ready. The sentence has not been checked." = "本地模型已就绪，当前句尚未检查。";
+"When the local model is ready, click in the Notes body and choose Check Current Sentence again." = "本地模型就绪后，点击备忘录正文，再选「检查当前句」。";
+"Move the caret to ordinary editable text." = "请将光标移到普通的可编辑正文。";

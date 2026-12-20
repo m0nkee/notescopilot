@@ -20,7 +20,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var menuSentenceTarget: LiveProofreadController.SentenceTarget?
     private var sentenceMenuOpen = false
     private var sentenceMenuActionTaken = false
-    private var pendingMenuSentence: LiveProofreadController.MenuSentenceRequest?
+    private var pendingMenuSentence: LiveProofreadController.SentenceRequest?
+    private var pendingSentenceDiagnostic: ProofreadCheckPhase?
+    private var sentenceStatusItem: NSMenuItem?
     private var panel: NSPanel!
     private var settingsWindow: NSWindow?
     private var libraryWindow: NSWindow?
@@ -296,6 +298,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(statusLine)
         add(L10n.text("Check Current App"), #selector(checkCurrentApp), target: self)
         add(L10n.text("Check Current Sentence"), #selector(checkCurrentSentence), target: self)
+        let sentenceStatus = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        sentenceStatus.isEnabled = false
+        sentenceStatus.isHidden = true
+        menu.addItem(sentenceStatus)
+        sentenceStatusItem = sentenceStatus
         add(L10n.text("Proofread Selected Text Locally (Preview)"), #selector(checkLocalSelection), target: self)
         add(L10n.text("Check Permissions and Log"), #selector(selfCheck), target: self)
         menu.addItem(.separator())
@@ -318,16 +325,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         guard menu === statusItem.menu else { return }
         menuTarget = FrontmostTracker.shared.menuTarget
-        menuSentenceTarget = LiveProofreadController.shared.sentenceTarget(for: menuTarget, verifyFocus: true)
+        let controller = LiveProofreadController.shared
+        menuSentenceTarget = controller.sentenceTarget(for: menuTarget, verifyFocus: true)
+        let report = controller.checkReport(for: menuTarget, duringStatusMenu: true)
+        sentenceStatusItem?.isHidden = !(report.manualModelFollowUp ||
+            [.notesFocusUnverified, .notesSentenceUnreadable, .editorTimedOut, .compositionUnknown, .composing].contains(report.phase))
+        sentenceStatusItem?.title = report.title
+        sentenceStatusItem?.toolTip = report.details
         sentenceMenuOpen = true
         sentenceMenuActionTaken = false
-        if let request = pendingMenuSentence { LiveProofreadController.shared.finishMenuSentence(request) }
+        if let request = pendingMenuSentence { LiveProofreadController.shared.finishSentenceRequest(request) }
         pendingMenuSentence = nil
+        pendingSentenceDiagnostic = nil
+        ProofreadTrace.record("manual-sentence", "menu opened")
     }
 
     func menuDidClose(_ menu: NSMenu) {
         guard menu === statusItem.menu else { return }
         sentenceMenuOpen = false
+        ProofreadTrace.record("manual-sentence", "menu closed action=\(sentenceMenuActionTaken)")
         dispatchMenuSentence()
     }
 
@@ -347,10 +363,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         presentCurrentAppDiagnostic(revalidate: true)
     }
 
-    private func presentCurrentAppDiagnostic(revalidate: Bool) {
+    private func presentCurrentAppDiagnostic(revalidate: Bool, fallback: ProofreadCheckPhase? = nil) {
         let controller = LiveProofreadController.shared
         let app = menuTarget
-        let report = controller.checkReport(for: app, revalidate: revalidate)
+        let observed = controller.checkReport(for: app, revalidate: revalidate)
+        let report = if let fallback, [.unreadable, .notesDocumentUnverified, .waiting].contains(observed.phase) {
+            ProofreadCheckReport(phase: fallback)
+        } else {
+            observed
+        }
         let alert = NSAlert()
         alert.messageText = L10n.text("Check Current App")
         let capabilities = revalidate ? WritingToolsInspection.report(for: app, inspectText: false) : ""
@@ -365,26 +386,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func checkCurrentSentence() {
+        ProofreadTrace.record("manual-sentence", "menu action")
         guard !sentenceMenuActionTaken else { return }
         sentenceMenuActionTaken = true
         let controller = LiveProofreadController.shared
-        let report = controller.checkReport(for: menuTarget)
-        if report.phase == .checking { return }
-        guard let target = menuSentenceTarget, report.phase.allowsSentenceCheck else {
-            presentCurrentAppDiagnostic(revalidate: false)
+        let phase = controller.checkReport(for: menuTarget, duringStatusMenu: true).phase
+        if phase == .composing {
+            pendingSentenceDiagnostic = .composing
+            ProofreadTrace.record("manual-sentence", "menu no-request phase=composing")
+            if !sentenceMenuOpen { dispatchMenuSentence() }
             return
         }
+        let target = menuSentenceTarget
         menuSentenceTarget = nil
-        pendingMenuSentence = controller.prepareMenuSentence(target)
+        pendingMenuSentence = target.flatMap { controller.prepareSentenceRequest($0) }
+        if pendingMenuSentence == nil {
+            let report = controller.checkReport(for: menuTarget)
+            ProofreadTrace.record("manual-sentence", "menu no-request phase=\(report.phase.rawValue)")
+            if report.phase != .checking {
+                pendingSentenceDiagnostic = menuTarget.map(ProofreadHost.identity) == NotesBridge.notesBundleID
+                    ? .notesFocusUnverified : .unreadable
+            }
+        }
         if !sentenceMenuOpen { dispatchMenuSentence() }
     }
 
     private func dispatchMenuSentence() {
+        if let fallback = pendingSentenceDiagnostic {
+            pendingSentenceDiagnostic = nil
+            Task { @MainActor in presentCurrentAppDiagnostic(revalidate: false, fallback: fallback) }
+        }
         guard let request = pendingMenuSentence else { return }
         pendingMenuSentence = nil
+        ProofreadTrace.record("manual-sentence", "menu dispatch")
         let controller = LiveProofreadController.shared
         Task { @MainActor in
-            await controller.checkSentenceAfterMenu(request)
+            await controller.runSentenceRequest(request)
         }
     }
 

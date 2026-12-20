@@ -16,6 +16,15 @@ enum NotesFixture {
     static var finishInference: (() -> Void)?
     static var beforeLayoutRead: (() -> Void)?
     static var missingDocument = false
+    static var metadataLatency: TimeInterval = 0
+    static var candidateLatency: TimeInterval = 0
+    static var localModelGate: (() async -> Void)?
+    static var hostHierarchy: ((AXUIElement, String) -> CFTypeRef??)?
+
+    static func candidateAbsent(in app: AXUIElement, canRead: () -> Bool) -> Bool? {
+        if candidateLatency > 0 { Thread.sleep(forTimeInterval: candidateLatency) }
+        return Fixture.candidateAbsent(in: app, canRead: canRead)
+    }
     static let menu = AXUIElementCreateApplication(45500)
     static let heading = AXUIElementCreateApplication(45501)
     static let bar = AXUIElementCreateApplication(45502)
@@ -37,6 +46,25 @@ enum NotesFixture {
 
     static func AXUIElementCopyAttributeValue(_ object: AXUIElement, _ key: CFString,
                                               _ result: UnsafeMutablePointer<CFTypeRef?>?) -> AXError {
+        if metadataLatency > 0 { Thread.sleep(forTimeInterval: metadataLatency) }
+        return attribute(object, key, result)
+    }
+
+    static func AXUIElementCopyMultipleAttributeValues(_ object: AXUIElement, _ keys: CFArray,
+        _ options: AXCopyMultipleAttributeOptions, _ result: UnsafeMutablePointer<CFArray?>?) -> AXError {
+        if metadataLatency > 0 { Thread.sleep(forTimeInterval: metadataLatency) }
+        guard let names = keys as? [String] else { return .illegalArgument }
+        result?.pointee = names.map { name -> CFTypeRef in
+            var value: CFTypeRef?
+            var error = attribute(object, name as CFString, &value)
+            if error == .success, let value { return value }
+            return AXValueCreate(.axError, &error) ?? kCFNull
+        } as CFArray
+        return .success
+    }
+
+    private static func attribute(_ object: AXUIElement, _ key: CFString,
+                                  _ result: UnsafeMutablePointer<CFTypeRef?>?) -> AXError {
         if key as String == kAXFocusedUIElementAttribute {
             focusedElementReads += 1
             beforeFocusedElementRead?()
@@ -54,6 +82,10 @@ enum NotesFixture {
         if name == kAXDocumentAttribute, let owner = Fixture.editors.first(where: { CFEqual($0.window, object) }) {
             result?.pointee = missingDocument ? nil : owner.document as CFString
             return missingDocument ? .noValue : .success
+        }
+        if let override = hostHierarchy?(object, name) {
+            result?.pointee = override
+            return override == nil ? .noValue : .success
         }
         let value: CFTypeRef?
         if CFEqual(object, menu) {
@@ -275,7 +307,11 @@ enum Replay {
         expect(!FileManager.default.fileExists(atPath: "home/Library/Application Support/NotesCopilot/Proofreading/feedback.sqlite"),
                "no persistent feedback store in isolated home")
         controller.endInPlaceOracle()
+        ManualEntryFixture.runDeterministicDeadline(expect: expect)
         await ManualEntryFixture.run(engine: engine, defaults: defaults, expect: expect)
+        await ManualEntryFixture.runRealisticLatency(engine: engine, defaults: defaults, expect: expect)
+        await ManualEntryFixture.runColdModel(pack: pack, digest: digest, defaults: defaults, expect: expect)
+        await ManualEntryFixture.runDocumentIdentityFallback(engine: engine, defaults: defaults, expect: expect)
         await ManualEntryFixture.runIMETimeout(engine: engine, defaults: defaults, expect: expect)
         await ManualEntryFixture.runMenuFocusGap(engine: engine, defaults: defaults, expect: expect)
         #endif
