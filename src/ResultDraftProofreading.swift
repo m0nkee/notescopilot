@@ -44,8 +44,14 @@ final class ResultDraftProofreading: NSObject, ObservableObject {
     @Published private(set) var suggestions: [Suggestion] = []
     @Published private(set) var status = ""
     @Published private var hovered: Hover?
+    static var permitsWritingInput: () -> Bool = {
+        let application = AXUIElementCreateApplication(ProcessInfo.processInfo.processIdentifier)
+        return AXText.permitsWriting(input: .current, hasNoMarkedText: true,
+                                     candidateWindowIsAbsent: AXText.chineseCandidateWindowIsAbsent(in: application))
+    }
     private var regions = [UUID: Region]()
     private var pointer: NSPoint?
+    private var inputSourceID: String?
     private weak var editor: NSTextView?
     private weak var window: NSWindow?
     private var source: Source?
@@ -54,6 +60,11 @@ final class ResultDraftProofreading: NSObject, ObservableObject {
     private var deadline = TimeInterval.zero
     private var analysis: Task<Void, Never>?
     private var expiration: Task<Void, Never>?
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        DistributedNotificationCenter.default().removeObserver(self)
+    }
 
     func check(in editor: NSTextView, window: NSWindow, synchronizeResult: @escaping (String) -> Void) {
         invalidate()
@@ -72,13 +83,20 @@ final class ResultDraftProofreading: NSObject, ObservableObject {
         self.source = source
         self.synchronizeResult = synchronizeResult
         pointer = window.convertPoint(toScreen: window.mouseLocationOutsideOfEventStream)
+        inputSourceID = HostShortcutInputSource.currentID
         deadline = ProcessInfo.processInfo.systemUptime + 30
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(draftChanged), name: NSTextStorage.didProcessEditingNotification, object: storage)
         center.addObserver(self, selector: #selector(draftChanged), name: NSTextView.didChangeSelectionNotification, object: editor)
         center.addObserver(self, selector: #selector(draftChanged), name: NSWindow.didResignKeyNotification, object: window)
+        center.addObserver(self, selector: #selector(draftChanged), name: NSWindow.willCloseNotification, object: window)
+        center.addObserver(self, selector: #selector(draftChanged), name: NSWindow.willMiniaturizeNotification, object: window)
         center.addObserver(self, selector: #selector(windowGeometryChanged), name: NSWindow.didMoveNotification, object: window)
         center.addObserver(self, selector: #selector(windowGeometryChanged), name: NSWindow.didResizeNotification, object: window)
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(inputSourceChanged),
+            name: .init(kTISNotifySelectedKeyboardInputSourceChanged as String), object: nil
+        )
         status = L10n.text("Checking the draft…")
         analysis = Task { [weak self] in
             do {
@@ -116,7 +134,8 @@ final class ResultDraftProofreading: NSObject, ObservableObject {
     private static func canEdit(_ editor: NSTextView, in window: NSWindow) -> Bool {
         guard window.isKeyWindow, editor.window === window, window.firstResponder === editor,
               editor.isEditable, !editor.isFieldEditor, editor.allowsUndo, editor.selectedRanges.count == 1,
-              !editor.hasMarkedText(), !IsSecureEventInputEnabled(), let undo = editor.undoManager else { return false }
+              !editor.hasMarkedText(), !IsSecureEventInputEnabled(), permitsWritingInput(),
+              let undo = editor.undoManager else { return false }
         return undo.isUndoRegistrationEnabled && !undo.isUndoing && !undo.isRedoing
     }
 
@@ -131,6 +150,7 @@ final class ResultDraftProofreading: NSObject, ObservableObject {
 
     func invalidate() {
         NotificationCenter.default.removeObserver(self)
+        DistributedNotificationCenter.default().removeObserver(self)
         analysis?.cancel()
         expiration?.cancel()
         analysis = nil
@@ -141,6 +161,7 @@ final class ResultDraftProofreading: NSObject, ObservableObject {
         window = nil
         regions.removeAll()
         pointer = nil
+        inputSourceID = nil
         if !suggestions.isEmpty { suggestions = [] }
         if hovered != nil { hovered = nil }
         if !status.isEmpty { status = "" }
@@ -148,6 +169,15 @@ final class ResultDraftProofreading: NSObject, ObservableObject {
 
     @objc private func draftChanged() {
         if !applying { invalidate() }
+    }
+
+    @objc private func inputSourceChanged() {
+        guard !applying else { return }
+        let currentID = HostShortcutInputSource.currentID
+        guard currentID != inputSourceID else { return }
+        inputSourceID = currentID
+        clearHover()
+        if let source, current(source) == nil { invalidate() }
     }
 
     @objc private func windowGeometryChanged() { clearHover() }

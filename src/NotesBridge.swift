@@ -315,9 +315,27 @@ final class NotesBridge {
         let bounds: CGRect         // 选中矩形（Quartz 全局坐标，左上原点）
         let noteID: String
         let documentText: String
+        let window: AXUIElement?
+
+        init(element: AXUIElement, range: CFRange, text: String, bounds: CGRect,
+             noteID: String, documentText: String, window: AXUIElement? = nil) {
+            self.element = element
+            self.range = range
+            self.text = text
+            self.bounds = bounds
+            self.noteID = noteID
+            self.documentText = documentText
+            self.window = window
+        }
 
         func matches(_ other: SelectionSnapshot) -> Bool {
-            !noteID.isEmpty && noteID == other.noteID && CFEqual(element, other.element)
+            let sameWindow: Bool
+            if let lhs = window, let rhs = other.window {
+                sameWindow = CFEqual(lhs, rhs)
+            } else {
+                sameWindow = window == nil && other.window == nil
+            }
+            return sameWindow && !noteID.isEmpty && noteID == other.noteID && CFEqual(element, other.element)
                 && range.location == other.range.location && range.length == other.range.length
                 && text.utf16.elementsEqual(other.text.utf16) && documentText.utf16.elementsEqual(other.documentText.utf16)
         }
@@ -456,10 +474,20 @@ final class NotesBridge {
     /// 包含零长光标的快照，用于异步 URL/模板写回。
     func readTextSnapshot(allowInactiveNotes: Bool = false) -> SelectionSnapshot? {
         if let snapshotReader { return snapshotReader() }
-        guard !IsSecureEventInputEnabled(), let focused = focusedNotesTextElement(allowInactiveNotes: allowInactiveNotes), !AXText.isProtected(focused),
+        guard !IsSecureEventInputEnabled(),
+              let (axApp, focused) = focusedNotesContext(allowInactiveNotes: allowInactiveNotes),
+              !AXText.isProtected(focused),
               let role = AXText.attribute(focused, kAXRoleAttribute) as? String,
-              role == kAXTextAreaRole,
-              let r = AXText.range(of: focused), r.location >= 0, r.length >= 0,
+              role == kAXTextAreaRole else { return nil }
+        let window = AXText.element(focused, kAXWindowAttribute)
+        if !allowInactiveNotes {
+            guard let window, let activeWindow = AXText.element(axApp, kAXFocusedWindowAttribute),
+                  CFEqual(activeWindow, window),
+                  AXText.hasCommittedWritingInput(focused, in: axApp) else { return nil }
+        } else if AXText.isComposing(focused) {
+            return nil
+        }
+        guard let r = AXText.range(of: focused), r.location >= 0, r.length >= 0,
               let documentText = AXText.attribute(focused, kAXValueAttribute) as? String,
               r.location <= (documentText as NSString).length,
               r.length <= (documentText as NSString).length - r.location,
@@ -467,12 +495,15 @@ final class NotesBridge {
         let text = (documentText as NSString).substring(with: NSRange(location: r.location, length: r.length))
         let bounds = AXText.bounds(focused, r)
             ?? (cursorScreenRect() ?? CGRect(x: 0, y: 0, width: 200, height: 24))
-        guard let current = focusedNotesTextElement(allowInactiveNotes: allowInactiveNotes), CFEqual(current, focused),
+        guard let (currentApp, current) = focusedNotesContext(allowInactiveNotes: allowInactiveNotes),
+              CFEqual(current, focused),
+              AXText.element(current, kAXWindowAttribute).map({ w in window.map { CFEqual(w, $0) } ?? false }) ?? (window == nil),
+              allowInactiveNotes || AXText.hasCommittedWritingInput(current, in: currentApp),
               let currentRange = AXText.range(of: current),
               currentRange.location == r.location, currentRange.length == r.length,
               AXText.attribute(current, kAXValueAttribute) as? String == documentText else { return nil }
         return SelectionSnapshot(element: focused, range: r, text: text, bounds: bounds,
-                                 noteID: noteID, documentText: documentText)
+                                 noteID: noteID, documentText: documentText, window: window)
     }
 
     func isCurrent(_ snap: SelectionSnapshot) -> Bool {
@@ -485,6 +516,10 @@ final class NotesBridge {
     }
 
     private func focusedNotesTextElement(allowInactiveNotes: Bool = false) -> AXUIElement? {
+        focusedNotesContext(allowInactiveNotes: allowInactiveNotes)?.element
+    }
+
+    private func focusedNotesContext(allowInactiveNotes: Bool = false) -> (app: AXUIElement, element: AXUIElement)? {
         guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
         let app: NSRunningApplication
         if front.bundleIdentifier == Self.notesBundleID {
@@ -501,7 +536,7 @@ final class NotesBridge {
         var fRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &fRef) == .success,
               let f = fRef else { return nil }
-        return unsafeBitCast(f, to: AXUIElement.self)
+        return (axApp, unsafeBitCast(f, to: AXUIElement.self))
     }
 
     private func selectedText(of el: AXUIElement) -> String? {
@@ -592,7 +627,7 @@ final class NotesBridge {
         }
         let selected = (snap.documentText as NSString).substring(with: NSRange(location: range.location, length: range.length))
         let target = SelectionSnapshot(element: snap.element, range: range, text: selected, bounds: snap.bounds,
-                                       noteID: snap.noteID, documentText: snap.documentText)
+                                       noteID: snap.noteID, documentText: snap.documentText, window: snap.window)
         guard isCurrent(target) else { return L10n.text("Writing was canceled because the original note changed.") }
         guard isOperationValid() else { return L10n.text("Operation canceled.") }
         if html == nil {
@@ -943,7 +978,8 @@ final class NotesBridge {
             in: NSRange(location: range.location, length: range.length), with: "")
         let expected = SelectionSnapshot(element: target.element,
                                          range: CFRange(location: range.location, length: 0), text: "",
-                                         bounds: target.bounds, noteID: target.noteID, documentText: document)
+                                         bounds: target.bounds, noteID: target.noteID, documentText: document,
+                                         window: target.window)
         if let error = replaceText(in: target, range: range, with: "") {
             completion(nil, error)
             return

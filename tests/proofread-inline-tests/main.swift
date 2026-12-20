@@ -724,5 +724,46 @@ func selectionChecks() async {
 }
 await selectionChecks()
 
+// Simplified Pinyin composition, candidate commit/cancel, mixed Chinese/English, and input source switching.
+do {
+    var tracker = ProofreadTextChanges()
+    let base = ProofreadTextSample(cursor: 4, length: 4, offset: 0, text: "审批留成", selectionLength: 0)
+    check(tracker.observe(base, at: 1, stableFor: 0.09, composition: .committed) == .unchanged,
+          "baseline before Pinyin composition is unchanged")
+    // 1. Simplified Pinyin composing ("shenpiliucheng" / "xuyao") must hold provisional.
+    let composingSample = ProofreadTextSample(cursor: 9, length: 9, offset: 0, text: "审批留成xuyao", selectionLength: 0)
+    check(tracker.observe(composingSample, at: 1.1, stableFor: 0.09, composition: .composing) == .provisional,
+          "active Simplified Pinyin composition returns provisional and never commits")
+    // 2. Candidate cancel (Esc) reverts text to baseline -> unchanged (no spurious check/replacement).
+    check(tracker.observe(base, at: 1.2, stableFor: 0.09, composition: .committed) == .unchanged,
+          "cancelling Pinyin composition back to baseline produces unchanged without spurious commit")
+    // 3. Candidate commit with mixed Chinese + English (" API v2 需要确认。") settles and commits cleanly.
+    let mixedText = "审批留成 API v2 需要确认。"
+    let mixedSample = ProofreadTextSample(cursor: mixedText.utf16.count, length: mixedText.utf16.count, offset: 0,
+                                          text: mixedText, selectionLength: 0)
+    check(tracker.observe(mixedSample, at: 1.3, stableFor: 0.09, composition: .committed) == .settle,
+          "committed mixed Chinese/English text enters settling window")
+    let committedMixed = tracker.observe(mixedSample, at: 1.45, stableFor: 0.09, composition: .committed)
+    check(committedMixed == .committed(NSRange(location: 4, length: mixedText.utf16.count - 4)),
+          "mixed Chinese/English commit reports exact UTF-16 span after prior baseline")
+    if case .committed(let span) = committedMixed {
+        let sentences = ProofreadSentence.changed(in: mixedSample, range: span)
+        check(sentences.count == 1 && sentences[0].text == mixedText,
+              "mixed Chinese/English sentence keeps Latin tokens intact while checking Han sentence")
+    }
+    // 4. Input method switch into unverified Chinese fallback while typing Latin phonetic tail ("queren").
+    let phoneticText = mixedText + "queren"
+    let phoneticSample = ProofreadTextSample(cursor: phoneticText.utf16.count, length: phoneticText.utf16.count, offset: 0,
+                                             text: phoneticText, selectionLength: 0)
+    check(tracker.observe(phoneticSample, at: 1.6, stableFor: 0.09, composition: .chineseFallback) == .provisional,
+          "unverified Chinese IME phonetic tail stays provisional and never enters inference")
+    // 5. Cancelling phonetic tail in chineseFallback returns to mixedText without spurious commit.
+    check(tracker.observe(mixedSample, at: 1.7, stableFor: 0.09, composition: .chineseFallback) == .unchanged,
+          "cancelling phonetic tail in Chinese fallback returns unchanged")
+    // 6. Switching to unknown IME state suspends observation cleanly.
+    check(tracker.observe(mixedSample, at: 1.8, stableFor: 0.09, composition: .unknown) == .provisional,
+          "unknown IME state after input method switch suspends sampling")
+}
+
 print("\(checks - failures)/\(checks) inline proofreading checks passed")
 if failures > 0 { exit(1) }

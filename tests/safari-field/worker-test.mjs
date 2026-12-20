@@ -233,3 +233,70 @@ test('an in-flight hold reply after revocation cannot grant browser control agai
   assert.equal(fixture.native.at(-1).kind, 'revoke');
   assert(!fixture.commands.some(({type}) => type === 'ownership-held'));
 });
+
+test('per-origin permission removal revokes only matching origin and keeps another window active', async () => {
+  const action = {onClicked: event()};
+  const tabs = {onActivated: event(), onRemoved: event(), onDetached: event(), onUpdated: event()};
+  const windows = {onFocusChanged: event()};
+  const permissions = {onRemoved: event()};
+  const native = [];
+  const pages = new Map([
+    [17, {nonce: pageNonce, url: 'https://site-a.invalid/form', fromField: event(), onDisconnect: event(), commands: []}],
+    [29, {nonce: '60000000-1111-4111-a111-222222222222', url: 'https://site-b.invalid/form', fromField: event(), onDisconnect: event(), commands: []}],
+  ]);
+  const browser = {
+    action, tabs, windows, permissions,
+    scripting: {async executeScript({target: {tabId}}) {
+      const entry = pages.get(tabId);
+      return [{result: {nonce: entry.nonce, url: entry.url}}];
+    }},
+    runtime: {async sendNativeMessage(name, message) {
+      native.push({name, ...message});
+      return {granted: true};
+    }},
+  };
+  tabs.connect = (id) => {
+    const entry = pages.get(id);
+    return {
+      onMessage: entry.fromField,
+      onDisconnect: entry.onDisconnect,
+      postMessage: (message) => entry.commands.push(message),
+      disconnect: () => { entry.disconnected = true; entry.onDisconnect.fire(); },
+    };
+  };
+  runInContext(worker, createContext({browser, setTimeout, URL}));
+  await action.onClicked.fire({active: true, id: 17, windowId: 8});
+  await action.onClicked.fire({active: true, id: 29, windowId: 9});
+  await pages.get(17).fromField.fire({type: 'ownership-hold', id: lease});
+  const leaseB = '70000000-1111-4111-a111-222222222222';
+  await pages.get(29).fromField.fire({type: 'ownership-hold', id: leaseB});
+  permissions.onRemoved.fire({origins: ['https://site-a.invalid/*']});
+  assert.equal(pages.get(17).disconnected, true);
+  assert.equal(pages.get(29).disconnected, undefined);
+  assert(native.some((m) => m.kind === 'revoke' && m.id === lease));
+  assert(!native.some((m) => m.kind === 'revoke' && m.id === leaseB));
+});
+
+test('desktop-prepare with invalid mode for caret-only session is rejected', async () => {
+  const caretOpen = {type: 'desktop-open', id: requestID, workflow: 'writing', selected: false, text: ''};
+  let phase = 0;
+  const fixture = background({handler(message) {
+    if (message.command?.type === 'desktop-open') {
+      phase = 1;
+      return {pending: true, command: {type: 'desktop-offer', id: requestID}};
+    }
+    if (message.command?.type === 'desktop-handoff') {
+      phase = 2;
+      return {pending: true, command: {type: 'desktop-prepare', id: requestID, mode: 'r', text: '不应该替换'}};
+    }
+    return {granted: true};
+  }});
+  await fixture.click();
+  await fixture.fromField(hold);
+  await fixture.fromField(caretOpen);
+  await waitFor(() => fixture.commands.some(({type}) => type === 'desktop-offer'));
+  await fixture.fromField(handoff);
+  await waitFor(() => fixture.commands.some(({type}) => type === 'desktop-closed'));
+  assert(!fixture.commands.some(({type}) => type === 'desktop-prepare'));
+  assert(fixture.native.some(({command}) => command?.type === 'desktop-cancel'));
+});

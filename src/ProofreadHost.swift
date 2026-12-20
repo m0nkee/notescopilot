@@ -325,6 +325,20 @@ struct ProofreadHost {
             }
         default: markedLength = nil
         }
+        let secondaryAttribute = scope == NotesBridge.notesBundleID ? "AXMarkedTextRange" : "AXTextInputMarkedRange"
+        if markedLength == nil, canRead() {
+            var secondaryRaw: CFTypeRef?
+            let secondaryStatus = AXUIElementCopyAttributeValue(field, secondaryAttribute as CFString, &secondaryRaw)
+            if secondaryStatus == .success {
+                guard let secondaryRaw, CFGetTypeID(secondaryRaw) == AXValueGetTypeID() else { return .unknown }
+                var range = CFRange()
+                guard AXValueGetValue(secondaryRaw as! AXValue, .cfRange, &range), range.length >= 0 else { return .unknown }
+                markedLength = range.length
+                if range.length > 0, range.location >= 0, range.location != NSNotFound, canRead() {
+                    onMarkedText(NSRange(location: range.location, length: range.length))
+                }
+            }
+        }
         if scope != NotesBridge.notesBundleID, markedLength == nil, canRead(),
            let markers = AXText.attribute(field, "AXMarkedTextMarkerRange"),
            CFGetTypeID(markers) == AXTextMarkerRangeGetTypeID() {
@@ -333,7 +347,7 @@ struct ProofreadHost {
         }
         guard canRead() else { return .unknown }
         return ProofreadFieldPolicy.composition(isKeyboardLayout: input == .layout, markedLength: markedLength,
-            markedUnavailable: [.noValue, .attributeUnsupported, .notImplemented].contains(status),
+            markedUnavailable: markedLength == nil && [.noValue, .attributeUnsupported, .notImplemented].contains(status),
             candidateWindowIsAbsent: candidateWindowIsAbsent)
     }
     func textSample(endingBy deadline: TimeInterval? = nil, onPause: (ProofreadInputPause) -> Void = { _ in },

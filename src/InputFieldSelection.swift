@@ -217,8 +217,59 @@ enum AXText {
             }
     }
 
+    enum MarkedTextState: Equatable {
+        case empty
+        case composing(NSRange?)
+        case unavailable
+        case unknown
+    }
+
+    static func markedTextState(_ element: AXUIElement, canRead: () -> Bool = { true }) -> MarkedTextState {
+        var sawEmpty = false
+        var sawError = false
+        for name in ["AXMarkedTextRange", "AXTextInputMarkedRange"] {
+            guard canRead() else { return .unknown }
+            var raw: CFTypeRef?
+            let status = AXUIElementCopyAttributeValue(element, name as CFString, &raw)
+            switch status {
+            case .success:
+                guard let raw, CFGetTypeID(raw) == AXValueGetTypeID() else { return .unknown }
+                var range = CFRange()
+                guard AXValueGetValue(raw as! AXValue, .cfRange, &range), range.length >= 0 else { return .unknown }
+                if range.length > 0 {
+                    let span = range.location >= 0 && range.location != NSNotFound
+                        ? NSRange(location: range.location, length: range.length) : nil
+                    return .composing(span)
+                }
+                sawEmpty = true
+            case .noValue, .attributeUnsupported, .notImplemented:
+                break
+            default:
+                sawError = true
+            }
+        }
+        if sawError { return .unknown }
+        if sawEmpty { return .empty }
+        guard canRead() else { return .unknown }
+        if let markers = attribute(element, "AXMarkedTextMarkerRange"), CFGetTypeID(markers) == AXTextMarkerRangeGetTypeID() {
+            let range = markers as! AXTextMarkerRange
+            return CFEqual(AXTextMarkerRangeCopyStartMarker(range), AXTextMarkerRangeCopyEndMarker(range))
+                ? .empty : .composing(nil)
+        }
+        return .unavailable
+    }
+
+    static func permitsMarkedText(state: MarkedTextState, input: HostShortcutInputSource) -> Bool {
+        switch state {
+        case .empty: return true
+        case .unavailable: return input == .layout
+        case .composing, .unknown: return false
+        }
+    }
+
     static func isComposing(_ element: AXUIElement) -> Bool {
-        (range(of: element, attribute: "AXMarkedTextRange")?.length ?? 0) > 0
+        if case .composing = markedTextState(element) { return true }
+        return false
     }
 
     static func hasCommittedWritingInput(_ element: AXUIElement, in application: AXUIElement,
@@ -238,20 +289,7 @@ enum AXText {
 
     private static func hasNoMarkedText(_ element: AXUIElement, input: HostShortcutInputSource,
                                         canRead: () -> Bool) -> Bool {
-        var raw: CFTypeRef?
-        let status = AXUIElementCopyAttributeValue(element, "AXMarkedTextRange" as CFString, &raw)
-        if status == .success {
-            guard let raw, CFGetTypeID(raw) == AXValueGetTypeID() else { return false }
-            var range = CFRange()
-            return AXValueGetValue(raw as! AXValue, .cfRange, &range) && range.length == 0
-        }
-        guard canRead() else { return false }
-        if let markers = attribute(element, "AXMarkedTextMarkerRange"), CFGetTypeID(markers) == AXTextMarkerRangeGetTypeID() {
-            let range = markers as! AXTextMarkerRange
-            return CFEqual(AXTextMarkerRangeCopyStartMarker(range), AXTextMarkerRangeCopyEndMarker(range))
-        }
-        return input == .layout &&
-            [.noValue, .attributeUnsupported, .notImplemented].contains(status)
+        permitsMarkedText(state: markedTextState(element, canRead: canRead), input: input)
     }
 
     static func chineseCandidateWindowIsAbsent(timeout: Float? = nil, in application: AXUIElement,
@@ -266,12 +304,26 @@ enum AXText {
             as? [[String: Any]] else { return nil }
         let inputPIDs = Set(NSWorkspace.shared.runningApplications.compactMap { app -> pid_t? in
             guard let id = app.bundleIdentifier,
-                  id == "com.apple.inputmethod.SCIM" || id == "com.apple.inputmethod.TCIM" else { return nil }
+                  id == "com.apple.inputmethod.SCIM" || id == "com.apple.inputmethod.TCIM" ||
+                  id.hasPrefix("com.apple.inputmethod.SCIM.") || id.hasPrefix("com.apple.inputmethod.TCIM.") else { return nil }
             return app.processIdentifier
         })
         if windows.contains(where: { ($0[kCGWindowOwnerPID as String] as? pid_t).map(inputPIDs.contains) == true }) { return false }
-        guard permitted(), setTimeout(application),
-              let hostWindows = AXText.attribute(application, kAXWindowsAttribute) as? [AXUIElement] else { return nil }
+        guard permitted(), setTimeout(application) else { return nil }
+        var rawWindows: CFTypeRef?
+        let windowsStatus = AXUIElementCopyAttributeValue(application, kAXWindowsAttribute as CFString, &rawWindows)
+        let hostWindows: [AXUIElement]
+        if windowsStatus == .success, let list = rawWindows as? [AXUIElement] {
+            hostWindows = list
+        } else {
+            var pid: pid_t = 0
+            if AXUIElementGetPid(application, &pid) == .success,
+               pid == ProcessInfo.processInfo.processIdentifier,
+               [.noValue, .attributeUnsupported, .apiDisabled].contains(windowsStatus) {
+                return permitted() ? true : nil
+            }
+            return nil
+        }
         func readOptionalString(_ element: AXUIElement, _ attribute: String) -> (verified: Bool, value: String?) {
             guard permitted(), setTimeout(element) else { return (false, nil) }
             var raw: CFTypeRef?
@@ -468,23 +520,102 @@ struct InstructionInsertionTarget {
     private final class SourceForeground {
         private let center = NSWorkspace.shared.notificationCenter
         private var observer: NSObjectProtocol?
+        private var axObserver: AXObserver?
+        private let sourcePID: pid_t
+        private var watchedWindow: AXUIElement?
+        private var watchedField: AXUIElement?
+        private var watchedWindowTitle: String?
         private(set) var switchedAway = false
+        private(set) var targetChanged = false
+
+        var invalidated: Bool { switchedAway || targetChanged }
 
         init(application: NSRunningApplication) {
-            let sourcePID = application.processIdentifier
+            sourcePID = application.processIdentifier
+            let pid = sourcePID
             let ownPID = ProcessInfo.processInfo.processIdentifier
             observer = center.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
                                           object: nil, queue: .main) { [weak self] note in
                 guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-                let pid = app.processIdentifier
-                if pid != sourcePID && pid != ownPID {
+                let active = app.processIdentifier
+                if active != pid && active != ownPID {
                     MainActor.assumeIsolated { self?.switchedAway = true }
                 }
             }
         }
 
+        func watch(window: AXUIElement, field: AXUIElement, windowTitle: String?) {
+            guard axObserver == nil, AXIsProcessTrusted() else { return }
+            watchedWindow = window
+            watchedField = field
+            watchedWindowTitle = windowTitle
+            var created: AXObserver?
+            let callback: AXObserverCallback = { _, element, name, ref in
+                guard let ref else { return }
+                let monitor = Unmanaged<SourceForeground>.fromOpaque(ref).takeUnretainedValue()
+                MainActor.assumeIsolated { monitor.handleAX(element, name as String) }
+            }
+            guard AXObserverCreate(sourcePID, callback, &created) == .success, let created else { return }
+            axObserver = created
+            CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .commonModes)
+            let appElement = AXUIElementCreateApplication(sourcePID)
+            let ref = Unmanaged.passUnretained(self).toOpaque()
+            for name in [kAXFocusedWindowChangedNotification, kAXFocusedUIElementChangedNotification] {
+                _ = AXObserverAddNotification(created, appElement, name as CFString, ref)
+            }
+            for name in [kAXUIElementDestroyedNotification, kAXTitleChangedNotification] {
+                _ = AXObserverAddNotification(created, window, name as CFString, ref)
+            }
+            for name in [kAXValueChangedNotification, kAXUIElementDestroyedNotification] {
+                _ = AXObserverAddNotification(created, field, name as CFString, ref)
+            }
+        }
+
+        private func handleAX(_ element: AXUIElement, _ name: String) {
+            guard !invalidated else { return }
+            switch name {
+            case kAXValueChangedNotification:
+                if let watchedField, CFEqual(element, watchedField) { targetChanged = true }
+            case kAXUIElementDestroyedNotification:
+                if (watchedField.map { CFEqual(element, $0) } == true) ||
+                   (watchedWindow.map { CFEqual(element, $0) } == true) {
+                    targetChanged = true
+                }
+            case kAXFocusedWindowChangedNotification:
+                if let watchedWindow, !CFEqual(element, watchedWindow) {
+                    targetChanged = true
+                }
+            case kAXFocusedUIElementChangedNotification:
+                if NSWorkspace.shared.frontmostApplication?.processIdentifier == sourcePID,
+                   let watchedField, !CFEqual(element, watchedField) {
+                    targetChanged = true
+                }
+            case kAXTitleChangedNotification:
+                if let watchedWindow, CFEqual(element, watchedWindow),
+                   AXText.attribute(watchedWindow, kAXTitleAttribute) as? String != watchedWindowTitle {
+                    targetChanged = true
+                }
+            default: break
+            }
+        }
+
         deinit {
             if let observer { center.removeObserver(observer) }
+            if let axObserver {
+                CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(axObserver), .commonModes)
+            }
+        }
+    }
+
+    var hasInvalidated: Bool { foreground.invalidated }
+
+    func isCurrentForReview(panelIsKey: Bool) -> Bool {
+        guard !foreground.invalidated, !application.isTerminated, !IsSecureEventInputEnabled() else { return false }
+        switch destination {
+        case .notes(let caret):
+            return NotesBridge.shared.readNotesSnapshot().map(caret.snapshot.matches) == true
+        case .input(let caret):
+            return InputFieldBridge.targetIsCurrentForReview(caret, panelIsKey: panelIsKey)
         }
     }
 
@@ -499,6 +630,8 @@ struct InstructionInsertionTarget {
         let destination: Destination
         let value: String
         let selected: CFRange
+        let window: AXUIElement
+        let windowTitle: String?
         if app.bundleIdentifier == NotesBridge.notesBundleID {
             guard NotesBridge.shared.canIdentifyNoteWithoutPrompt,
                   let caret = NotesBridge.shared.captureInstructionCaret(in: app) else { return nil }
@@ -506,6 +639,8 @@ struct InstructionInsertionTarget {
             destination = .notes(caret)
             value = caret.snapshot.documentText
             selected = caret.snapshot.range
+            window = caret.window
+            windowTitle = AXText.attribute(window, kAXTitleAttribute) as? String
         } else {
             guard let caret = InputFieldBridge.captureInstructionCaret(in: app) else { return nil }
             if let selection {
@@ -517,13 +652,16 @@ struct InstructionInsertionTarget {
             destination = .input(caret)
             value = caret.field.value
             selected = caret.field.range
+            window = caret.host.window
+            windowTitle = caret.windowTitle
         }
         let field: AXUIElement
         switch destination {
         case .notes(let target): field = target.snapshot.element
         case .input(let target): field = target.element
         }
-        guard !foreground.switchedAway, InputFieldBridge.canWriteAtSelection(in: app, field: field) else { return nil }
+        foreground.watch(window: window, field: field, windowTitle: windowTitle)
+        guard !foreground.invalidated, InputFieldBridge.canWriteAtSelection(in: app, field: field) else { return nil }
         if let matchingSelection {
             guard let span = ResultWriteAction.replace.inPlaceRange(at: selected, in: value),
                   (value as NSString).substring(with: NSRange(location: span.location, length: span.length))
@@ -539,7 +677,7 @@ struct InstructionInsertionTarget {
     }
 
     func canRouteHostShortcut() -> Bool {
-        guard InputFieldBridge.hasHostBoundWriteTransaction, !foreground.switchedAway,
+        guard InputFieldBridge.hasHostBoundWriteTransaction, !foreground.invalidated,
               NSWorkspace.shared.frontmostApplication?.processIdentifier == application.processIdentifier else {
             return false
         }
@@ -578,10 +716,10 @@ struct InstructionInsertionTarget {
         guard ResultWriteAction.hasOutput(text) else { return .failed(L10n.text(ResultWriteAction.noOutput)) }
         guard InputFieldBridge.hasHostBoundWriteTransaction else { return .manual }
         guard action != .replace || canReplace else { return .failed(L10n.text(ResultWriteAction.selectFirst)) }
-        guard !foreground.switchedAway else { return .failed(L10n.text("The original app, text field, or selection changed.")) }
+        guard !foreground.invalidated else { return .failed(L10n.text("The original app, text field, or selection changed.")) }
         guard ResultWriteClaim.begin() else { return .failed(L10n.text("Another write is in progress.")) }
         defer { ResultWriteClaim.end() }
-        let isCurrent = { !foreground.switchedAway && isValid() }
+        let isCurrent = { !foreground.invalidated && isValid() }
         switch destination {
         case .notes(let caret):
             return await NotesBridge.shared.writeInstruction(text, action: action, anchor: replacementAnchor,
@@ -816,6 +954,32 @@ enum InputFieldBridge {
             else { return .changed }
         }
         return focus
+    }
+
+    static func targetIsCurrentForReview(_ target: InstructionCaret, panelIsKey: Bool) -> Bool {
+        let app = target.host.application
+        let element = target.element
+        guard !app.isTerminated, !IsSecureEventInputEnabled(),
+              let front = NSWorkspace.shared.frontmostApplication,
+              front.processIdentifier == app.processIdentifier ||
+                  (panelIsKey && front.processIdentifier == ProcessInfo.processInfo.processIdentifier) else { return false }
+        let application = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(application, 0.15)
+        guard let window = AXText.element(application, kAXFocusedWindowAttribute), CFEqual(window, target.host.window),
+              document(of: window) == target.document,
+              AXText.attribute(window, kAXTitleAttribute) as? String == target.windowTitle else { return false }
+        if let owner = AXText.element(element, kAXWindowAttribute), !CFEqual(owner, window) { return false }
+        var focused: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(application, kAXFocusedUIElementAttribute as CFString, &focused)
+        if let live = focusedElement(in: app, application: application, appFocus: (status, focused)) {
+            guard CFEqual(live, element) else { return false }
+        } else if !(panelIsKey && (status == .noValue || (status == .success && focused == nil))) {
+            return false
+        }
+        guard webArea(of: element) == target.page, target.page.flatMap(pageURL) == target.pageURL,
+              !AXText.isPrivateForWriting(element), !AXText.isComposing(element), isWritable(element),
+              instructionField(in: element).map(target.field.matches) == true else { return false }
+        return true
     }
 
     static func focusedElement(in app: NSRunningApplication, application: AXUIElement,

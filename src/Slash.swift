@@ -628,6 +628,7 @@ final class KeywordListener {
     private var hostShortcutTimeout: Timer?
     private var applicationObserver: NSObjectProtocol?
     private var inputSourceObserver: NSObjectProtocol?
+    private var lastObservedInputID: String?
     private var consumedResultKeys: Set<CGKeyCode> = []
     private var resultInteraction: UInt64 = 0
 
@@ -852,12 +853,19 @@ final class KeywordListener {
             }
             self.buffer = ""
         }
+        lastObservedInputID = HostShortcutInputSource.currentID
         inputSourceObserver = DistributedNotificationCenter.default().addObserver(
             forName: .init(kTISNotifySelectedKeyboardInputSourceChanged as String), object: nil, queue: .main
         ) { [weak self] _ in
             // macOS can announce the same input source again when a field gains focus.
-            guard let self, self.hostShortcutApp != nil,
-                  self.hostShortcutInputID != HostShortcutInputSource.currentID else { return }
+            guard let self else { return }
+            let currentID = HostShortcutInputSource.currentID
+            if currentID != self.lastObservedInputID {
+                self.lastObservedInputID = currentID
+                self.resultInteraction &+= 1
+            }
+            guard self.hostShortcutApp != nil,
+                  self.hostShortcutInputID != currentID else { return }
             self.replayHostShortcut()
         }
     }
@@ -1211,7 +1219,7 @@ static func performGlobalSlash(_ cmd: SlashCommand, deleteCount: Int,
             in: NSRange(location: range.location, length: range.length), with: "")
         let contextTarget = NotesBridge.SelectionSnapshot(element: target.element,
             range: CFRange(location: range.location, length: 0), text: "", bounds: target.bounds,
-            noteID: target.noteID, documentText: contextDocument)
+            noteID: target.noteID, documentText: contextDocument, window: target.window)
         let context = NotesBridge.context(in: contextTarget)?.text ?? ""
         TemplateRunner.runInNotes(template, selection: context, target: target, replacementRange: range,
                                  isOperationValid: { engine.operationGeneration == generation }) { error in

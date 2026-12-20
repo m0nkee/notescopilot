@@ -96,20 +96,23 @@ final class SelectionKeyPanel: NSPanel {
             super.sendEvent(event)
             return
         }
-        if draftProofreading?.routeKey(event) == true {
-            markHandled(event.keyCode)
-            return
-        }
         let modifiers = event.modifierFlags.intersection(ResultWriteAction.relevantModifiers)
         let key = event.charactersIgnoringModifiers?.lowercased()
         let action = ResultWriteAction.shortcut(key, modifiers: modifiers, repeatKey: false, hasMarkedText: false)
+        let draftWriteKey = draftProofreading != nil &&
+            ((event.keyCode == 48 && modifiers.isEmpty) ||
+             (modifiers == ResultWriteAction.eventModifiers && (key == "i" || key == "a" || key == "r")))
         let commandMayWrite = modifiers.isEmpty && editor?.isEditable != true &&
             (key == "a" || key.flatMap(ResultWriteAction.init(rawValue:)) != nil)
-        if action != nil || commandMayWrite {
+        if action != nil || commandMayWrite || draftWriteKey {
             let application = AXUIElementCreateApplication(ProcessInfo.processInfo.processIdentifier)
             guard AXText.permitsWriting(input: .current, hasNoMarkedText: true,
                                         candidateWindowIsAbsent: AXText.chineseCandidateWindowIsAbsent(in: application))
             else { super.sendEvent(event); return }
+        }
+        if draftProofreading?.routeKey(event) == true {
+            markHandled(event.keyCode)
+            return
         }
         if let action, performResultKey?(action) == true {
             markHandled(event.keyCode)
