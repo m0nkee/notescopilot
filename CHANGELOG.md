@@ -3,12 +3,19 @@
 本项目的所有重要变更记录在此文件中。
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [2.17.1] - 2026-12-21
+
+- Chrome 网页字段扩展新增持续状态 UI（等待上屏、连接校对中、校对中、已检查无建议及明确不可用原因），发现错词时无需鼠标悬停即显示错词红线标红与建议，同时保持未悬停时 `Tab` 原生导航、主动悬停 `Tab` 接受、一键插入/替换、普通写作、一次原生撤销、安全失焦与中文拼音组词提交/取消防护。
+- 在保留全部密码、敏感表单、只读、禁用和敏感自动填充排除规则的前提下，支持普通网页 `<input type="search">` 与常规 `autocomplete="on"` 输入框；对受保护或不可编辑字段按 `⌃⇧E` 时不拦截按键并给出明确原因。
+- `ChromeFieldNativeHost` 与 `ChromeFieldResidentService` 向下兼容透传 `checked` / `model_unavailable` / `memory_pressure` / `denied` / `timeout` 与 `host-disconnected` 状态，并修复系统 `.warning` 内存压力首帧通知误取消常驻服务冷启校对请求的竞态。
+- 补齐启动日志、菜单栏、「检查当前应用」及「设置 → Chrome 网页字段」的本地模型与 Chrome 连接诊断提示，明确披露正式 `NCChromeWebStoreExtensionID` 外部依赖。[根因与验证报告](docs/validation/chrome-web-search-status-2.17.1.md)
+
+## [2.17.0] - 2026-12-20
 
 - 结果面板统一 `I` 插入、`R` 替换，保留 `A` 追加。编辑草稿、原字段和已选实时校对建议使用 `⌃⇧⌘I`、`⌃⇧⌘R`。按 `⌃⇧⌘P` 打开实时建议，多条时用 `⌃⇧⌘1` 至 `⌃⇧⌘3` 选定。文本编辑保留符合条件的悬停 Tab 替换，浏览器保留原生 Tab。[按键、适用范围与验收](docs/validation/writeback-shortcuts-2.17.0.md)
-
 - Refine 可在所有符合条件的编辑器中运行，也可限定应用。支持经宿主核实的输入法上屏、粘贴、听写和文本扩展。编辑器边缘和菜单栏显示逐次检查结果。红线建议可悬停查看，写回及撤销依赖宿主核验。
 - 本地校对模型独立分发。支持下载续传、离线导入和复用经过校验的旧版模型。升级前请阅读迁移说明。[使用说明](docs/LOCAL-PROOFREADING.md) · [English upgrade guide](docs/LOCAL-PROOFREADING.md#english-usage-and-upgrade)
+- Apple Notes 支持空 `AXDocument` 下的公开文档身份绑定与冷启动保护；Chrome resident 模型共享支持 inode 替换、损坏与压力恢复；修复 Safari 过期心跳、同网址错窗归属与单来源撤权。[宿主兼容验收](docs/validation/host-compat-release-readiness-2.17.0.md)
 
 ## [2.16.3] - 2026-12-13
 
