@@ -90,6 +90,25 @@ struct ChromeFieldRegistration: Sendable {
 
     var hasConfiguredOrigin: Bool { origin != nil }
 
+    var diagnosticSummary: String {
+        switch status().state {
+        case .noRelease:
+            return L10n.text("Chrome Web Fields: Unavailable (missing verified NCChromeWebStoreExtensionID in Info.plist; requires an official Chrome Web Store release). Without the Chrome extension, Chrome Accessibility skips search boxes and cannot verify Chinese Pinyin composition.")
+        case .installApp:
+            return L10n.text("Chrome Web Fields: Copy NotesCopilot to a writable Applications folder and open that copy before enabling Chrome connection.")
+        case .off:
+            return L10n.text("Chrome Web Fields: Connection is off. Install the extension from Chrome Web Store, then enable Chrome connection in Settings.")
+        case .connected:
+            return L10n.text("Chrome Web Fields: Local host connection is enabled. Confirm Chrome 159+ is running, the extension is enabled, click its toolbar button on the page, and press Control–Shift–E in the input field.")
+        case .repair:
+            return L10n.text("Chrome Web Fields: NotesCopilot was updated or moved. Repair the Chrome connection in Settings.")
+        case .conflict:
+            return L10n.text("Chrome Web Fields: Another Chrome host registration uses this name. Review it before enabling.")
+        case .unavailable:
+            return L10n.text("Chrome Web Fields: The Chrome host registration folder is unavailable. Check its permissions.")
+        }
+    }
+
     func authorizes(_ candidate: Authorization) -> Bool {
         candidate.origin == origin && activeLease() == candidate.registration
     }

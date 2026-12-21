@@ -78,6 +78,19 @@ enum ProofreadModelFailure: Error, LocalizedError, Equatable, Sendable {
 enum ProofreadModelPhase: Equatable, Sendable {
     case idle, checking, missing, importing, downloading(UInt64, UInt64), verifying, available, failed(ProofreadModelFailure)
 
+    var diagnosticName: String {
+        switch self {
+        case .idle: return "idle"
+        case .checking: return "checking"
+        case .missing: return "missing"
+        case .importing: return "importing"
+        case .downloading: return "downloading"
+        case .verifying: return "verifying"
+        case .available: return "available"
+        case .failed: return "failed"
+        }
+    }
+
     var downloadProgress: Double? {
         guard case .downloading(let bytes, let total) = self, total > 0 else { return nil }
         return min(1, Double(bytes) / Double(total))

@@ -787,6 +787,14 @@ struct LaunchTests {
                   "changing the interface language preserves chat content")
 
             let unconfigured = try launch(configured: false)
+            let launchDiag = unconfigured.startupState()
+            check((launchDiag["chromeConnectionState"] as? String) == "noRelease" &&
+                  (launchDiag["chromeWebStoreExtensionIDConfigured"] as? Bool) == false &&
+                  (launchDiag["chromeResidentServiceRunning"] as? Bool) == false &&
+                  launchDiag["proofreadModelPhase"] is String &&
+                  launchDiag["proofreadEnabled"] is Bool &&
+                  ChromeFieldRegistration().diagnosticSummary.contains("NCChromeWebStoreExtensionID"),
+                  "startup diagnostics report Chrome Web Store extension ID status, resident service, and proofreading model phase")
             check(hasWindow("NotesCopilot 设置") && !hasWindow("NotesCopilot"), "unconfigured cold launch displays settings")
             let settings = app.windows.first(where: { $0.title == "NotesCopilot 设置" && $0.isVisible })!
             closeWindows()

@@ -40,6 +40,10 @@
     let ready;
     let deadline;
     let marker;
+    let underline;
+    let stateBadge;
+    let disconnectTimer;
+    let preserveDisconnectUI = false;
     let version = 0;
     let docVersion = 0;
     let composing = false;
@@ -65,16 +69,45 @@
     }
 
     function ordinary(element) {
-      if (!(element instanceof HTMLTextAreaElement || element instanceof HTMLInputElement && element.type === 'text') ||
+      if (!(element instanceof HTMLTextAreaElement || element instanceof HTMLInputElement && (element.type === 'text' || element.type === 'search')) ||
           !element.isConnected || element.ownerDocument !== document || element.getRootNode() !== document ||
           element.matches(':disabled, [readonly], [hidden], [spellcheck="false" i], [inputmode="numeric" i], [inputmode="decimal" i], [inputmode="tel" i], [inputmode="email" i]') ||
           element.closest('[hidden], [inert], [aria-hidden="true" i], [role="dialog"], [contenteditable="true"]') ||
           element.form?.querySelector(excludedForm)) return false;
-      const autocomplete = element.getAttribute('autocomplete') || element.form?.getAttribute('autocomplete') || '';
-      if (autocomplete && autocomplete.toLowerCase() !== 'off') return false;
+      const autocomplete = (element.getAttribute('autocomplete') || element.form?.getAttribute('autocomplete') || '').trim().toLowerCase();
+      if (autocomplete && autocomplete !== 'off' && autocomplete !== 'on') return false;
       const hints = ['id', 'name', 'placeholder', 'aria-label'].map((a) => element.getAttribute(a) ?? '');
       for (const label of element.labels ?? []) hints.push(label.textContent);
       return !sensitive.test(hints.join(' '));
+    }
+
+    function ineligibleReason(element) {
+      if (!element || !element.isConnected || element.ownerDocument !== document || element.getRootNode() !== document) {
+        return '当前控件不支持网页字段本地校对';
+      }
+      if (element instanceof HTMLInputElement && element.type === 'password') {
+        return '密码输入框已跳过本地校对';
+      }
+      if (!(element instanceof HTMLTextAreaElement || element instanceof HTMLInputElement && (element.type === 'text' || element.type === 'search'))) {
+        return '当前控件不支持网页字段本地校对';
+      }
+      if (element.matches(':disabled, [readonly]')) return '只读或禁用输入框无法校对';
+      if (element.matches('[spellcheck="false" i]')) return '该输入框禁用了拼写检查，已跳过校对';
+      if (element.matches('[hidden], [inputmode="numeric" i], [inputmode="decimal" i], [inputmode="tel" i], [inputmode="email" i]') ||
+          element.closest('[hidden], [inert], [aria-hidden="true" i], [role="dialog"], [contenteditable="true"]') ||
+          element.form?.querySelector(excludedForm)) {
+        return '受保护或敏感输入框已跳过本地校对';
+      }
+      const autocomplete = (element.getAttribute('autocomplete') || element.form?.getAttribute('autocomplete') || '').trim().toLowerCase();
+      if (autocomplete && autocomplete !== 'off' && autocomplete !== 'on') {
+        return '敏感自动填充字段已跳过本地校对';
+      }
+      return '敏感信息字段已跳过本地校对';
+    }
+
+    function composingEligible(element) {
+      return authorization.active && authorization.tabActive && document.hasFocus() && location.href === url &&
+        document.visibilityState === 'visible' && document.activeElement === element && ordinary(element);
     }
 
     function boundField(element) {
@@ -142,12 +175,22 @@
       lease.requested = undefined;
       clearTimeout(lease.expiry);
       if (!message.granted || expires <= performance.now()) {
+        const denyReason = message.reason || 'denied';
+        const denyText = {
+          paused: '实时校对已暂停，请在 NotesCopilot 中恢复',
+          privacy: '当前浏览器已被隐私名单排除',
+          unregistered: 'Chrome 宿主连接未启用或已撤销',
+          busy: '校对服务忙，请稍后重试',
+        }[denyReason] || (safari
+          ? 'NotesCopilot 未连接到此 Safari 字段，请检查主应用授权'
+          : '校对服务暂不可用，请检查 NotesCopilot 设置');
         if (safari && !lease.reported && !message.granted) {
           lease.reported = true;
           showNotice('NotesCopilot has not connected to this Safari field. Open the containing app and check authorization.');
         }
         lease.expires = 0;
         invalidate();
+        if (field && canRead(field)) showState('unavailable', denyText, field, denyReason);
         if (safari && ownership === lease && (!message.granted || expires <= performance.now())) {
           endOwnership();
         }
@@ -182,12 +225,135 @@
       marker = undefined;
     }
 
+    function hideUnderline() {
+      underline?.remove();
+      underline = undefined;
+    }
+
+    function hideState() {
+      clearTimeout(disconnectTimer);
+      stateBadge?.remove();
+      stateBadge = undefined;
+    }
+
+    function showState(phase, text, target = field, reason = '') {
+      if (!target || !target.isConnected || !document.documentElement) { hideState(); return; }
+      clearTimeout(disconnectTimer);
+      stateBadge?.remove();
+      const rect = target.getBoundingClientRect();
+      const top = rect.top >= 28 ? rect.top - 24 : rect.bottom + 4;
+      const left = Math.max(4, Math.min(rect.left, Math.max(4, (globalThis.innerWidth || 1024) - 240)));
+      const colors = {
+        composing: {bg: '#fef7e0', fg: '#8d5b00', border: '#f2c97d', dot: '#e37400'},
+        connecting: {bg: '#f1f3f4', fg: '#3c4043', border: '#dadce0', dot: '#5f6368'},
+        checking: {bg: '#e8f0fe', fg: '#1967d2', border: '#aecbfa', dot: '#1a73e8'},
+        checked: {bg: '#e6f4ea', fg: '#137333', border: '#a8dab5', dot: '#1e8e3e'},
+        suggestion: {bg: '#fce8e6', fg: '#a50e0e', border: '#f6aea9', dot: '#d93025'},
+        unavailable: {bg: '#fef3e6', fg: '#b06000', border: '#fdd663', dot: '#ea8600'},
+        disconnected: {bg: '#fce8e6', fg: '#a50e0e', border: '#f6aea9', dot: '#d93025'},
+      }[phase] || {bg: '#202124', fg: '#ffffff', border: '#3c4043', dot: '#9aa0a6'};
+      stateBadge = document.createElement('span');
+      stateBadge.className = 'notescopilot-chrome-state';
+      stateBadge.setAttribute('data-nc-state', phase);
+      if (reason) stateBadge.setAttribute('data-nc-reason', reason);
+      stateBadge.style.cssText = `all:initial;position:fixed;left:${Math.round(left)}px;top:${Math.round(top)}px;z-index:2147483647;pointer-events:none`;
+      const pill = document.createElement('span');
+      pill.setAttribute('role', 'status');
+      pill.style.cssText = `display:inline-flex;align-items:center;gap:6px;background:${colors.bg};color:${colors.fg};border:1px solid ${colors.border};border-radius:999px;padding:2px 8px;font:500 12px/1.3 system-ui,-apple-system,sans-serif;box-shadow:0 1px 3px rgba(0,0,0,0.12);white-space:nowrap`;
+      const dot = document.createElement('span');
+      dot.style.cssText = `width:6px;height:6px;border-radius:50%;background:${colors.dot};flex:none`;
+      const label = document.createElement('span');
+      label.textContent = text;
+      pill.append(dot, label);
+      stateBadge.attachShadow({mode: 'closed'}).append(pill);
+      document.documentElement.append(stateBadge);
+    }
+
+    function measureUnderlineRect(element, absStart, absEnd) {
+      const fieldRect = element.getBoundingClientRect();
+      if (!fieldRect || fieldRect.width <= 0 || fieldRect.height <= 0) return null;
+      if (typeof getComputedStyle !== 'function' || !document.body) {
+        return {left: fieldRect.left + 4, top: fieldRect.bottom - 3, width: Math.min(Math.max(24, fieldRect.width - 8), 80), height: 3};
+      }
+      const style = getComputedStyle(element);
+      const mirror = document.createElement('div');
+      const isInput = element instanceof HTMLInputElement;
+      const props = [
+        'boxSizing', 'fontFamily', 'fontSize', 'fontStyle', 'fontVariant', 'fontWeight',
+        'letterSpacing', 'lineHeight', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
+        'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth',
+        'textIndent', 'textTransform', 'wordSpacing', 'tabSize', 'direction',
+      ];
+      mirror.style.position = 'fixed';
+      mirror.style.left = '-99999px';
+      mirror.style.top = '0';
+      mirror.style.visibility = 'hidden';
+      mirror.style.pointerEvents = 'none';
+      mirror.style.borderStyle = 'solid';
+      mirror.style.width = `${fieldRect.width}px`;
+      mirror.style.height = `${fieldRect.height}px`;
+      mirror.style.overflow = 'hidden';
+      mirror.style.whiteSpace = isInput ? 'pre' : 'pre-wrap';
+      mirror.style.wordBreak = isInput ? 'normal' : 'break-word';
+      for (const prop of props) mirror.style[prop] = style[prop];
+      const value = element.value;
+      const target = document.createElement('span');
+      target.textContent = value.slice(absStart, absEnd);
+      mirror.append(document.createTextNode(value.slice(0, absStart)), target, document.createTextNode(value.slice(absEnd)));
+      document.body.append(mirror);
+      try {
+        const mRect = mirror.getBoundingClientRect();
+        const tRect = target.getBoundingClientRect();
+        const bl = parseFloat(style.borderLeftWidth) || 0;
+        const bt = parseFloat(style.borderTopWidth) || 0;
+        const br = parseFloat(style.borderRightWidth) || 0;
+        const bb = parseFloat(style.borderBottomWidth) || 0;
+        const innerLeft = fieldRect.left + bl;
+        const innerRight = fieldRect.right - br;
+        const innerTop = fieldRect.top + bt;
+        const innerBottom = fieldRect.bottom - bb;
+        let left = fieldRect.left + (tRect.left - mRect.left) - (element.scrollLeft || 0);
+        let right = left + tRect.width;
+        let top = isInput
+          ? fieldRect.top + (fieldRect.height - tRect.height) / 2
+          : fieldRect.top + (tRect.top - mRect.top) - (element.scrollTop || 0);
+        let bottom = top + tRect.height;
+        left = Math.max(innerLeft, left);
+        right = Math.min(innerRight, right);
+        top = Math.max(innerTop, top);
+        bottom = Math.min(innerBottom, bottom);
+        if (right - left >= 2 && bottom - top >= 2) {
+          return {left, top, width: right - left, height: bottom - top};
+        }
+        return {left: innerLeft + 4, top: Math.max(innerTop, innerBottom - 3), width: Math.min(Math.max(24, innerRight - innerLeft - 8), 80), height: 3};
+      } finally {
+        mirror.remove();
+      }
+    }
+
+    function showUnderline() {
+      hideUnderline();
+      if (desktop || !matches(ready?.source)) return;
+      const absStart = ready.source.start + ready.edit.start;
+      const absEnd = ready.source.start + ready.edit.end;
+      const box = measureUnderlineRect(field, absStart, absEnd);
+      if (!box || !document.documentElement) return;
+      underline = document.createElement('span');
+      underline.className = 'notescopilot-chrome-underline';
+      underline.style.cssText = `all:initial;position:fixed;left:${box.left}px;top:${box.top}px;width:${box.width}px;height:${box.height}px;z-index:2147483647;pointer-events:none;box-sizing:border-box`;
+      const mark = document.createElement('span');
+      mark.style.cssText = 'display:block;width:100%;height:100%;border-bottom:2px solid #d93025;background:rgba(217,48,37,0.12);border-radius:1px;box-sizing:border-box';
+      underline.attachShadow({mode: 'closed'}).append(mark);
+      document.documentElement.append(underline);
+    }
+
     function invalidateProofread() {
       version++;
       snapshot = undefined;
       ready = undefined;
       clearTimeout(deadline);
       hideMarker();
+      hideUnderline();
     }
 
     function invalidate() {
@@ -202,15 +368,30 @@
     function analyze() {
       invalidate();
       refreshOwnership();
-      if (!canRead(field) || !ownsField() || incompatible.has(field)) return;
+      if (!canRead(field)) {
+        if (!composing) hideState();
+        return;
+      }
+      if (incompatible.has(field)) {
+        showState('unavailable', '网页改写了写入结果，已停用此字段自动写回', field, 'incompatible');
+        return;
+      }
+      if (!ownsField()) {
+        showState('connecting', '连接校对中…', field, 'connecting');
+        return;
+      }
       lastSelection = selection(field);
       const value = field.value;
       const excerpt = sourceText(value, lastSelection);
-      if (!excerpt || /[\u0000\r\n]/.test(excerpt.text) || !/\p{Script=Han}/u.test(excerpt.text)) return;
+      if (!excerpt || /[\u0000\r\n]/.test(excerpt.text) || !/\p{Script=Han}/u.test(excerpt.text)) {
+        showState('checked', '已启用 · 输入中文后校对', field, 'no_han');
+        return;
+      }
       const {start, text, explicit} = excerpt;
       const id = randomID();
       const source = {id, field, value, version, docVersion, selection: lastSelection, start, text, explicit};
       snapshot = source;
+      showState('checking', '校对中…', field, 'checking');
       deadline = setTimeout(() => {
         if (matches(source)) port.postMessage({id: source.id, text, live: !explicit});
       }, 180);
@@ -582,19 +763,31 @@
       if (!event.repeat) consumedKeyCode = undefined;
       const chord = event.ctrlKey && event.shiftKey && !event.metaKey && !event.altKey;
       const target = document.activeElement;
-      if (chord && event.code === 'KeyE' && !event.repeat && canRead(target)) {
-        if (target === field) {
-          endOwnership('ownership-revoke');
-          field = undefined;
+      if (chord && event.code === 'KeyE' && !event.repeat) {
+        if (canRead(target)) {
+          if (target === field) {
+            endOwnership('ownership-revoke');
+            field = undefined;
+            hideState();
+          } else {
+            endOwnership();
+            field = target;
+          }
+          analyze();
+          const keys = safari ? 'Ctrl+Shift+U opens Writing Tools. Hover for local proofreading with Tab.' :
+            'Ctrl+Shift+U opens Writing Tools. Ctrl+Shift+Y opens local proofreading.';
+          showNotice(field ? 'NotesCopilot field enabled. ' + keys :
+            (safari ? 'NotesCopilot Safari extension disabled for this field.' : 'NotesCopilot field disabled.'));
+        } else if (authorization.active && authorization.tabActive && document.hasFocus() &&
+                   location.href === url && document.visibilityState === 'visible' &&
+                   target && target !== document.body && target !== document.documentElement) {
+          const reason = ineligibleReason(target);
+          showState('unavailable', reason, target, 'ineligible');
+          showNotice(reason);
+          return;
         } else {
-          endOwnership();
-          field = target;
+          return;
         }
-        analyze();
-        const keys = safari ? 'Ctrl+Shift+U opens Writing Tools. Hover for local proofreading with Tab.' :
-          'Ctrl+Shift+U opens Writing Tools. Ctrl+Shift+Y opens local proofreading.';
-        showNotice(field ? 'NotesCopilot field enabled. ' + keys :
-          (safari ? 'NotesCopilot Safari extension disabled for this field.' : 'NotesCopilot field disabled.'));
       } else if (chord && (event.code === 'KeyU' || !safari && event.code === 'KeyY') &&
                  (desktop || !event.repeat && openDesktop(event.code === 'KeyU' ? 'writing' : 'proofreading'))) {
         // The focused, explicitly enabled field opened the native panel.
@@ -647,6 +840,9 @@
       bumpDocVersion();
       if (event.isComposing || isCompositionInputType(event.inputType)) {
         composing = true;
+        invalidate();
+        if (composingEligible(field)) showState('composing', '等待上屏', field, 'composing');
+        return;
       }
       invalidate();
     });
@@ -669,6 +865,7 @@
       if (event.isComposing || isCompositionInputType(event.inputType)) {
         composing = true;
         invalidate();
+        if (composingEligible(field)) showState('composing', '等待上屏', field, 'composing');
         return;
       }
       analyze();
@@ -698,11 +895,25 @@
     listen(document, 'pointerout', (event) => {
       if (event.target === hover?.element) clearHover();
     });
-    listen(document, 'scroll', clearHover);
-    listen(window, 'resize', clearHover);
+    function onLayoutShift() {
+      clearHover();
+      hideUnderline();
+      if (ready && matches(ready.source)) showUnderline();
+      if (stateBadge && field && canRead(field)) {
+        const rect = field.getBoundingClientRect();
+        const top = rect.top >= 28 ? rect.top - 24 : rect.bottom + 4;
+        const left = Math.max(4, Math.min(rect.left, Math.max(4, (globalThis.innerWidth || 1024) - 240)));
+        stateBadge.style.left = `${Math.round(left)}px`;
+        stateBadge.style.top = `${Math.round(top)}px`;
+      } else if (stateBadge) {
+        hideState();
+      }
+    }
+    listen(document, 'scroll', onLayoutShift);
+    listen(window, 'resize', onLayoutShift);
     if (window.visualViewport) {
-      listen(window.visualViewport, 'resize', clearHover);
-      listen(window.visualViewport, 'scroll', clearHover);
+      listen(window.visualViewport, 'resize', onLayoutShift);
+      listen(window.visualViewport, 'scroll', onLayoutShift);
     }
     listen(document, 'focusin', (event) => { if (event.target === field && !desktop) analyze(); });
     listen(document, 'focusout', (event) => {
@@ -714,6 +925,7 @@
       if (!desktop || event.relatedTarget) {
         bumpDocVersion();
         invalidate();
+        hideState();
         endOwnership();
       }
     });
@@ -727,13 +939,14 @@
       if (!desktop || desktop.phase !== 'working' || desktop.away) {
         bumpDocVersion();
         invalidate();
+        hideState();
         endOwnership();
-      } else { desktop.away = true; hideMarker(); }
+      } else { desktop.away = true; hideMarker(); hideUnderline(); hideState(); }
     });
     listen(window, 'focus', (event) => {
       if (event.target !== window) return;
       if (desktop?.phase === 'commit') commitDesktop();
-      else if (desktop && !['open', 'returning'].includes(desktop.phase)) { bumpDocVersion(); invalidate(); }
+      else if (desktop && !['open', 'returning'].includes(desktop.phase)) { bumpDocVersion(); invalidate(); hideState(); }
       else if (!desktop && field) analyze();
     });
     listen(document, 'visibilitychange', () => {
@@ -742,6 +955,7 @@
       consumedKeyCode = undefined;
       bumpDocVersion();
       invalidate();
+      if (document.visibilityState !== 'visible') hideState();
       refreshOwnership();
     });
     const onNavigation = () => {
@@ -749,6 +963,7 @@
       consumedKeyCode = undefined;
       bumpDocVersion();
       invalidate();
+      hideState();
       endOwnership();
       field = undefined;
     };
@@ -757,15 +972,20 @@
       listen(window, 'popstate', onNavigation);
       listen(window, 'hashchange', onNavigation);
     }
-    function stop() {
+    function stop(forceClearDisconnect = false) {
       finishDesktop(null, false);
       finishReadback('interrupted', false);
       consumedKeyCode = undefined;
       composing = false;
       justEndedComposition = false;
       if (ownership) { clearInterval(ownership.heartbeat); clearTimeout(ownership.expiry); ownership = undefined; }
-      showNotice();
+      if (!preserveDisconnectUI || forceClearDisconnect) {
+        showNotice();
+        hideState();
+      }
+      preserveDisconnectUI = false;
       clearHover();
+      hideUnderline();
       authorization.active = false;
       authorization.tabActive = false;
       field = undefined;
@@ -773,18 +993,20 @@
       invalidate();
       listeners.abort();
     }
-    listen(window, 'pagehide', () => { stop(); port.disconnect(); });
+    listen(window, 'pagehide', () => { stop(true); port.disconnect(); });
     listen(window, 'compositionstart', () => {
       composing = true;
       justEndedComposition = false;
       bumpDocVersion();
       invalidate();
+      if (composingEligible(field)) showState('composing', '等待上屏', field, 'composing');
     });
     listen(window, 'compositionupdate', () => {
       composing = true;
       justEndedComposition = false;
       bumpDocVersion();
       invalidate();
+      if (composingEligible(field)) showState('composing', '等待上屏', field, 'composing');
     });
     listen(window, 'compositionend', () => {
       composing = false;
@@ -794,6 +1016,7 @@
       queueMicrotask(() => {
         justEndedComposition = false;
         if (!composing && field && canRead(field)) analyze();
+        else if (!composing) hideState();
       });
     });
 
@@ -804,7 +1027,19 @@
         consumedKeyCode = undefined;
         bumpDocVersion();
         invalidate();
+        if (!authorization.tabActive) hideState();
         refreshOwnership();
+        return;
+      }
+      if (message?.type === 'host-disconnected') {
+        const target = field || (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+        const text = '扩展连接已断开，请检查 NotesCopilot 连接状态后重新启用';
+        preserveDisconnectUI = true;
+        showNotice(text);
+        if (target && target.isConnected) {
+          showState('disconnected', '不可用：扩展连接已断开', target, 'disconnected');
+          disconnectTimer = setTimeout(() => { stateBadge?.remove(); stateBadge = undefined; }, 5500);
+        }
         return;
       }
       if (message?.type === 'ownership-held') { ownershipReply(message); return; }
@@ -812,15 +1047,40 @@
         if (ownership?.id === message.id) {
           ready = undefined;
           hideMarker();
+          hideUnderline();
+          if (field && canRead(field)) showState('unavailable', '本地模型已变更，等待重新核验', field, 'model_unavailable');
         }
         return;
       }
       if (message?.type?.startsWith('desktop-')) { desktopMessage(message); return; }
-      if (message?.id !== snapshot?.id || !matches(snapshot) || !editIsValid(message.edit, snapshot.text)) return;
+      if (message?.id !== snapshot?.id || !matches(snapshot)) return;
+      if (message.status === 'model_unavailable') {
+        showState('unavailable', '不可用：本地校对模型未就绪', field, 'model_unavailable');
+        return;
+      }
+      if (message.status === 'memory_pressure') {
+        showState('unavailable', '不可用：系统内存紧张，已暂停校对', field, 'memory_pressure');
+        return;
+      }
+      if (message.status === 'denied') {
+        showState('unavailable', '不可用：校对已暂停或未允许此浏览器', field, 'denied');
+        return;
+      }
+      if (message.status === 'timeout') {
+        showState('unavailable', '不可用：本次校对超时，已取消', field, 'timeout');
+        return;
+      }
+      if (!editIsValid(message.edit, snapshot.text)) {
+        if (message.edit == null) showState('checked', '已检查 · 无建议', field, 'no_suggestions');
+        return;
+      }
       ready = {source: snapshot, edit: message.edit};
+      showUnderline();
+      const keys = ready.source.explicit ? 'Ctrl+Shift+I / R' : '悬停 Tab / Ctrl+Shift+I';
+      showState('suggestion', `${ready.edit.original} → ${ready.edit.replacement} · ${keys}`, field, 'typo');
       updateMarker();
     });
-    port.onDisconnect.addListener(stop);
+    port.onDisconnect.addListener(() => stop());
   }
   return injected();
 })();

@@ -266,6 +266,21 @@ function mountField({safari = false} = {}) {
     setFocus(v) { hasFocus = v; },
     setVisibility(v) { visibilityState = v; },
     hasMarker() { return docElement.children.some((n) => n.className === 'notescopilot-chrome-suggestion'); },
+    hasUnderline() { return docElement.children.some((n) => n.className === 'notescopilot-chrome-underline'); },
+    stateBadge() {
+      const node = docElement.children.find((n) => n.className === 'notescopilot-chrome-state');
+      if (!node) return null;
+      return {
+        state: node.attrs.get('data-nc-state') ?? null,
+        reason: node.attrs.get('data-nc-reason') ?? null,
+        text: node.shadowRoot?.children?.[0]?.children?.[1]?.textContent ?? null,
+      };
+    },
+    hasDisconnectNotice() {
+      const node = docElement.children.find((n) => n.className === 'notescopilot-chrome-status');
+      return node?.shadowRoot?.children?.[0]?.textContent ?? null;
+    },
+    HTMLInputElement,
     cleanup() { port.disconnect(); },
   };
 }
@@ -376,6 +391,107 @@ test('input method switch (CapsLock / Ctrl+Space) and delete/undo keys invalidat
     env.keydown({key: ' ', code: 'Space', keyCode: 32, ctrlKey: true});
     assert.equal(env.hasMarker(), false);
     assert.equal(env.execCalls, 0);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('ordinary and search inputs expose composing, checking, checked (no suggestions), underline+suggestion without hover, model-unavailable, disconnect, and safe blur', async () => {
+  const env = mountField();
+  try {
+    // 1. Ordinary <input type="search" autocomplete="on"> with "这是什么六成" (no suggestions)
+    const searchInput = new env.HTMLInputElement();
+    searchInput.type = 'search';
+    searchInput.attrs.set('id', 'web-search');
+    searchInput.attrs.set('autocomplete', 'on');
+    searchInput.ownerDocument = env.doc;
+    searchInput.value = '这是什么六成';
+    searchInput.setSelectionRange(searchInput.value.length, searchInput.value.length);
+    env.doc.activeElement = searchInput;
+
+    const enableEv = env.dispatch(searchInput, 'keydown', {
+      target: searchInput, key: 'E', code: 'KeyE', ctrlKey: true, shiftKey: true,
+    });
+    assert.equal(enableEv.defaultPrevented, true, 'search input should be enabled via Ctrl+Shift+E');
+    assert.equal(env.stateBadge()?.state, 'connecting');
+
+    const hold = env.posted.findLast((m) => m.type === 'ownership-hold');
+    assert(hold, 'expected ownership-hold for search input');
+    env.deliverFromWorker({type: 'ownership-held', id: hold.id, granted: true});
+    assert.equal(env.stateBadge()?.state, 'checking', 'should show checking while awaiting inference');
+
+    await delay(210);
+    const req1 = env.posted.findLast((m) => m.text === '这是什么六成' && m.live === true);
+    assert(req1, 'expected live request for 这是什么六成');
+
+    // Checked cleanly with 0 suggestions -> shows "已检查 · 无建议"
+    env.deliverFromWorker({id: req1.id, edit: null, status: 'checked'});
+    assert.deepEqual(env.stateBadge(), {state: 'checked', reason: 'no_suggestions', text: '已检查 · 无建议'});
+    assert.equal(env.hasUnderline(), false);
+
+    // 2. Pinyin composition shows "等待上屏" and clears underline; cancel clears "等待上屏"
+    env.dispatch(env.win, 'compositionstart', {target: searchInput});
+    env.dispatch(env.win, 'compositionupdate', {target: searchInput, data: 'liucheng'});
+    assert.deepEqual(env.stateBadge(), {state: 'composing', reason: 'composing', text: '等待上屏'});
+    env.dispatch(env.win, 'compositionend', {target: searchInput, data: ''});
+    await delay(210);
+    const reqAfterCancel = env.posted.findLast((m) => m.text === '这是什么六成' && m.id !== req1.id);
+    assert(reqAfterCancel, 're-checks committed text after composition cancel');
+    env.deliverFromWorker({id: reqAfterCancel.id, edit: null, status: 'checked'});
+    assert.equal(env.stateBadge()?.state, 'checked');
+
+    // 3. Typo sentence shows red underline AND suggestion state EVEN WITHOUT HOVER (while Tab stays unhovered-safe)
+    searchInput.value = '审批留成需要重新确认。';
+    searchInput.setSelectionRange(searchInput.value.length, searchInput.value.length);
+    env.dispatch(searchInput, 'input', {target: searchInput, inputType: 'insertText'});
+    assert.equal(env.stateBadge()?.state, 'checking');
+    await delay(210);
+    const typoReq = env.posted.findLast((m) => m.text === '审批留成需要重新确认。');
+    assert(typoReq);
+    env.deliverFromWorker({id: typoReq.id, status: 'checked', edit: {start: 2, end: 4, original: '留成', replacement: '流程'}});
+    assert.equal(env.hasUnderline(), true, 'red underline must render without hover');
+    assert.equal(env.stateBadge()?.state, 'suggestion', 'suggestion status must render without hover');
+    assert.equal(env.hasMarker(), false, 'hover-only Tab marker stays hidden when not hovered');
+    const unhoveredTab = env.dispatch(searchInput, 'keydown', {target: searchInput, key: 'Tab', code: 'Tab', keyCode: 9});
+    assert.equal(unhoveredTab.defaultPrevented, false, 'plain Tab stays native when not hovered');
+
+    // 4. Safe blur clears state, underline, and marker immediately
+    env.dispatch(env.win, 'blur', {target: env.win});
+    assert.equal(env.stateBadge(), null);
+    assert.equal(env.hasUnderline(), false);
+    assert.equal(env.hasMarker(), false);
+
+    // 5. Re-focus and model_unavailable surfaces explicit unavailable reason
+    env.dispatch(env.win, 'focus', {target: env.win});
+    const hold2 = env.posted.findLast((m) => m.type === 'ownership-hold');
+    env.deliverFromWorker({type: 'ownership-held', id: hold2.id, granted: true});
+    await delay(210);
+    const modelReq = env.posted.findLast((m) => m.text === '审批留成需要重新确认。' && m.id !== typoReq.id);
+    assert(modelReq);
+    env.deliverFromWorker({id: modelReq.id, edit: null, status: 'model_unavailable'});
+    assert.equal(env.stateBadge()?.state, 'unavailable');
+    assert.equal(env.stateBadge()?.reason, 'model_unavailable');
+    assert.equal(env.hasUnderline(), false);
+
+    // 6. Password field reports ineligible reason without calling preventDefault
+    const pwd = new env.HTMLInputElement();
+    pwd.type = 'password';
+    pwd.ownerDocument = env.doc;
+    env.doc.activeElement = pwd;
+    const pwdEv = env.dispatch(pwd, 'keydown', {
+      target: pwd, key: 'E', code: 'KeyE', ctrlKey: true, shiftKey: true,
+    });
+    assert.equal(pwdEv.defaultPrevented, false, 'password field Ctrl+Shift+E must not call preventDefault');
+    assert.equal(env.stateBadge()?.state, 'unavailable');
+    assert.equal(env.stateBadge()?.reason, 'ineligible');
+
+    // 7. Unexpected host disconnect displays clear disconnected status and survives immediate port.disconnect()
+    env.doc.activeElement = searchInput;
+    env.deliverFromWorker({type: 'host-disconnected', reason: 'Native host has exited.'});
+    env.cleanup();
+    assert.equal(env.stateBadge()?.state, 'disconnected');
+    assert.equal(env.stateBadge()?.reason, 'disconnected');
+    assert.match(env.hasDisconnectNotice() ?? '', /断开/);
   } finally {
     env.cleanup();
   }

@@ -924,3 +924,14 @@
 "Local model ready. The sentence has not been checked." = "本地模型已就绪，当前句尚未检查。";
 "When the local model is ready, click in the Notes body and choose Check Current Sentence again." = "本地模型就绪后，点击备忘录正文，再选「检查当前句」。";
 "Move the caret to ordinary editable text." = "请将光标移到普通的可编辑正文。";
+"Local proofreading model: %@" = "本地校对模型：%@";
+"External dependency: Publish the extension on Chrome Web Store and embed its verified 32-character ID as NCChromeWebStoreExtensionID before enabling official Chrome connections. Without the extension, Chrome Accessibility skips search fields and cannot verify Chinese Pinyin composition." = "外部依赖：需先在 Chrome 应用商店上架扩展，并将核实的 32 位正式扩展 ID 写入 Info.plist 的 NCChromeWebStoreExtensionID 后，正式版才可启用 Chrome 连接。未接管扩展时，Chrome 辅助功能会跳过搜索框，且无法核实中文拼音组词状态。";
+"Chrome Web Fields: Unavailable (missing verified NCChromeWebStoreExtensionID in Info.plist; requires an official Chrome Web Store release). Without the Chrome extension, Chrome Accessibility skips search boxes and cannot verify Chinese Pinyin composition." = "Chrome 网页字段：暂不可用（Info.plist 缺少已核实的 NCChromeWebStoreExtensionID，需等待正式 Chrome 应用商店发布）。未接管 Chrome 扩展时，桌面辅助功能会跳过搜索框，且无法核实中文拼音组词状态。";
+"Chrome Web Fields: Copy NotesCopilot to a writable Applications folder and open that copy before enabling Chrome connection." = "Chrome 网页字段：请将 NotesCopilot 拷贝到可写入的「应用程序」目录并打开该副本后再启用连接。";
+"Chrome Web Fields: Connection is off. Install the extension from Chrome Web Store, then enable Chrome connection in Settings." = "Chrome 网页字段：连接已关闭。请先从 Chrome 应用商店安装扩展，再在设置中启用 Chrome 连接。";
+"Chrome Web Fields: Local host connection is enabled. Confirm Chrome 159+ is running, the extension is enabled, click its toolbar button on the page, and press Control–Shift–E in the input field." = "Chrome 网页字段：本机连接已启用。请确认已运行 Chrome 159 及以上版本、扩展已启用，在目标网页点击扩展按钮后，于输入框中按 Control–Shift–E。";
+"Chrome Web Fields: NotesCopilot was updated or moved. Repair the Chrome connection in Settings." = "Chrome 网页字段：NotesCopilot 已更新或移动，请在设置中修复 Chrome 连接。";
+"Chrome Web Fields: Another Chrome host registration uses this name. Review it before enabling." = "Chrome 网页字段：已有其他同名 Chrome 宿主注册，请先核查其来源。";
+"Chrome Web Fields: The Chrome host registration folder is unavailable. Check its permissions." = "Chrome 网页字段：Chrome 宿主注册目录不可访问，请检查路径与权限。";
+"Chrome proofreading: Extension store ID missing (see Check Current App)" = "Chrome 校对：缺少正式扩展商店 ID（详见「检查当前应用」）";
+"Chrome proofreading: Extension not connected (see Check Current App)" = "Chrome 校对：扩展尚未连接（详见「检查当前应用」）";

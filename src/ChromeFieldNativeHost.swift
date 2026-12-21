@@ -13,6 +13,7 @@ enum ChromeFieldNativeHost {
         let type: String
         let id: UUID
         var granted: Bool? = nil
+        var reason: String? = nil
     }
 
     struct Edit: Encodable {
@@ -25,6 +26,28 @@ enum ChromeFieldNativeHost {
     private struct Reply: Encodable {
         let id: String
         let edit: Edit?
+        let status: String
+    }
+
+    private enum AnalysisOutcome {
+        case checked(Edit?)
+        case modelUnavailable
+        case memoryPressure
+        case denied
+
+        var edit: Edit? {
+            if case .checked(let edit) = self { return edit }
+            return nil
+        }
+
+        var status: String {
+            switch self {
+            case .checked: return "checked"
+            case .modelUnavailable: return "model_unavailable"
+            case .memoryPressure: return "memory_pressure"
+            case .denied: return "denied"
+            }
+        }
     }
 
     static func runIfRequested(_ args: [String] = CommandLine.arguments,
@@ -203,8 +226,10 @@ enum ChromeFieldNativeHost {
             if let message = try? JSONDecoder().decode(OwnershipMessage.self, from: body) {
                 switch message.type {
                 case "ownership-hold":
-                    let permitted = stillRegistered() && !SelectionScope.isPaused(in: .standard) &&
-                        ownership?.bundleID.map { SelectionScope.passesAppList($0, in: .standard) } == true
+                    let registered = stillRegistered()
+                    let paused = SelectionScope.isPaused(in: .standard)
+                    let allowedApp = ownership?.bundleID.map { SelectionScope.passesAppList($0, in: .standard) } == true
+                    let permitted = registered && !paused && allowedApp
                     if !permitted {
                         analysis?.cancel()
                         analysis = nil
@@ -215,7 +240,8 @@ enum ChromeFieldNativeHost {
                         analysis?.cancel()
                         analysis = nil
                     }
-                    try channel.send(OwnershipMessage(type: "ownership-held", id: message.id, granted: granted))
+                    let reason: String? = granted ? nil : !registered ? "unregistered" : paused ? "paused" : !allowedApp ? "privacy" : "busy"
+                    try channel.send(OwnershipMessage(type: "ownership-held", id: message.id, granted: granted, reason: reason))
                     if granted { watcher.checkNow() }
                 case "ownership-yield", "ownership-revoke":
                     analysis?.cancel()
@@ -236,14 +262,14 @@ enum ChromeFieldNativeHost {
             let capturedLease = await lease?.activeID()
             analysis = Task {
                 ProofreadTrace.record("chrome-field-host", "request")
-                let edit: Edit?
+                let outcome: AnalysisOutcome
                 if let ownership, let lease, let capturedLease {
                     let current: @Sendable () -> Bool = {
                         ownership.current(capturedLease) && stillRegistered() && permitted(ownership)
                     }
-                    edit = await analyze(request, id: requestID, with: engine, lease: lease, leaseID: capturedLease,
-                                         socket: socket, authorization: authorization, watcher: watcher, isCurrent: current)
-                } else { edit = nil }
+                    outcome = await analyze(request, id: requestID, with: engine, lease: lease, leaseID: capturedLease,
+                                            socket: socket, authorization: authorization, watcher: watcher, isCurrent: current)
+                } else { outcome = .denied }
                 #if NC_APP_TEST
                 await pauseFixtureReply()
                 #endif
@@ -251,8 +277,10 @@ enum ChromeFieldNativeHost {
                 let active = await lease?.activeID()
                 let current = capturedLease != nil && capturedLease == active && stillRegistered()
                     && ownership.map(permitted) == true
-                try? channel.send(Reply(id: request.id, edit: current ? edit : nil))
-                ProofreadTrace.record("chrome-field-host", "reply edit=\(current && edit != nil)")
+                let reply = current ? Reply(id: request.id, edit: outcome.edit, status: outcome.status)
+                                    : Reply(id: request.id, edit: nil, status: "denied")
+                try? channel.send(reply)
+                ProofreadTrace.record("chrome-field-host", "reply edit=\(current && outcome.edit != nil) status=\(reply.status)")
             }
             packet = try channel.receive()
         }
@@ -316,7 +344,9 @@ enum ChromeFieldNativeHost {
         switch reply?.status {
         case .result, .unchanged: return reply
         case .unavailable, nil: return nil
-        case .denied: throw ProofreadFailure.unavailable
+        case .modelUnavailable: throw ProofreadFailure.unavailable
+        case .memoryPressure: throw ProofreadFailure.memoryPressure
+        case .denied: throw CancellationError()
         }
     }
 
@@ -324,10 +354,11 @@ enum ChromeFieldNativeHost {
                                 lease: ChromeFieldBrowserLease, leaseID: UUID, socket: URL?,
                                 authorization: ChromeFieldRegistration.Authorization?,
                                 watcher: ModelDirectoryWatcher,
-                                isCurrent: @Sendable () -> Bool) async -> Edit? {
+                                isCurrent: @Sendable () -> Bool) async -> AnalysisOutcome {
         let text = request.text
+        guard isCurrent() else { return .denied }
         guard (1...640).contains(text.utf16.count), !text.utf16.contains(0),
-              !text.contains(where: \.isNewline), text.contains(where: ProofreadTokenizer.isHan), isCurrent() else { return nil }
+              !text.contains(where: \.isNewline), text.contains(where: ProofreadTokenizer.isHan) else { return .checked(nil) }
         let feedback = ChromeFieldFeedbackRevision()
         let memo = await lease.cachedAnalysis(text: text, live: request.live, lease: leaseID)
         let cached = memo?.feedback == feedback ? memo : nil
@@ -341,11 +372,11 @@ enum ChromeFieldNativeHost {
                 if case .resident(let version) = cached?.revision { check.cached = version }
                 residentReply = try await residentCheck(check, at: socket)
             }
-            guard await lease.activeID() == leaseID, isCurrent() else { return nil }
+            guard await lease.activeID() == leaseID, isCurrent() else { return .denied }
             if let reply = residentReply, let version = reply.revision {
                 revision = .resident(version)
                 if reply.status == .unchanged {
-                    guard cached?.revision == revision else { return nil }
+                    guard cached?.revision == revision else { return .denied }
                     ProofreadTrace.record("chrome-field-host", "analysis-cache-hit resident=true")
                     result = cached?.edit
                 } else {
@@ -353,25 +384,29 @@ enum ChromeFieldNativeHost {
                     watcher.refresh()
                 }
             } else if residentReply != nil {
-                return nil
+                return .denied
             } else if let version = await engine.currentChromeRevision(), cached?.revision == .local(version) {
                 ProofreadTrace.record("chrome-field-host", "analysis-cache-hit")
                 revision = .local(version)
                 result = cached?.edit
             } else {
                 result = try await edits(text, usage: request.live ? .live : .explicit, engine: engine, isCurrent: isCurrent).first
-                guard let version = await engine.currentChromeRevision() else { return nil }
+                guard let version = await engine.currentChromeRevision() else { return .modelUnavailable }
                 revision = .local(version)
                 watcher.refresh()
             }
+        } catch ProofreadFailure.memoryPressure {
+            return .memoryPressure
+        } catch ProofreadFailure.unavailable, ProofreadFailure.mismatch, is ProofreadModelFailure {
+            return .modelUnavailable
         } catch {
-            return nil
+            return .denied
         }
-        guard feedback == ChromeFieldFeedbackRevision(), !Task.isCancelled, isCurrent() else { return nil }
+        guard feedback == ChromeFieldFeedbackRevision(), !Task.isCancelled, isCurrent() else { return .denied }
         await lease.remember(.init(text: text, live: request.live, edit: result, revision: revision, feedback: feedback), lease: leaseID)
         guard let first = result, let range = Range(first.range, in: text),
-              text[range].utf16.elementsEqual(first.old.utf16) else { return nil }
-        return Edit(start: first.range.location, end: NSMaxRange(first.range), original: first.old, replacement: first.new)
+              text[range].utf16.elementsEqual(first.old.utf16) else { return .checked(nil) }
+        return .checked(Edit(start: first.range.location, end: NSMaxRange(first.range), original: first.old, replacement: first.new))
     }
 }
 

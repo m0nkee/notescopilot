@@ -536,7 +536,10 @@ final class LiveProofreadController: ObservableObject {
     }
 
     private func refreshCheckLayout(for editor: ProofreadEditorFocus, composition: ProofreadComposition) {
-        guard composition == .committed, ProcessInfo.processInfo.systemUptime >= layoutAfter else {
+        let chromeCompositionUnknown = composition == .unknown &&
+            ProofreadFieldPolicy.usesChromeFieldAdapter(bundleID: ProofreadHost.identity(editor.app), webArea: editor.page != nil)
+        guard (composition == .committed || chromeCompositionUnknown),
+              ProcessInfo.processInfo.systemUptime >= layoutAfter else {
             statusPanel.hide()
             return
         }
@@ -1298,6 +1301,10 @@ final class LiveProofreadController: ObservableObject {
         let state = host.compositionState(canRead: { allowed(host) })
         guard state == .committed else {
             pauseForComposition(state)
+            if state == .unknown, ProofreadPreferences.showsStatus(in: defaults),
+               ProofreadFieldPolicy.usesChromeFieldAdapter(bundleID: host.scope, webArea: host.page != nil) {
+                refreshCheckLayout(for: editor, composition: state)
+            }
             return
         }
         let sample = host.textSample(canRead: { allowed(host) })

@@ -61,11 +61,13 @@ function connect(tabId, page, port) {
   let timer;
   let leaseTimer;
   let closingLease;
+  let closingIntentionally = false;
   let closed = false;
 
   page.close = (revoke = false) => {
     if (closed) return;
     closed = true;
+    closingIntentionally = true;
     if (activePages.get(tabId) === page) activePages.delete(tabId);
     clearTimeout(timer);
     clearTimeout(leaseTimer);
@@ -90,8 +92,11 @@ function connect(tabId, page, port) {
     if (native) return;
     native = chrome.runtime.connectNative(hostName);
     native.onDisconnect.addListener(() => {
-      void chrome.runtime.lastError;
+      const reason = chrome.runtime.lastError?.message || '';
       clearTimeout(timer);
+      if (!closed && !closingIntentionally) {
+        try { port.postMessage({type: 'host-disconnected', reason}); } catch {}
+      }
       page.close();
     });
     native.onMessage.addListener((reply) => {
@@ -106,7 +111,7 @@ function connect(tabId, page, port) {
         clearTimeout(leaseTimer);
         page.leaseGranted = reply.granted === true;
         if (!page.leaseGranted && desktop?.page === page) desktop.close();
-        port.postMessage({type: reply.type, id: leaseId, granted: page.leaseGranted});
+        port.postMessage({type: reply.type, id: leaseId, granted: page.leaseGranted, ...(reply.reason && {reason: reply.reason})});
         return;
       }
       if (reply?.type === 'model-invalidated' && leaseId === page.lease) {
@@ -134,6 +139,9 @@ function connect(tabId, page, port) {
       // The host cancels its current analysis on the next request. An empty
       // check does that without running inference or closing the lease port.
       native.postMessage({id: request.id, text: '', live: false});
+      if (pending.lease === page.lease && page.tabActive && page.leaseGranted) {
+        try { port.postMessage({id: request.id, edit: null, status: 'timeout'}); } catch {}
+      }
       finishRequest();
     }, 12000);
     native.postMessage({id: request.id, text: request.text, live: request.live});

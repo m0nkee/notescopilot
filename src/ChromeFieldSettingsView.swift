@@ -2,17 +2,27 @@ import SwiftUI
 
 struct ChromeFieldSettingsView: View {
     private let registration: ChromeFieldRegistration
+    private let modelStatus: String?
     @State private var status: ChromeFieldRegistration.Status
     @State private var failed = false
 
-    init(registration: ChromeFieldRegistration = .init()) {
+    init(registration: ChromeFieldRegistration = .init(), modelStatus: String? = nil) {
         self.registration = registration
+        self.modelStatus = modelStatus
         _status = State(initialValue: registration.status())
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(L10n.text(statusText)).font(.callout)
+            if status.state == .noRelease {
+                Text(L10n.text("External dependency: Publish the extension on Chrome Web Store and embed its verified 32-character ID as NCChromeWebStoreExtensionID before enabling official Chrome connections. Without the extension, Chrome Accessibility skips search fields and cannot verify Chinese Pinyin composition."))
+                    .font(.caption).foregroundStyle(.orange)
+            }
+            if let modelStatus, !modelStatus.isEmpty {
+                Text(L10n.format("Local proofreading model: %@", modelStatus))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Text(L10n.text("The connection applies to this macOS user. Click the Chrome extension on a page, then press Control–Shift–E in a field to enable local proofreading there."))
                 .font(.caption).foregroundStyle(.secondary)
             HStack {

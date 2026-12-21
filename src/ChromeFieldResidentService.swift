@@ -160,7 +160,7 @@ struct ChromeFieldResidentRequest: Codable, Sendable {
 }
 
 struct ChromeFieldResidentReply: Codable, Sendable {
-    enum Status: String, Codable { case result, unchanged, unavailable, denied }
+    enum Status: String, Codable { case result, unchanged, unavailable, modelUnavailable, memoryPressure, denied }
     let id: UUID
     let status: Status
     var edits: [ProofreadEdit]? = nil
@@ -216,7 +216,8 @@ enum ChromeFieldResidentClient {
 final class ChromeFieldResidentService {
     private final class RuntimeFence: @unchecked Sendable {
         struct State: Equatable {
-            var generation = UUID()
+            var focusGeneration = UUID()
+            var cacheGeneration = UUID()
             var awake = true
             var pressure = LocalProofreader.Pressure.normal
             var renewedAfter: TimeInterval = 0
@@ -230,7 +231,9 @@ final class ChromeFieldResidentService {
 
         func setAwake(_ awake: Bool) {
             lock.withLock {
-                value.generation = UUID()
+                let next = UUID()
+                value.focusGeneration = next
+                value.cacheGeneration = next
                 value.awake = awake
                 value.renewedAfter = ChromeFieldOwnership.continuousNow
             }
@@ -240,14 +243,24 @@ final class ChromeFieldResidentService {
             lock.withLock {
                 pressureSequence += 1
                 if value.pressure != pressure {
-                    value.generation = UUID()
+                    let next = UUID()
+                    value.cacheGeneration = next
+                    if pressure == .critical || value.pressure == .critical {
+                        value.focusGeneration = next
+                    }
                     value.pressure = pressure
                 }
                 return pressureSequence
             }
         }
 
-        func invalidate() { lock.withLock { value.generation = UUID() } }
+        func invalidate() {
+            lock.withLock {
+                let next = UUID()
+                value.focusGeneration = next
+                value.cacheGeneration = next
+            }
+        }
     }
 
     private final class Listener: @unchecked Sendable {
@@ -413,13 +426,15 @@ final class ChromeFieldResidentService {
         let fence = self.fence
         let state = fence.snapshot()
         let authorized: @Sendable () -> Bool = {
-            state.awake && state.pressure != .critical && state == fence.snapshot() && connection.isOpen() &&
-                authorizes(request.authorization) && owner.current(request.lease, renewedAfter: state.renewedAfter) &&
+            let current = fence.snapshot()
+            return state.awake && current.awake && current.focusGeneration == state.focusGeneration && connection.isOpen() &&
+                authorizes(request.authorization) && owner.current(request.lease, renewedAfter: current.renewedAfter) &&
                 !IsSecureEventInputEnabled() && !SelectionScope.isPaused() && SelectionScope.passesAppList("com.google.Chrome")
         }
         guard authorized(), focus(owner.pid, pid, request.desktop), !IsSecureEventInputEnabled(),
               (1...640).contains(request.text.utf16.count), !request.text.utf16.contains(0),
               request.desktop || !request.text.contains(where: \.isNewline) else { return denied }
+        guard fence.snapshot().pressure != .critical else { return .init(id: request.id, status: .memoryPressure) }
         let feedback = ChromeFieldFeedbackRevision()
         if feedback != lastFeedback {
             lastFeedback = feedback
@@ -427,20 +442,26 @@ final class ChromeFieldResidentService {
         }
         let generation = feedbackGeneration
         let cached = request.cached.flatMap {
-            !request.desktop && $0.runtime == state.generation && $0.feedback == generation ? $0.model : nil
+            let current = fence.snapshot()
+            return !request.desktop && $0.runtime == current.cacheGeneration && $0.feedback == generation ? $0.model : nil
         }
         do {
             let result = try await engine.residentChromeCandidates(request.text, usage: request.live ? .live : .explicit,
                 directory: directory, digest: digest, cached: cached, isCurrent: authorized)
-            guard authorized(), focus(owner.pid, pid, request.desktop), !IsSecureEventInputEnabled(),
+            let postState = fence.snapshot()
+            guard authorized(), postState.pressure != .critical, focus(owner.pid, pid, request.desktop), !IsSecureEventInputEnabled(),
                   feedback == ChromeFieldFeedbackRevision(), generation == feedbackGeneration,
                   !Task.isCancelled else { return denied }
             guard let result else { return .init(id: request.id, status: .unavailable) }
-            let revision = ChromeFieldResidentRevision(model: result.revision, runtime: state.generation, feedback: generation)
+            let revision = ChromeFieldResidentRevision(model: result.revision, runtime: postState.cacheGeneration, feedback: generation)
             guard let edits = result.edits else { return .init(id: request.id, status: .unchanged, revision: revision) }
             ProofreadTrace.record("chrome-resident-service", request.desktop ? "desktop-result" : "live-result")
             let filtered = ChromeFieldNativeHost.filter(edits, text: request.text)
             return .init(id: request.id, status: .result, edits: request.desktop ? filtered : Array(filtered.prefix(1)), revision: revision)
+        } catch ProofreadFailure.memoryPressure {
+            return .init(id: request.id, status: .memoryPressure)
+        } catch ProofreadFailure.unavailable, ProofreadFailure.mismatch, is ProofreadModelFailure {
+            return .init(id: request.id, status: .modelUnavailable)
         } catch { return denied }
     }
 }
