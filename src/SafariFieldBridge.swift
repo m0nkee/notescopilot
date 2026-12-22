@@ -2,8 +2,8 @@ import AppKit
 import Carbon
 import Darwin
 
-/// The Safari app extension has no model or network permission. The containing
-/// app verifies an active Safari lease and runs its already installed model.
+/// The Safari app extension has no network permission. The containing app verifies
+/// an active Safari lease and hosts manual Writing Tools sessions over the local socket.
 @MainActor
 final class SafariFieldBridge {
     private final class Listener: @unchecked Sendable {
@@ -42,16 +42,6 @@ final class SafariFieldBridge {
         let profile: UUID?
     }
 
-    private final class Analysis {
-        let id: UUID
-        let deadline = ContinuousClock.now + .seconds(75)
-        var result: SafariFieldWire.Reply?
-        var task: Task<Void, Never>?
-
-        init(id: UUID) { self.id = id }
-        deinit { task?.cancel() }
-    }
-
     private final class Desktop {
         let binding: Binding
         let id: UUID
@@ -65,7 +55,6 @@ final class SafariFieldBridge {
         }
     }
 
-    private let engine: LocalProofreader
     private let desktopHarness: ChromeFieldDesktopSession.Harness?
     private let frontPID: () -> pid_t?
     private let ownershipDirectory: URL?
@@ -81,27 +70,24 @@ final class SafariFieldBridge {
     private static let retiredLimit = 256
     private var renewing = false
     private var stopped = false
-    private let fieldOwnership = ProofreadSafariOwnership.shared
-    private var analysis: Analysis?
     private let slots = DispatchSemaphore(value: 8)
 
     static func startIfConfigured() -> SafariFieldBridge? {
         guard let appID = Bundle.main.bundleIdentifier,
               let peer = SafariFieldPeer(expectedIdentifier: appID + ".Extension"),
-              let socket = SafariFieldWire.appGroupSocket(), let store = try? ProofreadModelStore.standard() else { return nil }
-        let engine = LocalProofreader(pack: store.installed, digest: store.index.modelManifestSHA256)
-        return SafariFieldBridge(socket: socket, engine: engine, peer: peer) {
-            guard !IsSecureEventInputEnabled(), !SelectionScope.isPaused(), SelectionScope.passesAppList("com.apple.Safari"),
+              let socket = SafariFieldWire.appGroupSocket() else { return nil }
+        return SafariFieldBridge(socket: socket, peer: peer) {
+            guard !IsSecureEventInputEnabled(), SelectionScope.isEnabled(), !SelectionScope.isPaused(),
+                  SelectionScope.passesAppList("com.apple.Safari"),
                   let app = NSWorkspace.shared.frontmostApplication, app.bundleIdentifier == "com.apple.Safari" else { return nil }
             return app.processIdentifier
         }
     }
 
-    init?(socket: URL, engine: LocalProofreader, ownershipDirectory: URL? = nil,
+    init?(socket: URL, ownershipDirectory: URL? = nil,
           desktopHarness: ChromeFieldDesktopSession.Harness? = nil, peer: SafariFieldPeer? = nil,
           frontPID: @escaping () -> pid_t?) {
         guard let listener = Listener(url: socket) else { return nil }
-        self.engine = engine
         self.desktopHarness = desktopHarness
         self.frontPID = frontPID
         self.ownershipDirectory = ownershipDirectory
@@ -119,10 +105,8 @@ final class SafariFieldBridge {
         stopped = true
         acceptSource.cancel()
         cancelDesktop()
-        analysis = nil
-        if let binding {
-            fieldOwnership.clear(lease: binding.id)
-            if let lease { Task { await lease.end(binding.id) } }
+        if let binding, let lease {
+            Task { await lease.end(binding.id) }
         }
         binding = nil
     }
@@ -182,12 +166,11 @@ final class SafariFieldBridge {
 
     private func respond(to request: SafariFieldWire.Request) async -> SafariFieldWire.Reply {
         let target = Binding(id: request.lease ?? request.id, document: request.document, profile: request.profile)
-        guard !stopped, request.kind == .desktop || request.command == nil,
-              request.kind == .hold || request.field == nil else { return .init() }
+        guard !stopped, request.kind == .desktop || request.command == nil else { return .init() }
         switch request.kind {
         case .hold:
             guard !renewing, !isRetired(target) else { return .init() }
-            guard request.lease == nil, request.text == nil, request.live == nil,
+            guard request.lease == nil,
                   let pid = frontPID() ?? browserPID, acceptsFocus(for: target, pid: pid) else { return .init() }
             renewing = true
             defer { renewing = false }
@@ -197,12 +180,10 @@ final class SafariFieldBridge {
                 cancelDesktop()
                 browserPID = pid
                 binding = nil
-                analysis = nil
                 browserOwnership = ChromeFieldOwnership(pid: pid, directory: ownershipDirectory)
                 lease = browserOwnership.map(ChromeFieldBrowserLease.init)
                 if let previous {
                     retire(previous)
-                    fieldOwnership.clear(lease: previous.id)
                     await previousLease?.end(previous.id)
                 }
             }
@@ -213,112 +194,45 @@ final class SafariFieldBridge {
                 retire(binding)
                 self.binding = nil
                 cancelDesktop()
-                analysis = nil
-                fieldOwnership.clear(lease: binding.id)
             } else if binding == target, await lease.activeID() == nil {
                 // An expired lease must never re-acquire the browser lock on a
                 // stale heartbeat; retire it so only a fresh lease can take over.
                 retire(target)
                 binding = nil
                 cancelDesktop()
-                analysis = nil
-                fieldOwnership.clear(lease: target.id)
                 return .init()
             }
             guard !isRetired(target) else { return .init() }
-            let newBinding = binding != target
-            var attributedHost: ProofreadHost?
-            if newBinding, let field = request.field,
-               field.pageURL.utf16.count <= 2048, field.id.utf16.count <= 128, !field.id.isEmpty,
-               let windowFrame = field.windowFrame?.rect,
-               let app = NSRunningApplication(processIdentifier: pid), app.bundleIdentifier == "com.apple.Safari",
-               ProofreadPreferences.allows("com.apple.Safari", in: .standard),
-               let host = ProofreadHost.focused(app, applicationTimeout: 0.04, canRead: { self.frontPID() == pid }) {
-                fieldOwnership.bind(lease: target.id, host: host, pageURL: field.pageURL,
-                                    fieldID: field.id, windowFrame: windowFrame)
-                attributedHost = host
-            }
             binding = target
             let granted = await lease.renew(target.id)
             guard granted, binding == target, !isRetired(target), acceptsFocus(for: target, pid: pid) else {
-                fieldOwnership.clear(lease: target.id)
-                if binding == target { binding = nil; cancelDesktop(); analysis = nil }
+                if binding == target { binding = nil; cancelDesktop() }
                 await lease.end(target.id)
                 return .init()
             }
-            if let attributedHost,
-               let app = NSRunningApplication(processIdentifier: pid),
-               let currentHost = ProofreadHost.focused(app, applicationTimeout: 0.04, canRead: { self.frontPID() == pid }),
-               !currentHost.same(as: attributedHost) {
-                fieldOwnership.clear(lease: target.id)
-            }
             return .init(granted: true)
         case .yield, .revoke:
-            guard request.lease == nil, request.text == nil, request.live == nil else { return .init() }
+            guard request.lease == nil else { return .init() }
             // A disconnect or revocation can arrive ahead of an in-flight
             // hold over a different native message connection.
             retire(target)
             if binding == target {
                 cancelDesktop()
                 binding = nil
-                analysis = nil
-                fieldOwnership.clear(lease: target.id)
                 if !renewing { await lease?.end(target.id) }
             }
-            // Safari authorization is separate from desktop AX preferences.
-            // Resuming desktop proofread creates a fresh observation.
             return .init()
         case .desktop:
-            guard request.lease != nil, request.text == nil, request.live == nil, binding == target,
-                  let pid = browserPID else { return .init() }
+            guard request.lease != nil, binding == target, let pid = browserPID else { return .init() }
             guard await lease?.activeID() == target.id, binding == target else {
                 if binding == target {
                     retire(target)
                     binding = nil
                     cancelDesktop()
-                    analysis = nil
-                    fieldOwnership.clear(lease: target.id)
                 }
                 return .init()
             }
             return desktopReply(request, target: target, pid: pid)
-        case .check, .poll:
-            guard request.lease != nil, binding == target, let pid = frontPID(), pid == browserPID else { return .init() }
-            guard await lease?.activeID() == target.id, binding == target, frontPID() == pid else {
-                if binding == target, await lease?.activeID() == nil {
-                    retire(target)
-                    binding = nil
-                    cancelDesktop()
-                    analysis = nil
-                    fieldOwnership.clear(lease: target.id)
-                }
-                return .init()
-            }
-            if request.kind == .poll {
-                guard request.text == nil, request.live == nil, let analysis, analysis.id == request.id else { return .init() }
-                if analysis.deadline <= .now { self.analysis = nil; return .init() }
-                guard let result = analysis.result else { return .init(pending: true) }
-                self.analysis = nil
-                return result
-            }
-            guard let text = request.text, let live = request.live, analysis?.id != request.id,
-                  (1...640).contains(text.utf16.count), !text.utf16.contains(0), !text.contains(where: \.isNewline) else {
-                return .init()
-            }
-            let request = Analysis(id: request.id)
-            analysis = request
-            request.task = Task { [engine, weak request] in
-                let first = try? await ChromeFieldNativeHost.edits(text, usage: live ? .live : .explicit, engine: engine).first
-                guard !Task.isCancelled, let request, request.deadline > .now else { return }
-                guard let first, let range = Range(first.range, in: text),
-                      text[range].utf16.elementsEqual(first.old.utf16) else {
-                    request.result = .init()
-                    return
-                }
-                request.result = .init(edit: .init(start: first.range.location, end: NSMaxRange(first.range),
-                                                   original: first.old, replacement: first.new))
-            }
-            return .init(pending: true)
         }
     }
 
@@ -334,7 +248,7 @@ final class SafariFieldBridge {
                 let row = Desktop(binding: target, id: request.id)
                 desktop = row
                 let browser = NSRunningApplication(processIdentifier: pid)
-                row.session = ChromeFieldDesktopSession.safariSession(command, engine: engine, browser: browser,
+                row.session = ChromeFieldDesktopSession.safariSession(command, browser: browser,
                     harness: desktopHarness, ownsLease: { [weak self, weak row] in
                         guard let self, let row, self.desktop === row, self.binding == target else { return false }
                         return self.browserOwnership?.current(target.id) == true
@@ -355,5 +269,4 @@ final class SafariFieldBridge {
         if row.finished { desktop = nil }
         return .init(pending: !row.finished, command: message)
     }
-
 }

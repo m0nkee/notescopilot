@@ -10,7 +10,6 @@ final class SelectionKeyPanel: NSPanel {
     weak var instructionField: NSTextField?
     var performToolKey: ((String) -> Bool)?
     var performResultKey: ((ResultWriteAction) -> Bool)?
-    weak var draftProofreading: ResultDraftProofreading?
     var dismiss: (() -> Void)?
     /// Escape leaves the active editor after the input method has finished composing.
     var cancelEditing: (() -> Void)?
@@ -66,22 +65,7 @@ final class SelectionKeyPanel: NSPanel {
         editor.didChangeText()
     }
 
-    @discardableResult
-    override func makeFirstResponder(_ responder: NSResponder?) -> Bool {
-        let previous = firstResponder
-        let changed = super.makeFirstResponder(responder)
-        if changed, firstResponder !== previous { draftProofreading?.invalidate() }
-        return changed
-    }
-
     override func sendEvent(_ event: NSEvent) {
-        switch event.type {
-        case .mouseMoved:
-            draftProofreading?.pointerMoved(event, in: self)
-        case .scrollWheel, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
-            draftProofreading?.clearHover()
-        default: break
-        }
         if event.type == .keyUp, consumedKey == event.keyCode {
             consumedKey = nil
             return
@@ -92,27 +76,19 @@ final class SelectionKeyPanel: NSPanel {
         guard !event.isARepeat else { super.sendEvent(event); return }
         let editor = firstResponder as? NSTextView
         if editor?.hasMarkedText() == true {
-            draftProofreading?.invalidate()
             super.sendEvent(event)
             return
         }
         let modifiers = event.modifierFlags.intersection(ResultWriteAction.relevantModifiers)
         let key = event.charactersIgnoringModifiers?.lowercased()
         let action = ResultWriteAction.shortcut(key, modifiers: modifiers, repeatKey: false, hasMarkedText: false)
-        let draftWriteKey = draftProofreading != nil &&
-            ((event.keyCode == 48 && modifiers.isEmpty) ||
-             (modifiers == ResultWriteAction.eventModifiers && (key == "i" || key == "a" || key == "r")))
         let commandMayWrite = modifiers.isEmpty && editor?.isEditable != true &&
             (key == "a" || key.flatMap(ResultWriteAction.init(rawValue:)) != nil)
-        if action != nil || commandMayWrite || draftWriteKey {
+        if action != nil || commandMayWrite {
             let application = AXUIElementCreateApplication(ProcessInfo.processInfo.processIdentifier)
             guard AXText.permitsWriting(input: .current, hasNoMarkedText: true,
                                         candidateWindowIsAbsent: AXText.chineseCandidateWindowIsAbsent(in: application))
             else { super.sendEvent(event); return }
-        }
-        if draftProofreading?.routeKey(event) == true {
-            markHandled(event.keyCode)
-            return
         }
         if let action, performResultKey?(action) == true {
             markHandled(event.keyCode)
@@ -397,14 +373,6 @@ struct SelectionToolsView: View {
                     }
                 }
             }
-            if !model.isStandaloneSession && !model.isChromeSession {
-                HStack {
-                    Button(L10n.text("Local Chinese Proofreading (Preview)")) { model.localFromSelection() }
-                    if UserDefaults.standard.bool(forKey: ProofreadPreferences.review) {
-                        Button(L10n.text("Review Again Locally")) { model.localFromSelection(deep: true) }
-                    }
-                }
-            }
             if !model.formats.isEmpty {
                 Divider()
                 Menu(L10n.text("Notes Formatting")) {
@@ -563,7 +531,6 @@ struct SelectionToolsView: View {
                     .disabled(model.writing)
                     .accessibilityLabel(L10n.text("Edit AI Result"))
                     .accessibilityHint(L10n.text("Press Esc to preview your edits"))
-                    DraftProofreadControls(draft: model.draftProofreading, check: model.checkResultDraft)
                 }
             }
             feedback
@@ -578,7 +545,7 @@ struct SelectionToolsView: View {
                     NotificationCenter.default.post(name: .init("nc.openSettings"), object: nil)
                 }
             }
-            shortcutButton(L10n.text(model.isChromeProofreading ? "Cancel" : model.isStandaloneSession ? "Edit Instruction" : "Back to Tools"),
+            shortcutButton(L10n.text(model.isStandaloneSession ? "Edit Instruction" : "Back to Tools"),
                            key: SelectionReviewKey.back.rawValue, symbol: compact ? "arrow.uturn.backward" : nil,
                            action: model.chooseAnotherTool)
             if model.action != nil {
@@ -637,65 +604,5 @@ struct SelectionToolsView: View {
                 .lineLimit(4).help(model.status)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
-    }
-}
-
-private struct DraftProofreadControls: View {
-    @ObservedObject var draft: ResultDraftProofreading
-    let check: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Button(L10n.text("Proofread Draft Text"), action: check).focusable(false)
-            if !draft.status.isEmpty {
-                Text(draft.status).font(.caption).foregroundStyle(.secondary)
-            }
-            ForEach(draft.suggestions) { suggestion in
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(verbatim: suggestion.edit.old + " → " + suggestion.edit.new)
-                    HStack {
-                        if draft.canInsert { action(.insert, suggestion: suggestion) }
-                        if draft.canAppend { action(.append, suggestion: suggestion) }
-                        if draft.canReplace(suggestion) { action(.replace, suggestion: suggestion) }
-                        if draft.offersTab(suggestion) { Text(verbatim: "Tab").font(.caption.monospaced()) }
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(4)
-                .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 4))
-                .background(DraftHoverRegion(draft: draft, id: suggestion.id))
-                .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { _ in
-                    draft.regionMoved(suggestion.id)
-                }
-                .onHover { if !$0 { draft.pointerLeft(suggestion.id) } }
-                .onDisappear { draft.pointerLeft(suggestion.id) }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func action(_ action: ResultDraftProofreading.Action, suggestion: ResultDraftProofreading.Suggestion) -> some View {
-        Button(action.title) {
-            // SwiftUI is still handling the button's update transaction here.
-            // Revalidate and commit at the next main-queue turn.
-            DispatchQueue.main.async { draft.apply(action, to: suggestion.id) }
-        }
-        .focusable(false)
-        .help(action.shortcut)
-    }
-}
-
-private struct DraftHoverRegion: NSViewRepresentable {
-    let draft: ResultDraftProofreading
-    let id: UUID
-
-    final class RegionView: NSView {
-        override func hitTest(_ point: NSPoint) -> NSView? { nil }
-    }
-
-    func makeNSView(context: Context) -> RegionView { RegionView() }
-
-    func updateNSView(_ view: RegionView, context: Context) {
-        draft.registerRegion(view, for: id, mountedAt: ProcessInfo.processInfo.systemUptime)
     }
 }

@@ -1,2 +1,2 @@
-// Only the local proofreader is available through Safari's native transport.
+// Mark the shared field script as running inside the Safari extension.
 globalThis.notesCopilotSafari = true;

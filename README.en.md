@@ -13,14 +13,6 @@ A native writing tool for Apple Notes and other Mac apps. Connect your own cloud
 
 </div>
 
-## Local Chinese Proofreading (Preview)
-
-Refine is off by default. Open **Settings → Commands & Expansion → Local Chinese Proofreading (Preview)** and choose **All eligible apps** or **Selected apps**. Refine checks committed Chinese the host editor can verify, including input method commits, paste, dictation, and text expansion. It skips protected fields, search and address bars, and apps excluded by privacy settings. Use the icon beside the editor or **Check Current App** in the status menu to see which sentences were checked or why checking is unavailable.
-
-Hover over an underline or press `⌃⇧⌘P` to see live suggestions. In a list with several suggestions, select a row with `⌃⇧⌘1`, `⌃⇧⌘2` or `⌃⇧⌘3`. Copy the selected suggestion or corrected sentence, then paste it in the original editor. Use that editor’s Undo afterward. Tab stays native. For a manual check, select text and choose **Proofread Selected Text Locally (Preview)** from the status menu. The installer uses a separate proofreading model. Missing files download on demand. You can also import a legacy app, installer, or the standalone archive. The fast checker works offline once the model has been verified and loaded.
-
-The download above is the published v2.16.3. Its release notes describe that version’s host coverage and model installation. [Host coverage and upgrade instructions for the current source](docs/LOCAL-PROOFREADING.md#english-usage-and-upgrade)
-
 ## What can you do with a double M?
 
 | What you're doing | Try this |

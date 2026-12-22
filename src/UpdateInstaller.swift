@@ -281,9 +281,9 @@ enum UpdateInstaller {
         throw Failure.cannotStart
     }
 
-    static func handleHelperInvocation(preservePreviousModel: (URL) -> Bool = { _ in true }) -> Int32? {
+    static func handleHelperInvocation() -> Int32? {
         let args = CommandLine.arguments
-        if args.contains(receiptFlag) { return beginRestart(preservePreviousModel: preservePreviousModel) }
+        if args.contains(receiptFlag) { return beginRestart() }
         guard args.dropFirst().first == helperFlag else { return nil }
         guard args.count == 4, let token = UUID(uuidString: args[3]), token.uuidString == args[3] else { return 1 }
         let manifest = URL(fileURLWithPath: args[2])
@@ -545,17 +545,11 @@ enum UpdateInstaller {
         return transaction
     }
 
-    private static func beginRestart(preservePreviousModel: (URL) -> Bool) -> Int32? {
+    private static func beginRestart() -> Int32? {
         guard let transaction = restartTransaction() else { return 1 }
         do {
             try Data("\(transaction.token):\(getpid())".utf8).write(to: transaction.launchingPID, options: .withoutOverwriting)
             guard try String(contentsOf: transaction.ready, encoding: .utf8) == transaction.token else { return 1 }
-            // Both published legacy updaters remove the entire transaction
-            // after receiving "launched". The atomically swapped app is still
-            // available at Replacement.app during this pre-launch handshake.
-            guard try Identity(transaction.replacement) == transaction.installedIdentity,
-                  preservePreviousModel(transaction.replacement),
-                  try String(contentsOf: transaction.ready, encoding: .utf8) == transaction.token else { return 1 }
             return nil
         } catch {
             return 1

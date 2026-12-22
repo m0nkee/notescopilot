@@ -60,20 +60,15 @@ Task { @MainActor in
             [kVK_ANSI_P: "p", kVK_ANSI_I: "i", kVK_ANSI_R: "r"][Int(code)]
         }
     }
-    check(hostCommand(kVK_ANSI_P, hostChord) == .showSuggestions, "the explicit list chord works without a mouse or plain Tab")
-    for (row, key) in [kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3].enumerated() {
-        check(hostCommand(key, hostChord) == .selectSuggestion(row) && hostCommand(key, []) == nil,
-              "only the modified number row key selects live suggestion \(row + 1)")
-    }
     check(hostCommand(kVK_ANSI_I, hostChord) == .write(.insert) && hostCommand(kVK_ANSI_R, hostChord) == .write(.replace),
-          "keyboard selection shares the standard insert and replace chords")
-    check([kVK_Tab, kVK_UpArrow, kVK_DownArrow, kVK_ANSI_Keypad2, kVK_ANSI_4].allSatisfy {
+          "standard insert and replace chords resolve cleanly")
+    check([kVK_ANSI_P, kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_Tab, kVK_UpArrow, kVK_DownArrow, kVK_ANSI_Keypad2, kVK_ANSI_4].allSatisfy {
         hostCommand($0, []) == nil && hostCommand($0, hostChord) == nil
-    }, "Tab, arrows and other digits stay outside explicit list selection")
-    check(hostCommand(kVK_ANSI_P, hostChord.union(.maskAlternate)) == nil &&
-          hostCommand(kVK_ANSI_2, hostChord, repeatKey: true) == nil &&
-          hostCommand(kVK_ANSI_2, hostChord, down: false) == nil,
-          "extra modifiers, repeats and key-up cannot open or select a live suggestion")
+    }, "Tab, arrows, digits, and removed proofreading chords never intercept host keys")
+    check(hostCommand(kVK_ANSI_I, hostChord.union(.maskAlternate)) == nil &&
+          hostCommand(kVK_ANSI_R, hostChord, repeatKey: true) == nil &&
+          hostCommand(kVK_ANSI_R, hostChord, down: false) == nil,
+          "extra modifiers, repeats and key-up never trigger a write shortcut")
 
     let hostText = "左😀原右"
     let selectedText = CFRange(location: 1, length: 3)
@@ -1165,12 +1160,6 @@ Task { @MainActor in
         check(error != nil, "generic format activation refuses stale Notes targets")
     }
 
-    let emojiText = "👩🏽‍💻审批留成。"
-    let fix = ProofreadEdit.locate(old: "留成", new: "流程", sentence: emojiText, confidence: 1, source: "搭配")
-    check(fix?.range == (emojiText as NSString).range(of: "留成"), "Proofread targets use UTF-16 after compound emoji")
-    check(ProofreadEdit.locate(old: "留成", new: "流程", sentence: "留成与留成", confidence: 1, source: "搭配") == nil,
-          "Duplicate proofread originals are never written")
-
     // Marked-text state × input-source matrix (Simplified Pinyin, keyboard layout, unsupported IME).
     check(AXText.permitsMarkedText(state: .empty, input: .layout) &&
           AXText.permitsMarkedText(state: .empty, input: .chineseIME) &&
@@ -1247,7 +1236,7 @@ Task { @MainActor in
             prompt.contains("追问") ? "追问成稿" : "首轮成稿"
         })
         let panel = SelectionAIPanel(request: chromeReq)
-        panel.openChromeField("原始选中内容", selected: true, localProofreading: false, safari: true,
+        panel.openChromeField("原始选中内容", selected: true, safari: true,
                               canUseSource: { true },
                               submit: { action, text, isCurrent in
                                   submitted.append((action, text, isCurrent))

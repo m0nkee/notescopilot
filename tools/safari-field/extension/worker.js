@@ -116,7 +116,6 @@ function connect(tabId, page, port) {
   let lastLease;
   let granted = false;
   let closed = false;
-  let checking;
   let desktop;
 
   function cancelDesktop(notify = true) {
@@ -133,8 +132,6 @@ function connect(tabId, page, port) {
     try {
       const [tab, window] = await Promise.all([browser.tabs.get(tabId), browser.windows.get(page.windowId)]);
       if (!tab.active || tab.windowId !== page.windowId || window.id !== page.windowId || !window.focused) return false;
-      // Recheck the browser's injection permission and that this exact
-      // document still hosts the field before opening or releasing a result.
       const [injection] = await browser.scripting.executeScript({
         target: {tabId, frameIds: [0]}, files: ['field.js'],
       });
@@ -227,7 +224,6 @@ function connect(tabId, page, port) {
       }
       if (lease !== message.id) { cancelDesktop(); granted = false; }
       lease = lastLease = message.id;
-      let windowFrame;
       if (browser.tabs?.get && browser.windows?.get) {
         try {
           const [tab, win] = await Promise.all([browser.tabs.get(tabId), browser.windows.get(page.windowId)]);
@@ -243,16 +239,11 @@ function connect(tabId, page, port) {
             port.postMessage({type: 'tab-active', tabActive: page.active && page.focused});
             return;
           }
-          if ([win.left, win.top, win.width, win.height].every(Number.isFinite) && win.width > 0 && win.height > 0) {
-            windowFrame = {x: win.left, y: win.top, width: win.width, height: win.height};
-          }
         } catch {
           if (closed || !page.active || !page.focused || lease !== message.id) return;
         }
       }
-      const field = typeof message.fieldID === 'string' && message.fieldID.length > 0 && message.fieldID.length <= 128 &&
-        page.url.length <= 2048 ? {pageURL: page.url, id: message.fieldID, ...(windowFrame && {windowFrame})} : undefined;
-      const response = await native({kind: 'hold', id: lease, document: page.nonce, ...(field && {field})}).catch(() => null);
+      const response = await native({kind: 'hold', id: lease, document: page.nonce}).catch(() => null);
       if (closed || !page.active || !page.focused || lease !== message.id) {
         if (!closed && response?.granted === true) {
           native({kind: 'yield', id: message.id, document: page.nonce}).catch(() => {});
@@ -266,22 +257,6 @@ function connect(tabId, page, port) {
     }
     if (granted && typeof message.type === 'string' && message.type.startsWith('desktop-')) {
       desktopMessage(message);
-      return;
     }
-    if (message.type !== undefined || !granted || typeof message.live !== 'boolean' || typeof message.text !== 'string' ||
-        message.text.length < 1 || message.text.length > 640 || /[\u0000\r\n]/.test(message.text)) return;
-    const expectedLease = lease;
-    checking = message.id;
-    const current = () => !closed && page.active && page.focused && granted && lease === expectedLease && checking === message.id;
-    let result = await native({
-      kind: 'check', id: message.id, document: page.nonce, lease, live: message.live, text: message.text,
-    }).catch(() => null);
-    const until = Date.now() + 75000;
-    while (result?.pending === true && current() && Date.now() < until) {
-      await new Promise((resume) => setTimeout(resume, 250));
-      if (!current()) return;
-      result = await native({kind: 'poll', id: message.id, document: page.nonce, lease: expectedLease}).catch(() => null);
-    }
-    if (current()) port.postMessage({id: message.id, edit: result?.edit});
   });
 }

@@ -27,8 +27,6 @@ fi
 cp "$ICON" "$APP/Contents/Resources/AppIcon.icns"
 cp -R resources/. "$APP/Contents/Resources/"
 cp LICENSE "$APP/Contents/Resources/NotesCopilot-LICENSE.txt"
-cp -R licenses/proofreading "$APP/Contents/Resources/ProofreadLicenses"
-python3 scripts/check-model-free-app.py "$APP"
 # 使用稳定开发身份，避免每次重建的 adhoc 哈希改变系统权限身份。
 # NC_CODESIGN_IDENTITY 可指定证书名称/哈希；设为 - 可离线构建且不触发私钥授权。
 SIGN_IDENTITY="${NC_CODESIGN_IDENTITY:-}"

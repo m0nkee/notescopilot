@@ -115,56 +115,6 @@ final class NotesBridge {
     // every check; reusing the compiled query does not retain a selected note.
     private static let selectionScript = NSAppleScript(source: "tell application \"Notes\" to get selection")
 
-    /// Non-prompting, strictly bounded direct Apple Event query for Notes'
-    /// current single-note selection (`x-coredata://...`). Never prompts for
-    /// Automation and returns nil on timeout, multi-selection, or error.
-    func selectedNoteIDWithoutPrompt(timeout: TimeInterval) -> String? {
-        guard timeout > 0 else { return nil }
-        if let identityReader {
-            let result = identityReader()
-            guard result.errorNumber == nil,
-                  let id = result.id?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  id.hasPrefix("x-coredata://") else { return nil }
-            return id
-        }
-        guard canIdentifyNoteWithoutPrompt else { return nil }
-        return Self.sendBoundedSelectionEvent(timeout: timeout)
-    }
-
-    private static func sendBoundedSelectionEvent(timeout: TimeInterval) -> String? {
-        let target = NSAppleEventDescriptor(bundleIdentifier: notesBundleID)
-        let event = NSAppleEventDescriptor(
-            eventClass: AEEventClass(kAECoreSuite),
-            eventID: AEEventID(kAEGetData),
-            targetDescriptor: target,
-            returnID: AEReturnID(kAutoGenerateReturnID),
-            transactionID: AETransactionID(kAnyTransactionID)
-        )
-        var nullDesc = AEDesc()
-        guard AECreateDesc(typeNull, nil, 0, &nullDesc) == noErr else { return nil }
-        defer { AEDisposeDesc(&nullDesc) }
-        var propCode: DescType = 0x73656c6e // 'seln'
-        var propDesc = AEDesc()
-        guard AECreateDesc(typeType, &propCode, MemoryLayout<DescType>.size, &propDesc) == noErr else { return nil }
-        defer { AEDisposeDesc(&propDesc) }
-        var specDesc = AEDesc()
-        guard CreateObjSpecifier(DescType(typeProperty), &nullDesc, DescType(formPropertyID), &propDesc, false, &specDesc) == noErr else {
-            return nil
-        }
-        event.setParam(NSAppleEventDescriptor(aeDescNoCopy: &specDesc), forKeyword: AEKeyword(keyDirectObject))
-        let ticks = max(1, min(4, Int((timeout * 60).rounded(.down))))
-        var reply = AEDesc()
-        let status = AESendMessage(event.aeDesc, &reply, AESendMode(kAEWaitReply | kAENeverInteract), ticks)
-        guard status == noErr else { return nil }
-        let descriptor = NSAppleEventDescriptor(aeDescNoCopy: &reply)
-        if let errorNumber = descriptor.paramDescriptor(forKeyword: AEKeyword(keyErrorNumber))?.int32Value,
-           errorNumber != 0 {
-            return nil
-        }
-        guard let direct = descriptor.paramDescriptor(forKeyword: AEKeyword(keyDirectObject)) else { return nil }
-        return noteID(inSelection: direct)
-    }
-
     static func noteID(inSelection reply: NSAppleEventDescriptor) -> String? {
         let noteClass: DescType = 0x6e6f7465 // 'note' in the Notes scripting dictionary
         guard reply.descriptorType == typeAEList, reply.numberOfItems == 1,

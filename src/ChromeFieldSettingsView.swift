@@ -2,13 +2,11 @@ import SwiftUI
 
 struct ChromeFieldSettingsView: View {
     private let registration: ChromeFieldRegistration
-    private let modelStatus: String?
     @State private var status: ChromeFieldRegistration.Status
     @State private var failed = false
 
-    init(registration: ChromeFieldRegistration = .init(), modelStatus: String? = nil) {
+    init(registration: ChromeFieldRegistration = .init()) {
         self.registration = registration
-        self.modelStatus = modelStatus
         _status = State(initialValue: registration.status())
     }
 
@@ -16,14 +14,10 @@ struct ChromeFieldSettingsView: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(L10n.text(statusText)).font(.callout)
             if status.state == .noRelease {
-                Text(L10n.text("External dependency: Publish the extension on Chrome Web Store and embed its verified 32-character ID as NCChromeWebStoreExtensionID before enabling official Chrome connections. Without the extension, Chrome Accessibility skips search fields and cannot verify Chinese Pinyin composition."))
+                Text(L10n.text("External dependency: Publish the extension on Chrome Web Store and embed its verified 32-character ID as NCChromeWebStoreExtensionID before enabling official Chrome connections."))
                     .font(.caption).foregroundStyle(.orange)
             }
-            if let modelStatus, !modelStatus.isEmpty {
-                Text(L10n.format("Local proofreading model: %@", modelStatus))
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            Text(L10n.text("The connection applies to this macOS user. Click the Chrome extension on a page, then press Control–Shift–E in a field to enable local proofreading there."))
+            Text(L10n.text("The connection applies to this macOS user. Click the Chrome extension on a page, press Control–Shift–E in a text field, then press Control–Shift–U to open Writing Tools."))
                 .font(.caption).foregroundStyle(.secondary)
             HStack {
                 if let url = registration.storeURL {

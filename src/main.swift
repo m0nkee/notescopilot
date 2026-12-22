@@ -17,12 +17,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let engine = ChatEngine()
     private var statusItem: NSStatusItem!
     private var menuTarget: NSRunningApplication?
-    private var menuSentenceTarget: LiveProofreadController.SentenceTarget?
-    private var sentenceMenuOpen = false
-    private var sentenceMenuActionTaken = false
-    private var pendingMenuSentence: LiveProofreadController.SentenceRequest?
-    private var pendingSentenceDiagnostic: ProofreadCheckPhase?
-    private var sentenceStatusItem: NSMenuItem?
     private var panel: NSPanel!
     private var settingsWindow: NSWindow?
     private var libraryWindow: NSWindow?
@@ -44,7 +38,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var localizationObserver: AnyCancellable?
     private var regularFeaturesStarted = false
     private var safariFieldBridge: SafariFieldBridge?
-    private var chromeResidentService: ChromeFieldResidentService?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if startBackgroundServices {
@@ -109,14 +102,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         recordStartupState("启动完成")
         if startBackgroundServices {
             UpdateInstaller.acknowledgeStartup()
-            ProofreadModelDelivery.shared.probe()
-            chromeResidentService = ChromeFieldResidentService.startIfConfigured()
-            let chromeStatus = ChromeFieldRegistration().status().state
-            if chromeStatus == .noRelease {
-                NCLog.log("Chrome 网页字段连接未就绪：Info.plist 未配置正式 NCChromeWebStoreExtensionID，常驻 Chrome 校对服务未启动")
-            } else if chromeResidentService == nil {
-                NCLog.log("Chrome 常驻校对服务未启动（连接状态：\(chromeStatus.rawValue)）")
-            }
         }
         // Status-bar window geometry settles after the launch callback returns.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
@@ -133,19 +118,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return false
     }
 
-    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard startBackgroundServices, UserDefaults.standard.bool(forKey: ProofreadPreferences.review) else { return .terminateNow }
-        Task {
-            await ProofreadReview.shared.stop()
-            sender.reply(toApplicationShouldTerminate: true)
-        }
-        return .terminateLater
-    }
-
     func applicationWillTerminate(_ notification: Notification) {
         safariFieldBridge?.stop()
-        chromeResidentService?.stop()
-        if startBackgroundServices { SelectionWatcher.shared.stop(); LiveProofreadController.shared.stop() }
+        if startBackgroundServices { SelectionWatcher.shared.stop() }
     }
 
     private func showPrimaryWindow() {
@@ -159,8 +134,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         KeywordListener.shared.startIfNeeded()
         AXSlashWatcher.shared.startIfNeeded()
         SelectionWatcher.shared.startIfNeeded()
-        LiveProofreadController.shared.openCheckSettings = { [weak self] in self?.presentSettings(at: .expansion) }
-        LiveProofreadController.shared.start()
         TemplateSeeder.ensureSeeded()
         retryNotesStore()
         Task { await AppUpdater.shared.checkIfNeeded() }
@@ -194,12 +167,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let chromeRegistration = ChromeFieldRegistration()
         return ["appVersion": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
          "accessibilityTrusted": AXIsProcessTrusted(),
-         "proofreadEnabled": UserDefaults.standard.bool(forKey: ProofreadPreferences.enabled),
-         "proofreadScope": ProofreadPreferences.scope().rawValue,
-         "proofreadModelPhase": ProofreadModelDelivery.shared.phase.diagnosticName,
          "chromeConnectionState": chromeRegistration.status().state.rawValue,
          "chromeWebStoreExtensionIDConfigured": chromeRegistration.hasConfiguredOrigin,
-         "chromeResidentServiceRunning": chromeResidentService != nil,
          "statusItemVisible": statusItem?.isVisible ?? false,
          "statusButton": statusItem?.button != nil,
          "statusImage": statusItem?.button?.image != nil,
@@ -312,13 +281,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusLine.isEnabled = false
         menu.addItem(statusLine)
         add(L10n.text("Check Current App"), #selector(checkCurrentApp), target: self)
-        add(L10n.text("Check Current Sentence"), #selector(checkCurrentSentence), target: self)
-        let sentenceStatus = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-        sentenceStatus.isEnabled = false
-        sentenceStatus.isHidden = true
-        menu.addItem(sentenceStatus)
-        sentenceStatusItem = sentenceStatus
-        add(L10n.text("Proofread Selected Text Locally (Preview)"), #selector(checkLocalSelection), target: self)
         add(L10n.text("Check Permissions and Log"), #selector(selfCheck), target: self)
         menu.addItem(.separator())
         add(L10n.text("Open Panel (⇧⌘Space)"), #selector(showPanel), target: self)
@@ -338,128 +300,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuWillOpen(_ menu: NSMenu) {
-        guard menu === statusItem.menu else { return }
-        menuTarget = FrontmostTracker.shared.menuTarget
-        let controller = LiveProofreadController.shared
-        menuSentenceTarget = controller.sentenceTarget(for: menuTarget, verifyFocus: true)
-        let report = controller.checkReport(for: menuTarget, duringStatusMenu: true)
-        let isChromeTarget = menuTarget.map {
-            ProofreadFieldPolicy.usesChromeFieldAdapter(bundleID: ProofreadHost.identity($0), webArea: true)
-        } == true
-        let chromeState = isChromeTarget ? ChromeFieldRegistration().status().state : nil
-        let showChromeNotice = isChromeTarget && (chromeState != .connected ||
-            [.protectedField, .compositionUnknown, .composing, .modelUnavailable, .disabled, .outsideScope, .permissions].contains(report.phase))
-        sentenceStatusItem?.isHidden = !(report.manualModelFollowUp || showChromeNotice ||
-            [.notesFocusUnverified, .notesSentenceUnreadable, .editorTimedOut, .compositionUnknown, .composing].contains(report.phase))
-        if showChromeNotice, let chromeState, chromeState != .connected,
-           [.unreadable, .waiting, .compositionUnknown, .protectedField].contains(report.phase) {
-            sentenceStatusItem?.title = chromeState == .noRelease
-                ? L10n.text("Chrome proofreading: Extension store ID missing (see Check Current App)")
-                : L10n.text("Chrome proofreading: Extension not connected (see Check Current App)")
-            sentenceStatusItem?.toolTip = ChromeFieldRegistration().diagnosticSummary
-        } else {
-            sentenceStatusItem?.title = report.title
-            sentenceStatusItem?.toolTip = report.details
-        }
-        sentenceMenuOpen = true
-        sentenceMenuActionTaken = false
-        if let request = pendingMenuSentence { LiveProofreadController.shared.finishSentenceRequest(request) }
-        pendingMenuSentence = nil
-        pendingSentenceDiagnostic = nil
-        ProofreadTrace.record("manual-sentence", "menu opened")
-    }
-
-    func menuDidClose(_ menu: NSMenu) {
-        guard menu === statusItem.menu else { return }
-        sentenceMenuOpen = false
-        ProofreadTrace.record("manual-sentence", "menu closed action=\(sentenceMenuActionTaken)")
-        dispatchMenuSentence()
-    }
-
-    @objc private func checkLocalSelection() {
-        if let app = menuTarget, let text = ProofreadManual.selection(in: app) {
-            SelectionAIPanel.shared.openLocalProofreading(text, scope: app.bundleIdentifier ?? "manual", deep: false,
-                                                        target: ProofreadManual.writeTarget(in: app, matching: text))
-        } else {
-            let alert = NSAlert()
-            alert.messageText = "请在普通正文中选择 1 至 160 个字符"
-            alert.informativeText = "也可在系统「服务」菜单中打开选区写作工具，选择「本地中文校对（预览）」。"
-            alert.runModal()
-        }
+        if menu === statusItem.menu { menuTarget = FrontmostTracker.shared.menuTarget }
     }
 
     @objc private func checkCurrentApp() {
-        presentCurrentAppDiagnostic(revalidate: true)
-    }
-
-    private func presentCurrentAppDiagnostic(revalidate: Bool, fallback: ProofreadCheckPhase? = nil) {
-        let controller = LiveProofreadController.shared
-        let app = menuTarget
-        let observed = controller.checkReport(for: app, revalidate: revalidate)
-        let report = if let fallback, [.unreadable, .notesDocumentUnverified, .waiting].contains(observed.phase) {
-            ProofreadCheckReport(phase: fallback)
-        } else {
-            observed
-        }
         let alert = NSAlert()
         alert.messageText = L10n.text("Check Current App")
-        let capabilities = revalidate ? WritingToolsInspection.report(for: app, inspectText: false) : ""
+        let capabilities = WritingToolsInspection.report(for: menuTarget)
         let chromeDiagnostic: String
-        if let app, ProofreadFieldPolicy.usesChromeFieldAdapter(bundleID: ProofreadHost.identity(app), webArea: true) {
-            let reg = ChromeFieldRegistration()
-            let modelLine = L10n.format("Local proofreading model: %@", ProofreadModelDelivery.shared.phase.message)
-            chromeDiagnostic = [reg.diagnosticSummary, modelLine].joined(separator: "\n")
+        if let app = menuTarget, BrowserFieldHost.isSupportedChrome(app.bundleIdentifier ?? "") {
+            chromeDiagnostic = ChromeFieldRegistration().diagnosticSummary
         } else {
             chromeDiagnostic = ""
         }
-        alert.informativeText = [report.title, report.details, chromeDiagnostic, capabilities]
-            .filter { !$0.isEmpty }.joined(separator: "\n\n")
+        alert.informativeText = [capabilities, chromeDiagnostic].filter { !$0.isEmpty }.joined(separator: "\n\n")
         alert.addButton(withTitle: L10n.text("OK"))
-        let action = controller.checkAction(for: report, in: app)
-        if let action, action != .retry, action != .suggestions { alert.addButton(withTitle: action.title) }
-        if alert.runModal() == .alertSecondButtonReturn, let action {
-            controller.performCheckAction(action, for: app)
-        }
-    }
-
-    @objc private func checkCurrentSentence() {
-        ProofreadTrace.record("manual-sentence", "menu action")
-        guard !sentenceMenuActionTaken else { return }
-        sentenceMenuActionTaken = true
-        let controller = LiveProofreadController.shared
-        let phase = controller.checkReport(for: menuTarget, duringStatusMenu: true).phase
-        if phase == .composing {
-            pendingSentenceDiagnostic = .composing
-            ProofreadTrace.record("manual-sentence", "menu no-request phase=composing")
-            if !sentenceMenuOpen { dispatchMenuSentence() }
-            return
-        }
-        let target = menuSentenceTarget
-        menuSentenceTarget = nil
-        pendingMenuSentence = target.flatMap { controller.prepareSentenceRequest($0) }
-        if pendingMenuSentence == nil {
-            let report = controller.checkReport(for: menuTarget)
-            ProofreadTrace.record("manual-sentence", "menu no-request phase=\(report.phase.rawValue)")
-            if report.phase != .checking {
-                pendingSentenceDiagnostic = menuTarget.map(ProofreadHost.identity) == NotesBridge.notesBundleID
-                    ? .notesFocusUnverified : .unreadable
-            }
-        }
-        if !sentenceMenuOpen { dispatchMenuSentence() }
-    }
-
-    private func dispatchMenuSentence() {
-        if let fallback = pendingSentenceDiagnostic {
-            pendingSentenceDiagnostic = nil
-            Task { @MainActor in presentCurrentAppDiagnostic(revalidate: false, fallback: fallback) }
-        }
-        guard let request = pendingMenuSentence else { return }
-        pendingMenuSentence = nil
-        ProofreadTrace.record("manual-sentence", "menu dispatch")
-        let controller = LiveProofreadController.shared
-        Task { @MainActor in
-            await controller.runSentenceRequest(request)
-        }
+        alert.runModal()
     }
 
     /// 菜单展开时刷新监听状态行，让「斜杠不生效」一眼可诊断
@@ -690,8 +546,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let window = settingsWindow { present(window) }
         if page == .general {
             NotificationCenter.default.post(name: SettingsView.showUpdatesNotification, object: nil)
-        } else if page == .expansion {
-            NotificationCenter.default.post(name: SettingsView.showProofreadingNotification, object: nil)
         }
     }
 
@@ -819,7 +673,7 @@ if CommandLine.arguments.dropFirst().first == "--chrome-field-disconnect" {
     do { try ChromeFieldRegistration().disconnect(); exit(0) }
     catch { fputs("Unable to disconnect Chrome. Check NotesCopilot Settings.\n", stderr); exit(2) }
 }
-if let result = UpdateInstaller.handleHelperInvocation(preservePreviousModel: ProofreadModelDelivery.preserveUpdateCopy) {
+if let result = UpdateInstaller.handleHelperInvocation() {
     exit(result)
 }
 let app = NSApplication.shared

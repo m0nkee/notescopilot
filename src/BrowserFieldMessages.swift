@@ -1,14 +1,17 @@
 import Foundation
 
+enum BrowserFieldHost {
+    static func isSupportedChrome(_ bundleID: String) -> Bool {
+        ["com.google.Chrome", "com.google.Chrome.forTesting"].contains(bundleID)
+    }
+}
+
 enum ChromeFieldWorkflow: String, Codable {
-    case proofreading, writing
+    case writing
 
     func accepts(_ text: String, selected: Bool) -> Bool {
         guard text.utf16.count <= 640, !text.utf16.contains(0) else { return false }
-        switch self {
-        case .proofreading: return !text.isEmpty
-        case .writing: return selected ? !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty : text.isEmpty
-        }
+        return selected ? !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty : text.isEmpty
     }
 }
 

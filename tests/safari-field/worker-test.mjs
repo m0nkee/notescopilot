@@ -62,7 +62,17 @@ function background({result, handler} = {}) {
 }
 
 const hold = {type: 'ownership-hold', id: lease};
-const check = {id: requestID, live: true, text: '审批留成需要重新确认。'};
+const legacyCheck = {id: requestID, live: true, text: '审批留成需要重新确认。'};
+const open = {type: 'desktop-open', id: requestID, workflow: 'writing', selected: true, text: '合成文稿。'};
+const handoff = {type: 'desktop-handoff', id: requestID};
+
+async function waitFor(check) {
+  for (let i = 0; i < 50; i++) {
+    if (check()) return;
+    await delay(12);
+  }
+  assert.fail('No background event');
+}
 
 test('uses only the clicked tab, the main frame, and its injected document nonce', async () => {
   const fixture = background();
@@ -75,16 +85,14 @@ test('uses only the clicked tab, the main frame, and its injected document nonce
   assert.equal(fixture.native.length, 0);
 });
 
-const open = {type: 'desktop-open', id: requestID, workflow: 'writing', selected: true, text: '合成文稿。'};
-const handoff = {type: 'desktop-handoff', id: requestID};
-
-async function waitFor(check) {
-  for (let i = 0; i < 50; i++) {
-    if (check()) return;
-    await delay(12);
-  }
-  assert.fail('No background event');
-}
+test('ignores legacy live proofreading check messages', async () => {
+  const fixture = background();
+  await fixture.click();
+  await fixture.fromField(hold);
+  assert.equal(fixture.native.length, 1);
+  await fixture.fromField(legacyCheck);
+  assert.equal(fixture.native.length, 1);
+});
 
 test('writing relays only the authorized excerpt using the same document and lease', async (context) => {
   const fixture = background({handler(message) {
@@ -140,84 +148,16 @@ test('does not use an injection without a document proof', async () => {
   assert.equal(fixture.native.length, 0);
 });
 
-test('requires a native lease, sends only bounded excerpts, and excludes other message kinds', async () => {
-  const fixture = background();
-  await fixture.click();
-  await fixture.fromField(check);
-  assert.equal(fixture.native.length, 0);
-  await fixture.fromField(hold);
-  await fixture.fromField({...check, text: '字'.repeat(641)});
-  await fixture.fromField({...check, text: '文\n字'});
-  await fixture.fromField({...check, type: 'desktop-open'});
-  await fixture.fromField({...check, url: pageURL, profile: 'untrusted'});
-  assert.deepEqual(Object.keys(fixture.native[1]).sort(), ['document', 'id', 'kind', 'lease', 'live', 'name', 'text']);
-  assert.equal(fixture.native[1].document, pageNonce);
-  assert.equal(fixture.native[1].lease, lease);
-  assert.equal(fixture.native.length, 2);
-});
-
-test('toolbar re-click revokes the same document; inactive tabs cannot analyze', async () => {
+test('toolbar re-click revokes the same document and navigation ends the old document', async () => {
   const fixture = background();
   await fixture.click();
   await fixture.fromField(hold);
   fixture.deactivate();
-  await fixture.fromField(check);
+  await fixture.fromField(open);
   assert.equal(fixture.native.length, 1);
   await fixture.click();
   assert.equal(fixture.commands.filter((command) => command.type === 'enable').length, 1);
   assert.equal(fixture.native.at(-1).kind, 'revoke');
-});
-
-test('permission removal drops a pending reply and revokes the exact lease', async () => {
-  let release;
-  const fixture = background({
-    handler(message) {
-      if (message.kind === 'check') return new Promise((resolve) => { release = resolve; });
-      return {granted: true};
-    },
-  });
-  await fixture.click();
-  await fixture.fromField(hold);
-  const pending = fixture.fromField(check);
-  fixture.removePermission();
-  release({edit: {start: 2, end: 3, original: '留', replacement: '流'}});
-  await pending;
-  assert.equal(fixture.commands.some(({id}) => id === requestID), false);
-  assert.equal(fixture.native.at(-1).kind, 'revoke');
-  assert.equal(fixture.native.at(-1).id, lease);
-});
-
-test('polls only the current document and lease without sending text again', async () => {
-  const fixture = background({handler(message) {
-    if (message.kind === 'check') return {pending: true};
-    if (message.kind === 'poll') return {edit: {start: 2, end: 4, original: '留成', replacement: '流程'}};
-    return {granted: true};
-  }});
-  await fixture.click();
-  await fixture.fromField(hold);
-  await fixture.fromField(check);
-  const poll = fixture.native.at(-1);
-  assert.equal(poll.kind, 'poll');
-  assert.equal(poll.id, requestID);
-  assert.equal(poll.lease, lease);
-  assert.equal(poll.document, pageNonce);
-  assert.equal(poll.text, undefined);
-  assert.equal(fixture.commands.at(-1).edit.replacement, '流程');
-});
-
-test('field attribution goes only to the native lease, and navigation ends the old document', async () => {
-  const fixture = background();
-  await fixture.click();
-  await fixture.fromField({...hold, fieldID: 'draft', pageURL: 'https://untrusted.invalid'});
-  const field = fixture.native[0].field;
-  assert.equal(field.pageURL, pageURL);
-  assert.equal(field.id, 'draft');
-  assert.deepEqual(JSON.parse(JSON.stringify(field.windowFrame)), {x: 100, y: 120, width: 900, height: 680});
-  fixture.navigate();
-  assert.equal(fixture.native.at(-1).kind, 'yield');
-  assert.equal(fixture.native.at(-1).document, pageNonce);
-  await fixture.fromField(check);
-  assert.equal(fixture.native.filter(({kind}) => kind === 'check').length, 0);
 });
 
 test('an in-flight hold reply after revocation cannot grant browser control again', async () => {
@@ -343,7 +283,7 @@ test('late granted hold after window switch is immediately yielded on native bri
     return {};
   }});
   await fixture.click();
-  const pending = fixture.fromField({...hold, fieldID: 'draft'});
+  const pending = fixture.fromField(hold);
   await waitFor(() => releaseHold);
   fixture.switchWindow(19);
   releaseHold({granted: true});
@@ -354,14 +294,11 @@ test('late granted hold after window switch is immediately yielded on native bri
 
 test('desktop-prepare with invalid mode for caret-only session is rejected', async () => {
   const caretOpen = {type: 'desktop-open', id: requestID, workflow: 'writing', selected: false, text: ''};
-  let phase = 0;
   const fixture = background({handler(message) {
     if (message.command?.type === 'desktop-open') {
-      phase = 1;
       return {pending: true, command: {type: 'desktop-offer', id: requestID}};
     }
     if (message.command?.type === 'desktop-handoff') {
-      phase = 2;
       return {pending: true, command: {type: 'desktop-prepare', id: requestID, mode: 'r', text: '不应该替换'}};
     }
     return {granted: true};

@@ -318,8 +318,6 @@ final class SelectionAIRequest {
     typealias ConversationCompletion = (String, String, [ChatMessageRecord]) async throws -> String
 
     private struct Prompt {
-        var localScope: String? = nil
-        var localDeep = false
         let instruction: String
         let history: [ChatMessageRecord]
         /// 最终发给模型的用户消息；追问时用于把完整首轮任务放进历史。
@@ -374,7 +372,7 @@ final class SelectionAIRequest {
         busy = false
     }
 
-    func run(instruction: String, followUp: Bool = false, localScope: String? = nil, localDeep: Bool = false, reference: @escaping () -> ExplainReference = { .init() }) {
+    func run(instruction: String, followUp: Bool = false, reference: @escaping () -> ExplainReference = { .init() }) {
         var history: [ChatMessageRecord] = []
         let wrapsContext = !followUp
         if followUp, let answeredPrompt {
@@ -386,7 +384,7 @@ final class SelectionAIRequest {
         }
         let user = AIService.selectionUserMessage(instruction: instruction,
                                                   context: wrapsContext ? (selection?.text ?? "") : "")
-        submit(Prompt(localScope: localScope, localDeep: localDeep, instruction: instruction, history: history, user: user, wrapsContext: wrapsContext),
+        submit(Prompt(instruction: instruction, history: history, user: user, wrapsContext: wrapsContext),
                reference: reference)
     }
 
@@ -405,9 +403,7 @@ final class SelectionAIRequest {
         needsConfiguration = false
         let operation: ReferenceCompletion
         do {
-            if let scope = prompt.localScope {
-                operation = { _, text, _, _ in try await ProofreadManual.result(text, scope: scope, deep: prompt.localDeep) }
-            } else if let complete {
+            if let complete {
                 operation = complete
             } else {
                 let configuration = try AIRequestConfiguration.current()
@@ -495,7 +491,6 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     private let formatTitles: () -> [String]
     private let defaults: UserDefaults
     private var panel: SelectionKeyPanel?
-    let draftProofreading = ResultDraftProofreading()
     #if NC_APP_TEST
     /// Let the native fixture inspect the mounted panel without activating a host or taking the keyboard.
     var presentOffscreen: ((SelectionKeyPanel) -> Void)?
@@ -513,7 +508,6 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     private struct ChromeTarget {
         let safari: Bool
         let selected: Bool
-        let localProofreading: Bool
         let canUseSource: () -> Bool
         let submit: (ResultWriteAction, String, @escaping () -> Bool) -> Bool
         let cancel: () -> Void
@@ -605,7 +599,6 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         case (false, false): return L10n.text("Chrome field · I inserts at the original cursor · Undo in Chrome")
         }
     }
-    var isChromeProofreading: Bool { chromeTarget?.localProofreading == true }
     var canAppendInChrome: Bool { chromeTarget?.selected == true && canInsert }
 
     var isSourceAllowed: Bool {
@@ -659,13 +652,6 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         reviewMode = (mode == .changes || mode == .original) && reviewMode == mode ? .preview : mode
         if mode == .edit { panel?.focusResultEditor() }
         return true
-    }
-    func checkResultDraft() {
-        guard phase == .review, reviewMode == .edit, !writing,
-              let panel, let editor = panel.resultEditor, panel.firstResponder === editor,
-              editor.string.utf16.elementsEqual(result.utf16) else { return }
-        panel.retainResultUndoBinding(for: editor)
-        draftProofreading.check(in: editor, window: panel) { [weak self] in self?.updateResult($0) }
     }
     var diffLines: [SelectionDiffLine] { SelectionDiff.lines(original: original, result: result) }
     var needsConfiguration: Bool { request.needsConfiguration }
@@ -816,7 +802,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
             return AXText.element(AXUIElementCreateApplication(app.processIdentifier), kAXFocusedUIElementAttribute)
         }.map(AXText.isProtected) == true
         guard !IsSecureEventInputEnabled(), !secureFocus,
-              source.map({ SelectionScope.passesAppList(ProofreadHost.identity($0), in: defaults) }) != false,
+              source.map({ SelectionScope.passesAppList($0.bundleIdentifier ?? $0.localizedName ?? String($0.processIdentifier), in: defaults) }) != false,
               let text = pasteboard.string(forType: .string),
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             error?.pointee = L10n.text("Select the text you want to work with first.") as NSString
@@ -851,52 +837,18 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         present(.menu, focus: true)
     }
 
-    func localFromSelection(deep: Bool = false) {
-        guard !writing, !isStandaloneSession, !original.isEmpty, isSourceAllowed else { return }
-        let scope: String
-        switch request.selection {
-        case .input(let field): scope = field.host.application.bundleIdentifier ?? "manual"
-        case .notes, .readOnlyNotes: scope = NotesBridge.notesBundleID
-        default: scope = "manual"
-        }
-        startLocalProofreading(scope: scope, deep: deep)
-    }
-
-    func openLocalProofreading(_ text: String, scope: String, deep: Bool, target: InstructionInsertionTarget? = nil) {
-        resetSession()
-        request.select(.service(text))
-        insertionTarget = target
-        manualTarget = true
-        placement = Self.screenRect(for: nil)
-        startLocalProofreading(scope: scope, deep: deep)
-    }
-
-    private func startLocalProofreading(scope: String, deep: Bool) {
-        action = SelectionQuickAction(name: "本地校对", titleKey: "Local Proofread", group: .edit, shortcut: nil, instruction: "本地校对")
-        present(.working, focus: true)
-        request.run(instruction: "", localScope: scope, localDeep: deep)
-    }
-
-    func openChromeField(_ text: String, selected: Bool, localProofreading: Bool, safari: Bool = false,
+    func openChromeField(_ text: String, selected: Bool, safari: Bool = false,
                          canUseSource: @escaping () -> Bool,
                          submit: @escaping (ResultWriteAction, String, @escaping () -> Bool) -> Bool,
                          cancel: @escaping () -> Void) {
         resetSession()
-        chromeTarget = ChromeTarget(safari: safari, selected: selected, localProofreading: localProofreading,
+        chromeTarget = ChromeTarget(safari: safari, selected: selected,
                                     canUseSource: canUseSource, submit: submit, cancel: cancel)
         placement = Self.screenRect(for: nil)
-        if !localProofreading {
-            showMenu(for: selected ? .chrome(text) : .instruction)
-            return
-        }
-        request.select(.chrome(text))
-        action = SelectionQuickAction(name: "本地校对", titleKey: "Local Proofread", group: .edit, shortcut: nil, instruction: "本地校对")
-        present(.working, focus: true)
-        request.run(instruction: "")
+        showMenu(for: selected ? .chrome(text) : .instruction)
     }
 
     private func resetSession() {
-        draftProofreading.invalidate()
         chromeTarget = nil
         userSize = nil
         userMoved = false
@@ -1107,7 +1059,6 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func chooseAnotherTool() {
-        if isChromeProofreading { chromeTarget?.cancel(); return }
         guard !writing, let selection = request.selection else { return }
         request.select(selection)
         explainExpanded = false
@@ -1209,8 +1160,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         }
     }
     var canFollowUp: Bool {
-        phase == .review && !writing && !result.isEmpty
-            && action != nil && action?.titleKey != "Local Proofread"
+        phase == .review && !writing && !result.isEmpty && action != nil
     }
 
     @discardableResult
@@ -1266,7 +1216,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         let version = resultVersion
         let before = phase
         let text = result
-        let html = target.application.bundleIdentifier == NotesBridge.notesBundleID && action?.titleKey != "Local Proofread"
+        let html = target.application.bundleIdentifier == NotesBridge.notesBundleID
             ? MarkdownDocument.selectionHTML(text) : nil
         writing = true
         status = ""
@@ -1357,7 +1307,6 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     private func present(_ phase: Phase, focus: Bool = false) {
-        draftProofreading.invalidate()
         if phase != .launcher { launcherExcerpt = nil }
         self.phase = phase
         let window: SelectionKeyPanel
@@ -1375,8 +1324,6 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
             window.isReleasedWhenClosed = false
             window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
             window.delegate = self
-            window.draftProofreading = draftProofreading
-            window.acceptsMouseMovedEvents = true
             window.dismiss = { [weak self] in self?.dismiss() }
             window.performToolKey = { [weak self] key in self?.performToolKey(key) == true }
             window.performResultKey = { [weak self] intent in self?.performResultKey(intent) == true }

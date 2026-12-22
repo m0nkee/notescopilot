@@ -44,56 +44,25 @@ final class SafariFieldPeer: @unchecked Sendable {
     }
 }
 
-/// One bounded request and response, over a local App Group socket.
+/// One bounded writing-session request and response, over a local App Group socket.
 enum SafariFieldWire {
     static let groupKey = "NCSafariFieldAppGroup"
     static let limit = 16 * 1024
 
-    enum Kind: String, Codable { case hold, yield, revoke, check, poll, desktop }
-
-    struct WindowFrame: Codable, Equatable {
-        let x: Double
-        let y: Double
-        let width: Double
-        let height: Double
-
-        var rect: CGRect? {
-            guard x.isFinite, y.isFinite, width.isFinite, height.isFinite,
-                  width > 0, height > 0, abs(x) < 100_000, abs(y) < 100_000,
-                  width < 100_000, height < 100_000 else { return nil }
-            return CGRect(x: x, y: y, width: width, height: height)
-        }
-    }
-
-    struct Field: Codable {
-        let pageURL: String
-        let id: String
-        var windowFrame: WindowFrame? = nil
-    }
+    enum Kind: String, Codable { case hold, yield, revoke, desktop }
 
     struct Request: Codable {
         let kind: Kind
         let id: UUID
         let document: UUID
         var lease: UUID? = nil
-        var live: Bool? = nil
-        var text: String? = nil
         var profile: UUID? = nil
         var command: ChromeFieldDesktopMessage? = nil
-        var field: Field? = nil
-    }
-
-    struct Edit: Codable {
-        let start: Int
-        let end: Int
-        let original: String
-        let replacement: String
     }
 
     struct Reply: Codable {
         var granted: Bool = false
         var pending: Bool = false
-        var edit: Edit? = nil
         var command: ChromeFieldDesktopMessage? = nil
     }
 

@@ -61,6 +61,8 @@ struct LaunchTests {
             "nc.templates": try JSONEncoder().encode([TemplateNote]()),
             "nc.templates.seeded.v1": true,
             "nc.kw.enabled": false, "nc.slash.global": false, "nc.selai.enabled": false,
+            "nc.selai.paused": false, "nc.selai.privacy.mode": SelectionScope.PrivacyMode.blocklist.rawValue,
+            "nc.selai.privacy.apps": [String](),
             "nc.md.enabled": false, "nc.urltitle.enabled": false,
         ]
         let isolated = UserDefaults(suiteName: "local.notescopilot.launch-tests.\(UUID().uuidString)")!
@@ -102,10 +104,9 @@ struct LaunchTests {
             Task { @MainActor in
                 do {
                     try configure(true)
-                    await checkProofreadTab()
                     try await checkResultPreview()
                 } catch { check(false, error.localizedDescription) }
-                print("Offscreen preview and Tab: \(passed) passed, \(failed) failed")
+                print("Offscreen preview: \(passed) passed, \(failed) failed")
                 exit(failed == 0 ? 0 : 1)
             }
             app.run()
@@ -253,7 +254,7 @@ struct LaunchTests {
         await request.task?.value
         check(inputs == [selected] && tools.result == candidate && tools.canWrite && writes == 0, "generation previews a result without writing")
         try checkToolWindow("selection-review", width: 600)
-        await checkResultToolbar(["Back to Tools", "Regenerate", "Append", "Replace", "Copy Result"])
+        await checkResultToolbar(["Back to Tools", "Regenerate", "Follow Up", "Insert", "Replace", "Copy Result"])
         tools.selectReviewMode(.original)
         tools.writeResult(append: false)
         tools.copyPreview(to: board)
@@ -790,11 +791,32 @@ struct LaunchTests {
             let launchDiag = unconfigured.startupState()
             check((launchDiag["chromeConnectionState"] as? String) == "noRelease" &&
                   (launchDiag["chromeWebStoreExtensionIDConfigured"] as? Bool) == false &&
-                  (launchDiag["chromeResidentServiceRunning"] as? Bool) == false &&
-                  launchDiag["proofreadModelPhase"] is String &&
-                  launchDiag["proofreadEnabled"] is Bool &&
+                  launchDiag["chromeResidentServiceRunning"] == nil &&
+                  launchDiag["proofreadModelPhase"] == nil &&
+                  launchDiag["proofreadEnabled"] == nil &&
+                  launchDiag["proofreadScope"] == nil &&
                   ChromeFieldRegistration().diagnosticSummary.contains("NCChromeWebStoreExtensionID"),
-                  "startup diagnostics report Chrome Web Store extension ID status, resident service, and proofreading model phase")
+                  "startup diagnostics report Chrome Web Store extension ID status with all auto-proofreading fields removed")
+            // Legacy proofreading preferences enabled in UserDefaults must never wake KeywordListener.
+            do {
+                let defaults = UserDefaults.standard
+                let saved = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+                var legacy = saved
+                legacy["nc.kw.enabled"] = false
+                legacy["nc.slash.global"] = false
+                legacy["nc.selai.enabled"] = false
+                legacy["nc.proofread.enabled"] = true
+                legacy["nc.proofread.review"] = true
+                legacy["nc.proofread.scope"] = "global"
+                legacy["nc.proofread.allEditors"] = true
+                defaults.setVolatileDomain(legacy, forName: UserDefaults.argumentDomain)
+                var tapCreated = false
+                let listener = KeywordListener(accessibilityTrusted: { true }, tapFactory: { _ in tapCreated = true; return nil })
+                listener.startIfNeeded()
+                check(!tapCreated && !listener.isRunning,
+                      "legacy auto-proofreading preferences enabled in UserDefaults never start KeywordListener")
+                defaults.setVolatileDomain(saved, forName: UserDefaults.argumentDomain)
+            }
             check(hasWindow("NotesCopilot 设置") && !hasWindow("NotesCopilot"), "unconfigured cold launch displays settings")
             let settings = app.windows.first(where: { $0.title == "NotesCopilot 设置" && $0.isVisible })!
             closeWindows()
@@ -815,7 +837,6 @@ struct LaunchTests {
             settle()
             check(settingsOffscreen && reachable(settings), "unconfigured reopen restores offscreen settings")
             try await checkWritingTools()
-            await checkProofreadTab()
             try await checkResultPreview()
             await checkStandaloneInstruction()
             if ProcessInfo.processInfo.environment["NC_TEST_TOOL_RESIZE"] == "1" { try await checkToolResize() }

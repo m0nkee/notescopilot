@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
-import {mkdir, mkdtemp, readFile, realpath, rmdir, symlink, unlink, writeFile} from 'node:fs/promises';
+import {mkdir, mkdtemp, readFile, rmdir, symlink, unlink, writeFile} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import {resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
 
-const [binary, model, output] = process.argv.slice(2, 5).map((path) => resolve(path));
-assert(binary && model && output, 'Pass the WKWebView fixture executable, offline proofreader and a new output directory.');
+const [binary, output] = process.argv.slice(2, 4).map((path) => resolve(path));
+assert(binary && output, 'Pass the WKWebView fixture executable and a new output directory.');
 const source = fileURLToPath(new URL('../..', import.meta.url));
 const legacy = process.argv.includes('--legacy');
 await mkdir(output);
@@ -60,9 +60,8 @@ try {
     'tools/safari-field/extension/worker.js', 'tests/safari-field/writing-driver.js',
   ];
   const endpoint = 'http://127.0.0.1:' + server.address().port + '/v1';
-  const child = spawn(binary, [await realpath(model), link, 'tests/safari-field/fixture.html', ...scripts], {
-    cwd: source, stdio: 'inherit', env: {...process.env, NC_SAFARI_WRITING_TEST_ENDPOINT: endpoint,
-      NC_INLINE_PROOFREAD_TRACE: '1', NC_INLINE_PROOFREAD_TRACE_FILE: output + '/app.trace'},
+  const child = spawn(binary, [link, 'tests/safari-field/fixture.html', ...scripts], {
+    cwd: source, stdio: 'inherit', env: {...process.env, NC_SAFARI_WRITING_TEST_ENDPOINT: endpoint},
   });
   const exit = await new Promise((resolve, reject) => {
     child.once('error', reject);

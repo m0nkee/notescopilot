@@ -61,8 +61,7 @@ common = {"com.apple.security.application-groups": [group]}
 PY
 sign_args=()
 if [[ "$identity" != - ]]; then sign_args=(--options runtime --timestamp); fi
-codesign --force --sign "$identity" "${sign_args[@]}" --entitlements "$out/extension.entitlements" "$appex"
-codesign --force --sign "$identity" "${sign_args[@]}" --entitlements "$out/app.entitlements" "$app"
+codesign --force --sign "$identity" ${sign_args[@]+"${sign_args[@]}"} --entitlements "$out/extension.entitlements" "$appex"
+codesign --force --sign "$identity" ${sign_args[@]+"${sign_args[@]}"} --entitlements "$out/app.entitlements" "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
-python3 scripts/check-model-free-app.py "$app"
 echo "SAFARI BUILD OK: $app"

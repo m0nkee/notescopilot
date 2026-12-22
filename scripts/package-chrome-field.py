@@ -35,7 +35,7 @@ def package():
     parts = [int(part) for part in version.split(".")]
     if not any(parts) or max(parts) > 65535:
         raise ValueError("Unexpected extension version")
-    manifest["description"] = "Write and proofread in Chrome text fields on your Mac with NotesCopilot."
+    manifest["description"] = "Use NotesCopilot Writing Tools in Chrome text fields on your Mac."
     manifest["icons"] = {"128": "icon128.png"}
     icon = (ROOT / "store-icon-128.png").read_bytes()
     if icon[:16] != b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" or struct.unpack(">II", icon[16:24]) != (128, 128):

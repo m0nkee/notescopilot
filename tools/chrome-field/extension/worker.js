@@ -56,8 +56,6 @@ chrome.tabs.onDetached.addListener((tabId) => {
 
 function connect(tabId, page, port) {
   let native;
-  let pending;
-  let queued;
   let timer;
   let leaseTimer;
   let closingLease;
@@ -73,8 +71,6 @@ function connect(tabId, page, port) {
     clearTimeout(leaseTimer);
     if (desktop?.page === page) desktop.close(false);
     if (revoke && native && page.lastLease) {
-      // The content port can close immediately, but give the host time to
-      // acknowledge the user's explicit opt-out before closing its stdio.
       closingLease = page.lastLease;
       native.postMessage({type: 'ownership-revoke', id: closingLease});
       timer = setTimeout(() => native.disconnect(), 5000);
@@ -112,39 +108,8 @@ function connect(tabId, page, port) {
         page.leaseGranted = reply.granted === true;
         if (!page.leaseGranted && desktop?.page === page) desktop.close();
         port.postMessage({type: reply.type, id: leaseId, granted: page.leaseGranted, ...(reply.reason && {reason: reply.reason})});
-        return;
       }
-      if (reply?.type === 'model-invalidated' && leaseId === page.lease) {
-        port.postMessage({type: reply.type, id: leaseId});
-        return;
-      }
-      if (!pending || reply?.id !== pending.id) return;
-      if (pending.lease === page.lease && page.tabActive && page.leaseGranted) port.postMessage(reply);
-      finishRequest();
     });
-  }
-
-  function finishRequest() {
-    clearTimeout(timer);
-    pending = undefined;
-    const next = queued;
-    queued = undefined;
-    if (next && next.lease === page.lease && page.tabActive && page.leaseGranted) dispatch(next);
-  }
-
-  function dispatch(request) {
-    pending = request;
-    timer = setTimeout(() => {
-      if (pending !== request) return;
-      // The host cancels its current analysis on the next request. An empty
-      // check does that without running inference or closing the lease port.
-      native.postMessage({id: request.id, text: '', live: false});
-      if (pending.lease === page.lease && page.tabActive && page.leaseGranted) {
-        try { port.postMessage({id: request.id, edit: null, status: 'timeout'}); } catch {}
-      }
-      finishRequest();
-    }, 12000);
-    native.postMessage({id: request.id, text: request.text, live: request.live});
   }
 
   port.onMessage.addListener((message) => {
@@ -156,9 +121,6 @@ function connect(tabId, page, port) {
       page.lease = undefined;
       page.leaseGranted = false;
       if (message.type === 'ownership-revoke') page.lastLease = undefined;
-      clearTimeout(timer);
-      pending = undefined;
-      queued = undefined;
       return;
     }
     if (!page.tabActive) return;
@@ -176,27 +138,20 @@ function connect(tabId, page, port) {
     if (message.type?.startsWith('desktop-')) {
       if (message.type === 'desktop-open') {
         if (page.leaseGranted) openDesktop(page, port, message);
+      } else if (desktop?.page === page && desktop.id === message.id) {
+        desktop.receive(message);
       }
-      else if (desktop?.page === page && desktop.id === message.id) desktop.receive(message);
-      return;
     }
-    if (!page.leaseGranted || typeof message.live !== 'boolean' ||
-        typeof message.text !== 'string' || message.text.length < 1 || message.text.length > 640 ||
-        /[\u0000\r\n]/.test(message.text)) return;
-    const request = {id: message.id, text: message.text, live: message.live, lease: page.lease};
-    if (pending) queued = request;
-    else dispatch(request);
   });
 }
 
-function openDesktop(page, port, {id, text, selected, workflow = 'proofreading'}) {
-  if (desktop || !['writing', 'proofreading'].includes(workflow) || typeof selected !== 'boolean' ||
+function openDesktop(page, port, {id, text, selected, workflow}) {
+  if (desktop || workflow !== 'writing' || typeof selected !== 'boolean' ||
       typeof text !== 'string' || text.length > 640 || !text.isWellFormed() || text.includes('\0')) {
     port.postMessage({type: 'desktop-closed', id});
     return;
   }
-  const validSource = workflow === 'proofreading' ? text.length > 0
-    : selected ? text.trim().length > 0 : text.length === 0;
+  const validSource = selected ? text.trim().length > 0 : text.length === 0;
   if (!validSource) {
     port.postMessage({type: 'desktop-closed', id});
     return;
@@ -257,5 +212,5 @@ function openDesktop(page, port, {id, text, selected, workflow = 'proofreading'}
     void chrome.runtime.lastError;
     close();
   });
-  native.postMessage({type: 'desktop-open', id, text, selected, workflow, lease: page.lease});
+  native.postMessage({type: 'desktop-open', id, text, selected, workflow: 'writing', lease: page.lease});
 }

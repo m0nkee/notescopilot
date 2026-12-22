@@ -1,8 +1,8 @@
 import AppKit
 import Carbon
 
-/// A browser field session hosts the native writing panel and can return one
-/// result through its binding to an authorized browser field.
+/// A browser field session hosts the native Writing Tools panel and can return one
+/// verified result through its binding to an authorized browser field.
 @MainActor
 final class ChromeFieldDesktopSession {
     struct Harness {
@@ -28,9 +28,8 @@ final class ChromeFieldDesktopSession {
     private var observer: NSObjectProtocol?
     private var submitIsCurrent: (() -> Bool)?
 
-    private init(_ open: ChromeFieldDesktopMessage, engine: LocalProofreader,
+    private init(_ open: ChromeFieldDesktopMessage,
                  chrome: NSRunningApplication?, harness: Harness?, safari: Bool,
-                 completion: SelectionAIRequest.Completion?,
                  ownsLease: @escaping () -> Bool, transmit: @escaping (ChromeFieldDesktopMessage) -> Bool,
                  didFinish: @escaping () -> Void) {
         self.open = open
@@ -40,34 +39,26 @@ final class ChromeFieldDesktopSession {
         self.chrome = chrome
         self.harness = harness
         self.ownsLease = ownsLease
-        let request: SelectionAIRequest
-        if open.workflow == .writing {
-            request = SelectionAIRequest()
-        } else {
-            let completion: SelectionAIRequest.Completion = harness?.completion ?? completion ?? { _, text in
-                try await ChromeFieldNativeHost.desktopResult(text, engine: engine)
-            }
-            request = SelectionAIRequest(complete: completion)
-        }
+        let request = harness?.completion.map { SelectionAIRequest(complete: $0) } ?? SelectionAIRequest()
         panel = SelectionAIPanel(request: request)
         harness?.inspectPanel(panel, open.id)
     }
 
     static func run(_ open: ChromeFieldDesktopMessage, channel: ChromeFieldChannel,
-                    engine: LocalProofreader, harness: Harness?, completion: SelectionAIRequest.Completion? = nil,
-                    ownsLease: @escaping () -> Bool) -> Int32 {
+                    harness: Harness?, ownsLease: @escaping () -> Bool) -> Int32 {
         guard open.id.count == 36, UUID(uuidString: open.id) != nil, let selected = open.selected,
-              let text = open.text, let workflow = open.workflow, workflow.accepts(text, selected: selected) else { return 2 }
+              let text = open.text, let workflow = open.workflow, workflow == .writing,
+              workflow.accepts(text, selected: selected) else { return 2 }
         let chrome = NSRunningApplication(processIdentifier: getppid())
         if harness == nil {
-            guard let chrome, ProofreadFieldPolicy.usesChromeFieldAdapter(bundleID: chrome.bundleIdentifier ?? "", webArea: true),
+            guard let chrome, BrowserFieldHost.isSupportedChrome(chrome.bundleIdentifier ?? ""),
                   NSWorkspace.shared.frontmostApplication?.processIdentifier == chrome.processIdentifier,
                   !IsSecureEventInputEnabled() else { return 2 }
         }
         let app = NSApplication.shared
         app.setActivationPolicy(harness == nil ? .accessory : .prohibited)
-        let session = Self(open, engine: engine, chrome: chrome, harness: harness, safari: false,
-                           completion: completion, ownsLease: ownsLease, transmit: { message in
+        let session = Self(open, chrome: chrome, harness: harness, safari: false,
+                           ownsLease: ownsLease, transmit: { message in
             do { try channel.send(message); return true } catch { return false }
         }, didFinish: Self.stopAccessory)
         DispatchQueue.main.async { session.start(channel: channel) }
@@ -75,13 +66,13 @@ final class ChromeFieldDesktopSession {
         return 0
     }
 
-    static func safariSession(_ open: ChromeFieldDesktopMessage, engine: LocalProofreader,
+    static func safariSession(_ open: ChromeFieldDesktopMessage,
                               browser: NSRunningApplication?, harness: Harness?,
                               ownsLease: @escaping () -> Bool,
                               transmit: @escaping (ChromeFieldDesktopMessage) -> Bool,
                               didFinish: @escaping () -> Void) -> ChromeFieldDesktopSession {
-        Self(open, engine: engine, chrome: browser, harness: harness, safari: true,
-             completion: nil, ownsLease: ownsLease, transmit: transmit, didFinish: didFinish)
+        Self(open, chrome: browser, harness: harness, safari: true,
+             ownsLease: ownsLease, transmit: transmit, didFinish: didFinish)
     }
 
     func begin() {
@@ -116,7 +107,7 @@ final class ChromeFieldDesktopSession {
             finish()
         case (.offer, "desktop-handoff"):
             guard (harness?.canOpen() ?? sourceIsFront), !IsSecureEventInputEnabled(),
-                  let text = open.text, let selected = open.selected, let workflow = open.workflow,
+                  let text = open.text, let selected = open.selected, open.workflow == .writing,
                   sourcePermitted else { finish(); return }
             phase = .reviewing
             if harness == nil {
@@ -127,12 +118,11 @@ final class ChromeFieldDesktopSession {
                     MainActor.assumeIsolated { self?.applicationChanged(pid) }
                 }
             }
-            panel.openChromeField(text, selected: selected, localProofreading: workflow == .proofreading, safari: safari,
+            panel.openChromeField(text, selected: selected, safari: safari,
                 canUseSource: { [weak self] in self?.sourcePermitted == true && self?.ownsLease() == true },
                 submit: { [weak self] mode, text, isCurrent in
                     self?.prepare(mode, text: text, isCurrent: isCurrent) == true
                 }, cancel: { [weak self] in self?.finish() })
-            ProofreadTrace.record("chrome-field-desktop", "panel-opened")
         case (.preparing, "desktop-prepared"):
             guard panelOwnsFocus, committedInput, sourcePermitted, submitIsCurrent?() == true else { finish(); return }
             phase = .returning
@@ -142,15 +132,8 @@ final class ChromeFieldDesktopSession {
             phase = .restoring
             Task { await restoreAndCommit() }
         case (.committed, "desktop-observed"):
-            ProofreadTrace.record("chrome-field-desktop", "browser-edit-observed")
+            break
         case (.committed, "desktop-receipt"):
-            if message.status == "changed" { ProofreadTrace.record("chrome-field-desktop", "browser-page-change") }
-            let status = switch message.status {
-            case "verified": "browser-verified"
-            case "interrupted": "browser-interrupted"
-            default: "browser-refused"
-            }
-            ProofreadTrace.record("chrome-field-desktop", status)
             finish()
         default:
             finish()
@@ -165,10 +148,9 @@ final class ChromeFieldDesktopSession {
     }
 
     private var sourcePermitted: Bool {
-        guard !IsSecureEventInputEnabled(), !SelectionScope.isPaused() else { return false }
+        guard !IsSecureEventInputEnabled(), !SelectionScope.isPaused(), SelectionScope.isEnabled() else { return false }
         let identity = chrome?.bundleIdentifier ?? (safari ? "com.apple.Safari" : "com.google.Chrome")
-        guard SelectionScope.passesAppList(identity) else { return false }
-        return open.workflow != .writing || SelectionScope.isEnabled()
+        return SelectionScope.passesAppList(identity)
     }
 
     var canRenewWhileInApp: Bool {
@@ -197,7 +179,6 @@ final class ChromeFieldDesktopSession {
               (1...4096).contains(text.utf16.count), !text.utf16.contains(0), !text.utf16.contains(13) else { return false }
         phase = .preparing
         submitIsCurrent = isCurrent
-        ProofreadTrace.record("chrome-field-desktop", "result-submitted mode=\(mode.rawValue)")
         return send("desktop-prepare", text: text, mode: mode.rawValue)
     }
 

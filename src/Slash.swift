@@ -564,17 +564,13 @@ enum HostShortcutInputSource {
 }
 
 enum HostWriteShortcut: Equatable {
-    case write(ResultWriteAction), showSuggestions, selectSuggestion(Int)
+    case write(ResultWriteAction)
 
     static func command(for event: CGEvent, translate: (CGKeyCode) -> String?) -> Self? {
         guard event.type == .keyDown, event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
               event.flags.intersection(ResultWriteAction.relevantCGModifiers) == ResultWriteAction.cgModifiers else { return nil }
         let code = CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode))
-        if let row = [kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3].firstIndex(of: Int(code)) {
-            return .selectSuggestion(row)
-        }
         guard let key = translate(code) else { return nil }
-        if key == "p" { return .showSuggestions }
         return ResultWriteAction(rawValue: key).map(Self.write)
     }
 }
@@ -639,8 +635,6 @@ final class KeywordListener {
 
     #if NC_APP_TEST
     var hostShortcutTestPanel: SelectionAIPanel?
-    var proofreadTabTestRoute: ((CGEvent) -> Bool)?
-    var proofreadTestController: LiveProofreadController?
 
     func handleTestEvent(_ event: CGEvent) -> Bool { handle(event) == nil }
     #endif
@@ -649,14 +643,6 @@ final class KeywordListener {
     private var hostShortcutPanel: SelectionAIPanel {
         #if NC_APP_TEST
         if let hostShortcutTestPanel { return hostShortcutTestPanel }
-        #endif
-        return .shared
-    }
-
-    @MainActor
-    private var proofreadController: LiveProofreadController {
-        #if NC_APP_TEST
-        if let proofreadTestController { return proofreadTestController }
         #endif
         return .shared
     }
@@ -688,12 +674,7 @@ final class KeywordListener {
 
     func startIfNeeded() {
         guard tap == nil else { return }
-        #if NC_APP
-        let liveProofreading = UserDefaults.standard.bool(forKey: ProofreadPreferences.enabled)
-        #else
-        let liveProofreading = false
-        #endif
-        guard enabled || slashGlobal || SelectionScope.isEnabled() || liveProofreading else {
+        guard enabled || slashGlobal || SelectionScope.isEnabled() else {
             cancelPermissionRetry()
             NCLog.log("startIfNeeded 跳过：选区快捷键、关键词与斜杠均关闭")
             NotificationCenter.default.post(
@@ -760,9 +741,6 @@ final class KeywordListener {
         #if NC_APP
         resultInteraction &+= 1
         consumedResultKeys.removeAll()
-        MainActor.assumeIsolated {
-            proofreadController.noteHostInteraction()
-        }
         replayHostShortcut()
         #endif
         guard accessibilityTrusted() else {
@@ -1010,17 +988,9 @@ final class KeywordListener {
                 NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
         }
         switch command {
-        case .showSuggestions:
-            guard !hostShortcutPanel.isShowingWritingPanel,
-                  proofreadController.routeSuggestionListKey(row: nil, in: app, isEventValid: valid) else { return false }
-        case .selectSuggestion(let row):
-            guard !hostShortcutPanel.isShowingWritingPanel,
-                  proofreadController.routeSuggestionListKey(row: row, in: app, isEventValid: valid) else { return false }
         case .write(let action):
             if hostShortcutPanel.isShowingWritingPanel {
                 guard hostShortcutPanel.routeHostResult(action, in: app, isEventValid: valid) else { return false }
-            } else if proofreadController.hasOpenSuggestionCard {
-                guard proofreadController.routeResultKey(action, in: app, isEventValid: valid) else { return false }
             } else {
                 guard (NSApp.delegate as? AppDelegate)?.routeHostResult(action, in: app, isEventValid: valid) == true else { return false }
             }
@@ -1052,31 +1022,10 @@ final class KeywordListener {
         switch event.type {
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
             resultInteraction &+= 1
-            MainActor.assumeIsolated { proofreadController.noteNotesMenuPress(event) }
-            fallthrough
-        case .keyDown:
-            MainActor.assumeIsolated { proofreadController.noteHostInteraction() }
         default: break
         }
         #endif
         guard event.type == .keyDown else { return Unmanaged.passUnretained(event) }
-        #if NC_APP
-        if MainActor.assumeIsolated({
-            guard !hostShortcutPanel.panelIsKey else { return false }
-            #if NC_APP_TEST
-            if let proofreadTabTestRoute { return proofreadTabTestRoute(event) }
-            #endif
-            return proofreadController.routeKey(event)
-        }) {
-            // Keep repeats and the release of the consumed press away from
-            // the host even if focus or the input source changes after down.
-            consumedResultKeys.insert(CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode)))
-            buffer = ""
-            slashBuf = ""
-            return nil
-        }
-        MainActor.assumeIsolated { proofreadController.noteNativeKey(event) }
-        #endif
         let flags = event.flags
         if !flags.intersection([.maskCommand, .maskAlternate, .maskControl]).isEmpty {
             buffer = ""

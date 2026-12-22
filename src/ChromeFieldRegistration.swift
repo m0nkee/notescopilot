@@ -93,13 +93,13 @@ struct ChromeFieldRegistration: Sendable {
     var diagnosticSummary: String {
         switch status().state {
         case .noRelease:
-            return L10n.text("Chrome Web Fields: Unavailable (missing verified NCChromeWebStoreExtensionID in Info.plist; requires an official Chrome Web Store release). Without the Chrome extension, Chrome Accessibility skips search boxes and cannot verify Chinese Pinyin composition.")
+            return L10n.text("Chrome Web Fields: Unavailable (missing verified NCChromeWebStoreExtensionID in Info.plist; requires an official Chrome Web Store release).")
         case .installApp:
             return L10n.text("Chrome Web Fields: Copy NotesCopilot to a writable Applications folder and open that copy before enabling Chrome connection.")
         case .off:
             return L10n.text("Chrome Web Fields: Connection is off. Install the extension from Chrome Web Store, then enable Chrome connection in Settings.")
         case .connected:
-            return L10n.text("Chrome Web Fields: Local host connection is enabled. Confirm Chrome 159+ is running, the extension is enabled, click its toolbar button on the page, and press Control–Shift–E in the input field.")
+            return L10n.text("Chrome Web Fields: Local host connection is enabled. Confirm Chrome 159+ is running, the extension is enabled, click its toolbar button on the page, press Control–Shift–E in the input field, and press Control–Shift–U to open Writing Tools.")
         case .repair:
             return L10n.text("Chrome Web Fields: NotesCopilot was updated or moved. Repair the Chrome connection in Settings.")
         case .conflict:
@@ -188,8 +188,8 @@ struct ChromeFieldRegistration: Sendable {
         watchdog.resume()
         defer { watchdog.cancel() }
         let authorization = Authorization(origin: origin, registration: lease)
-        return ChromeFieldNativeHost.runIfRequested([args[0], "--chrome-field-host", origin, "--installed-model", origin],
-            authorization: authorization, stillRegistered: { authorizes(authorization) })
+        return ChromeFieldNativeHost.runIfRequested([args[0], "--chrome-field-host", origin, origin],
+            stillRegistered: { authorizes(authorization) })
     }
 
     private func activeLease() -> FileIdentity? {

@@ -27,7 +27,6 @@ if [ "$(lipo -archs "$APP/Contents/MacOS/$EXECUTABLE")" != arm64 ]; then
   echo "当前打包脚本仅支持 arm64 应用包" >&2
   exit 1
 fi
-python3 scripts/check-model-free-app.py "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"
 OUTPUT="${2:-build/release/NotesCopilot-$VERSION-arm64.dmg}"
 if [ -e "$OUTPUT" ]; then

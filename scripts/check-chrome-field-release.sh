@@ -1,14 +1,13 @@
 #!/bin/bash
-# Build and verify the connection in fresh, background-only macOS and Chrome profiles.
+# Build and verify the Chrome Web Fields connection in fresh, background-only macOS and Chrome profiles.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [ "$#" -ne 3 ]; then
-  echo "Usage: $0 CHROME_BINARY INSTALLED_MODEL_DIR NEW_EVIDENCE_DIR" >&2
+if [ "$#" -ne 2 ]; then
+  echo "Usage: $0 CHROME_BINARY NEW_EVIDENCE_DIR" >&2
   exit 2
 fi
 CHROME="$1"
-MODEL="$2"
-OUT="$3"
+OUT="$2"
 mkdir "$OUT"
 OUT="$(cd "$OUT" && pwd -P)"
 mkdir "$OUT/standard"
@@ -20,4 +19,4 @@ python3 scripts/package-chrome-field.py --verify "$OUT/extension.zip" >/dev/null
 swiftc -parse-as-library -o "$OUT/settings-fixture" \
   src/ChromeFieldRegistration.swift src/ChromeFieldSettingsView.swift src/Localization.swift \
   tests/chrome-field/ReleaseSettingsFixture.swift
-node tests/chrome-field/release.mjs "$CHROME" "$MODEL" "$OUT" 2>&1 | tee "$OUT/checks.jsonl"
+node tests/chrome-field/release.mjs "$CHROME" "$OUT" 2>&1 | tee "$OUT/checks.jsonl"
