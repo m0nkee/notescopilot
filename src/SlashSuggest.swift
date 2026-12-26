@@ -70,6 +70,7 @@ final class SlashSuggestPanel: NSObject, NSWindowDelegate {
     private var items: [SlashCommand] = []
     private var rows: [Row] = []
     private var displayedLocale: Locale?
+    private var awaitingTemplateScan = false
     /// 当前查询串（如 "/polish"），选中执行时删除它
     private var query = ""
     private var target: NotesBridge.SelectionSnapshot?
@@ -86,14 +87,16 @@ final class SlashSuggestPanel: NSObject, NSWindowDelegate {
 
     // MARK: - 外部接口（AXSlashWatcher 轮询驱动）
 
-    func update(items newItems: [SlashCommand], query newQuery: String, cursorRect: CGRect?) {
+    func update(items newItems: [SlashCommand], query newQuery: String, cursorRect: CGRect?,
+                awaitingTemplateScan: Bool = false) {
         guard NotesBridge.isFrontmostNotes(), Self.slashEnabled else { hide(); return }
         if dismissedQuery == newQuery { return }
         dismissedQuery = nil
         if let until = suppressUntil, Date() < until { return }
         suppressUntil = nil
         let target = NotesBridge.shared.canIdentifyNoteWithoutPrompt ? NotesBridge.shared.readTextSnapshot() : nil
-        let queryChanged = query != newQuery
+        let queryChanged = query != newQuery || self.awaitingTemplateScan != awaitingTemplateScan
+        self.awaitingTemplateScan = awaitingTemplateScan
         let sameItems = itemsEqual(newItems)
         let locale = L10n.shared.locale
         self.target = target
@@ -124,7 +127,7 @@ final class SlashSuggestPanel: NSObject, NSWindowDelegate {
         displayedLocale = locale
         tableView?.reloadData()
         if queryChanged || !sameItems || !panel.isVisible {
-            selectedRow = Self.initialCmdRow(for: newQuery, rows: rows)
+            selectedRow = awaitingTemplateScan ? nil : Self.initialCmdRow(for: newQuery, rows: rows)
         }
         if let selectedRow {
             tableView?.selectRowIndexes(IndexSet(integer: selectedRow), byExtendingSelection: false)

@@ -1415,11 +1415,16 @@ final class AXSlashWatcher {
         // 通道 0：/ 建议下拉（ProNotes 同款：输入 / 即弹命令菜单，持续输入过滤、点选执行）
         if slashGlobal, let q = Self.activeSlashQuery(tail) {
             #if NC_APP
-            (NSApp.delegate as? AppDelegate)?.ensureNotesTemplatesLoaded()
+            let delegate = NSApp.delegate as? AppDelegate
+            delegate?.ensureNotesTemplatesLoaded()
+            let awaitingTemplateScan = delegate?.isCheckingNotesTemplateCommands == true
+            #else
+            let awaitingTemplateScan = false
             #endif
             let items = Self.suggestCandidates(for: q)
             SlashSuggestPanel.shared.update(items: items, query: q,
-                                            cursorRect: NotesBridge.shared.cursorScreenRect())
+                                            cursorRect: NotesBridge.shared.cursorScreenRect(),
+                                            awaitingTemplateScan: awaitingTemplateScan)
             pollDiagAt = nil
         } else if SlashSuggestPanel.shared.isVisible {
             SlashSuggestPanel.shared.hide()

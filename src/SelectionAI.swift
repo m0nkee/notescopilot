@@ -571,6 +571,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         let action: SelectionQuickAction
         let followUp: Bool
         let destination: String
+        let profileIdentity: String?
         var reference: ExplainReference
     }
     private var requestedGeneration: GenerationIntent?
@@ -1284,7 +1285,9 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         if explaining { refreshExplain() }
         let reference = explaining ? explainPreview : .init()
         requestedGeneration = GenerationIntent(action: action, followUp: followUp,
-                                               destination: modelDestination, reference: reference)
+                                               destination: modelDestination,
+                                               profileIdentity: try? AIRequestConfiguration.current().profileIdentity,
+                                               reference: reference)
         status = ""
         explainExpanded = false
         present(.working)
@@ -1493,17 +1496,20 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         guard localDraft == nil, phase == .review, !writing, let generation = requestedGeneration else { return }
         guard isSourceAllowed else { hide(); return }
         let reference = generation.reference
-        guard validatedReference(reference) == reference else {
+        let profileMatches = generation.profileIdentity == (try? AIRequestConfiguration.current().profileIdentity)
+        guard validatedReference(reference) == reference, reference.fields.isEmpty || profileMatches else {
             chooseAnotherTool()
             explainExpanded = true
-            status = L10n.text("Explain reference changed. Review the available materials and choose Explain again.")
+            status = L10n.text("Explain reference or destination changed. Review the materials and choose Explain again.")
             return
         }
         captureDraftView()
         returnedFromFollowUp = false
         action = generation.action
         requestedGeneration = GenerationIntent(action: generation.action, followUp: generation.followUp,
-                                               destination: modelDestination, reference: reference)
+                                               destination: modelDestination,
+                                               profileIdentity: try? AIRequestConfiguration.current().profileIdentity,
+                                               reference: reference)
         isRunningFollowUp = generation.followUp
         status = ""
         explainExpanded = false
