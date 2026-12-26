@@ -8,6 +8,8 @@ final class SelectionKeyPanel: NSPanel {
     var acceptsKeyboard = false
     override var canBecomeKey: Bool { acceptsKeyboard }
     weak var instructionField: NSTextField?
+    weak var localDraftInstruction: NSTextField?
+    var localDraftKey: ((NSEvent) -> Bool)?
     var performToolKey: ((String) -> Bool)?
     var performResultKey: ((ResultWriteAction) -> Bool)?
     var dismiss: (() -> Void)?
@@ -94,6 +96,11 @@ final class SelectionKeyPanel: NSPanel {
         let editor = firstResponder as? NSTextView
         if editor?.hasMarkedText() == true {
             super.sendEvent(event)
+            return
+        }
+        if let localDraftKey {
+            if localDraftKey(event) { markHandled(event.keyCode) }
+            else { super.sendEvent(event) }
             return
         }
         let modifiers = event.modifierFlags.intersection(ResultWriteAction.relevantModifiers)
@@ -267,11 +274,15 @@ struct SelectionToolsView: View {
     var measuring = false
     @AccessibilityFocusState private var followUpFocused: Bool
     @FocusState private var followUpKeyboardFocused: Bool
+    @FocusState private var localDraftKeyboardFocused: Bool
+    @AccessibilityFocusState private var localDraftFocused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             header
-            if measuring {
+            if let session = model.localDraft {
+                LocalDraftWorkspaceView(session: session, close: model.completeLocalDraftClose)
+            } else if measuring {
                 contents(width: idealWidth - 24)
             } else {
                 GeometryReader { viewport in
@@ -284,10 +295,10 @@ struct SelectionToolsView: View {
                     .padding(-4) // Leave room for native focus rings outside a control's bounds.
                 }
             }
-            if model.phase == .working {
+            if model.localDraft == nil, model.phase == .working {
                 generationActions
             }
-            if model.phase == .review {
+            if model.localDraft == nil, model.phase == .review {
                 ViewThatFits(in: .horizontal) {
                     reviewActions(compact: false)
                     reviewActions(compact: true)
@@ -295,7 +306,7 @@ struct SelectionToolsView: View {
                 .frame(maxWidth: .infinity, alignment: .trailing)
                 .disabled(model.writing)
             }
-            if !model.modifiedWriteHints.isEmpty {
+            if model.localDraft == nil, !model.modifiedWriteHints.isEmpty {
                 Text(verbatim: model.modifiedWriteHints.joined(separator: "  ·  "))
                     .font(.caption2).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .trailing)
@@ -307,7 +318,10 @@ struct SelectionToolsView: View {
         .environment(\.locale, localization.locale)
         .controlSize(.small)
         .onAppear {
-            if model.returnedFromFollowUp && model.reviewMode != .edit {
+            if model.canEnterLocalDraft && model.returnedFromLocalDraft {
+                localDraftKeyboardFocused = true
+                localDraftFocused = true
+            } else if model.returnedFromFollowUp && model.reviewMode != .edit {
                 followUpFocused = true
                 followUpKeyboardFocused = true
             }
@@ -353,11 +367,14 @@ struct SelectionToolsView: View {
     private var header: some View {
         HStack(spacing: 6) {
             Image(systemName: "book").foregroundStyle(Color.accentColor)
-            Text(model.phase == .review ? (model.action?.displayName ?? L10n.text("Result"))
-                  : SelectionLauncherButton.displayName)
+            Text(model.localDraft != nil ? L10n.text("Skills & Memory")
+                 : model.phase == .review ? (model.action?.displayName ?? L10n.text("Result"))
+                 : SelectionLauncherButton.displayName)
                 .font(.headline)
             Spacer()
-            if let source = model.sourceName {
+            if model.localDraft != nil {
+                Button(L10n.text("Back to Writing Tools"), action: model.closeLocalDraft)
+            } else if let source = model.sourceName {
                 Text(L10n.format(model.original.count == 1 ? "%@ · %lld character" : "%@ · %lld characters",
                                  source, Int64(model.original.count))).lineLimit(1)
                     .font(.caption).foregroundStyle(.secondary)
@@ -442,6 +459,14 @@ struct SelectionToolsView: View {
             Button(action: model.runCustom) { Image(systemName: "arrow.right") }
                 .accessibilityLabel(L10n.text(model.isComposingFollowUp ? "Send Follow-up" : "Run Custom Instruction"))
                 .disabled(model.customInstruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            if model.canEnterLocalDraft {
+                Button(action: model.openLocalDraft) { Image(systemName: "plus") }
+                    .help(L10n.text("Skills & Memory"))
+                    .accessibilityLabel(L10n.text("Skills & Memory"))
+                    .accessibilityIdentifier("localDraft.open")
+                    .focused($localDraftKeyboardFocused)
+                    .accessibilityFocused($localDraftFocused)
+            }
         }
     }
 

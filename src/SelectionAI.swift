@@ -501,9 +501,14 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     private let formatTitles: () -> [String]
     private let defaults: UserDefaults
     private var panel: SelectionKeyPanel?
+    @Published private(set) var localDraft: LocalDraftSession?
+    private var closeWritingToolsWithLocalDraft = false
+    private(set) var returnedFromLocalDraft = false
     #if NC_APP_TEST
     /// Let the native fixture inspect the mounted panel without activating a host or taking the keyboard.
     var presentOffscreen: ((SelectionKeyPanel) -> Void)?
+    var makeLocalDraftForTests: ((String) -> LocalDraftSession)?
+    func localDraftKeyForTests(_ event: NSEvent) -> Bool { handleLocalDraftKey(event) }
     #endif
     private var userSize: NSSize?
     private var userMoved = false
@@ -704,6 +709,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func showLauncher(at anchor: TextSelectionAnchor, onNewDrag: @escaping () -> Void = {}) {
+        guard canSwitchSelection() else { return }
         if case .input(let host) = anchor.source, !allowsHost(host.application) { return }
         prepareLauncher(at: anchor, onNewDrag: onNewDrag)
         present(.launcher)
@@ -808,6 +814,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func openStandaloneInstruction(returningTo app: NSRunningApplication? = nil) {
+        guard canSwitchSelection() else { return }
         resetSession()
         instructionSource = app
         insertionTarget = app.flatMap {
@@ -822,6 +829,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     @objc(openSelectionWritingTools:userData:error:)
     func openSelectionWritingTools(_ pasteboard: NSPasteboard, userData: String?,
                                    error: AutoreleasingUnsafeMutablePointer<NSString?>?) {
+        guard canSwitchSelection() else { return }
         let source = NSWorkspace.shared.frontmostApplication
         let secureFocus = source.flatMap { app -> AXUIElement? in
             guard AXIsProcessTrusted(), app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return nil }
@@ -867,6 +875,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
                          canUseSource: @escaping () -> Bool,
                          submit: @escaping (ResultWriteAction, String, @escaping () -> Bool) -> Bool,
                          cancel: @escaping () -> Void) {
+        guard canSwitchSelection() else { cancel(); return }
         resetSession()
         chromeTarget = ChromeTarget(safari: safari, selected: selected,
                                     canUseSource: canUseSource, submit: submit, cancel: cancel)
@@ -875,6 +884,10 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     private func resetSession() {
+        localDraft?.dispose()
+        localDraft = nil
+        closeWritingToolsWithLocalDraft = false
+        returnedFromLocalDraft = false
         chromeTarget = nil
         userSize = nil
         userMoved = false
@@ -983,6 +996,11 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     // Closing a tool leaves the source selection intact. Wait for the next
     // gesture before offering it again; retain no excerpt while dismissed.
     func dismiss() {
+        if let localDraft {
+            closeWritingToolsWithLocalDraft = true
+            localDraft.closeRequested(close: completeLocalDraftClose)
+            return
+        }
         if let chromeTarget { chromeTarget.cancel(); return }
         var source: (pid_t, AXUIElement?, UInt64)?
         if let anchor {
@@ -1021,19 +1039,102 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         }
     }
 
+    var canEnterLocalDraft: Bool {
+        phase == .menu && localDraft == nil && !request.busy && !writing &&
+            !isComposingFollowUp && !isStandaloneSession && !original.isEmpty &&
+            defaults.object(forKey: LocalDraftSession.featureKey) as? Bool != false
+    }
+
+    func openLocalDraft() {
+        guard canEnterLocalDraft, isSourceAllowed, !hasMarkedText else { return }
+        returnedFromLocalDraft = false
+        let session: LocalDraftSession
+        #if NC_APP_TEST
+        if let makeLocalDraftForTests {
+            session = makeLocalDraftForTests(original)
+        } else {
+            session = makeLocalDraftSession()
+        }
+        #else
+        session = makeLocalDraftSession()
+        #endif
+        localDraft = session
+        present(.menu)
+        panel?.makeFirstResponder(nil)
+    }
+
+    private func makeLocalDraftSession() -> LocalDraftSession {
+        LocalDraftSession(original: original, privacyLock: { [weak self] in self?.suspendLocalDraft() })
+    }
+
+    func suspendLocalDraft() {
+        guard localDraft != nil else { return }
+        resetSession()
+        panel?.orderOut(nil)
+        panel?.contentView = nil
+    }
+
+    func closeLocalDraft() {
+        closeWritingToolsWithLocalDraft = false
+        localDraft?.closeRequested(close: completeLocalDraftClose)
+    }
+
+    func completeLocalDraftClose() {
+        guard let localDraft else { return }
+        let closeTools = closeWritingToolsWithLocalDraft || localDraft.selectionChanged
+        localDraft.dispose()
+        self.localDraft = nil
+        closeWritingToolsWithLocalDraft = false
+        if closeTools { dismiss() }
+        else if hasPreviousDraft { returnToDraft() }
+        else {
+            returnedFromLocalDraft = true
+            present(.menu)
+        }
+    }
+
+    private func canSwitchSelection() -> Bool {
+        guard let localDraft, localDraft.dirty else { return true }
+        if !localDraft.selectionChanged { localDraft.invalidateSelection() }
+        return false
+    }
+
+    private func handleLocalDraftKey(_ event: NSEvent) -> Bool {
+        guard let panel, let localDraft, !panel.hasMarkedText else { return false }
+        let modifiers = event.modifierFlags.intersection(ResultWriteAction.relevantModifiers)
+        let enter = event.keyCode == 36 || event.keyCode == 76
+        let escape = event.keyCode == 53 && modifiers.isEmpty
+        guard escape || (enter && modifiers == .command &&
+                  panel.localDraftInstruction?.currentEditor() != nil &&
+                  panel.localDraftInstruction?.currentEditor() === panel.firstResponder) else { return false }
+        let application = AXUIElementCreateApplication(ProcessInfo.processInfo.processIdentifier)
+        guard AXText.permitsWriting(input: .current, hasNoMarkedText: true,
+                                    candidateWindowIsAbsent: AXText.chineseCandidateWindowIsAbsent(in: application))
+        else { return false }
+        if !escape { localDraft.requestDraft() }
+        else if localDraft.confirmation != nil { localDraft.confirmation = nil }
+        else if localDraft.running { localDraft.stop() }
+        else if panel.firstResponder is NSTextView { panel.makeFirstResponder(nil) }
+        else if localDraft.editor != nil { localDraft.editor = nil }
+        else if localDraft.isReviewing { localDraft.changeReview(false) }
+        else { closeLocalDraft() }
+        return true
+    }
+
     private func markStale() {
         staleSelection = true
         status = L10n.text("The original selection changed. You can still copy the result.")
     }
 
     func run(_ action: SelectionQuickAction) {
-        guard !writing, !request.busy, request.selection != nil else { return }
+        guard localDraft == nil, !writing, !request.busy, request.selection != nil else { return }
         guard isSourceAllowed else { hide(); return }
         submit(action, instruction: action.instruction.prompt(for: original), followUp: isComposingFollowUp)
     }
 
     private func submit(_ action: SelectionQuickAction, instruction: String, followUp: Bool) {
         if phase == .review { captureDraftView() }
+        returnedFromLocalDraft = false
         returnedFromFollowUp = false
         if followUp { followUpText = customInstruction }
         else { toolInstruction = customInstruction }
@@ -1058,7 +1159,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
 
     func runCustom() {
         let instruction = customInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !instruction.isEmpty, !writing, !request.busy, request.selection != nil,
+        guard localDraft == nil, !instruction.isEmpty, !writing, !request.busy, request.selection != nil,
               panel?.hasMarkedText != true else { return }
         guard isSourceAllowed else { hide(); return }
         if isComposingFollowUp, let reviewedAction {
@@ -1069,6 +1170,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func performToolKey(_ key: String) -> Bool {
+        guard localDraft == nil else { return false }
         switch phase {
         case .menu:
             if key == SelectionKeyPanel.instructionKey { return panel?.focusInstruction() == true }
@@ -1104,6 +1206,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     func chooseAnotherTool() {
         guard phase == .review, !writing, request.selection != nil else { return }
         captureDraftView()
+        returnedFromLocalDraft = false
         returnedFromFollowUp = false
         explainExpanded = false
         refreshExplain()
@@ -1129,7 +1232,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func returnToDraft() {
-        guard hasPreviousDraft else { return }
+        guard localDraft == nil, hasPreviousDraft else { return }
         if isComposingFollowUp {
             followUpText = customInstruction
             returnedFromFollowUp = true
@@ -1152,7 +1255,8 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     private func escape() {
-        if phase == .working && hasPreviousDraft { stopGeneration() }
+        if localDraft != nil { closeLocalDraft() }
+        else if phase == .working && hasPreviousDraft { stopGeneration() }
         else if phase == .menu && hasPreviousDraft { returnToDraft() }
         else if phase == .review && reviewMode == .edit { selectReviewMode(.preview) }
         else { dismiss() }
@@ -1269,7 +1373,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
 
     @discardableResult
     func performResultKey(_ intent: ResultWriteAction, isEventValid: @escaping () -> Bool = { true }) -> Bool {
-        guard (intent == .insert ? canInsert : canWrite), isEventValid(), panel?.hasMarkedText != true else { return false }
+        guard localDraft == nil, (intent == .insert ? canInsert : canWrite), isEventValid(), panel?.hasMarkedText != true else { return false }
         if let chromeTarget {
             let expectedPhase = phase
             let expectedFollowUp = isComposingFollowUp
@@ -1352,7 +1456,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
 
     func copy(original copyingOriginal: Bool, to pb: NSPasteboard = .general) {
         let text = copyingOriginal ? original : result
-        guard phase == .review, !writing, !text.isEmpty else { return }
+        guard localDraft == nil, phase == .review, !writing, !text.isEmpty else { return }
         pb.clearContents()
         if pb.setString(text, forType: .string) {
             status = copyingOriginal ? L10n.text("Original selection copied") : L10n.text("Result copied")
@@ -1445,6 +1549,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
             panel = window
         }
 
+        window.localDraftKey = localDraft == nil ? nil : { [weak self] event in self?.handleLocalDraftKey(event) == true }
         layout(window)
         window.title = SelectionLauncherButton.displayName
         window.acceptsKeyboard = phase != .launcher
@@ -1499,7 +1604,11 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         updateSizeLimits(window, on: screen)
 
         let content: NSView
-        if isTool {
+        if localDraft != nil {
+            let width = min(userSize?.width ?? 440, window.maxSize.width)
+            let height = min(max(userSize?.height ?? 550, 390), window.maxSize.height)
+            content = toolContent(idealWidth: width, preserving: NSSize(width: width, height: height))
+        } else if isTool {
             let keepLiveFrame = window.inLiveResize || (phase == .working && window.isVisible)
             let width = min(phase == .review ? 600 : 340, window.maxSize.width)
             content = toolContent(idealWidth: width, preserving: keepLiveFrame ? previous.size : userSize)
@@ -1569,7 +1678,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func windowDidResignKey(_ notification: Notification) {
-        if !writing { chromeTarget?.cancel() }
+        if !writing, localDraft == nil { chromeTarget?.cancel() }
     }
 
     func windowDidEndLiveResize(_ notification: Notification) {
