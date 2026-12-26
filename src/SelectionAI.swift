@@ -352,6 +352,10 @@ final class SelectionAIRequest {
     private let complete: ReferenceCompletion?
     private var submittedPrompt: Prompt?
     private var answeredPrompt: Prompt?
+    private var answeredConfiguration: AIRequestConfiguration?
+    private(set) var resultMayContainMemory = false
+    private(set) var regenerationDraft: String?
+    var regenerationInstruction: String? { submittedPrompt?.instruction }
     private var requestID: UUID?
     private var writeOperationID: UUID?
     private(set) var selection: WritingSelection?
@@ -386,6 +390,9 @@ final class SelectionAIRequest {
         selection = nil
         submittedPrompt = nil
         answeredPrompt = nil
+        answeredConfiguration = nil
+        resultMayContainMemory = false
+        regenerationDraft = nil
         earlierTurns = []
         answeredTurn = nil
         pendingQuestion = nil
@@ -405,20 +412,23 @@ final class SelectionAIRequest {
         busy = false
     }
 
-    func run(instruction: String, followUp: Bool = false, reference: @escaping () -> ExplainReference = { .init() }) {
+    func historyForFollowUp() -> [ChatMessageRecord] {
+        guard let answeredPrompt, !resultMayContainMemory,
+              complete != nil || answeredConfiguration == (try? AIRequestConfiguration.current()) else { return [] }
+        let turn = [ChatMessageRecord(role: "user", content: answeredPrompt.user),
+                    ChatMessageRecord(role: "assistant", content: resultText)]
+        return Array((answeredPrompt.history + turn).suffix(ChatEngine.historyMessageLimit))
+    }
+
+    func run(instruction: String, followUp: Bool = false, memory: CopilotMemoryPermit? = nil,
+             isCurrent: @escaping () -> Bool = { true }, reference: @escaping () throws -> ExplainReference = { .init() }) {
         var history: [ChatMessageRecord] = []
-        let wrapsContext = !followUp
-        if followUp, let answeredPrompt {
-            // A follow-up refers to the version the user last saw or edited.
-            history = answeredPrompt.history
-            history.append(ChatMessageRecord(role: "user", content: answeredPrompt.user))
-            history.append(ChatMessageRecord(role: "assistant", content: resultText))
-            history = Array(history.suffix(ChatEngine.historyMessageLimit))
-        }
+        if followUp { history = historyForFollowUp() }
+        let wrapsContext = !followUp || history.isEmpty
         let user = AIService.selectionUserMessage(instruction: instruction,
                                                   context: wrapsContext ? (selection?.text ?? "") : "")
         submit(Prompt(instruction: instruction, history: history, user: user, wrapsContext: wrapsContext),
-               display: followUp ? .followUp : .newTool, reference: reference)
+               display: followUp ? .followUp : .newTool, memory: memory, isCurrent: isCurrent, reference: reference)
     }
 
     func restoreAnsweredSubmission() {
@@ -426,13 +436,21 @@ final class SelectionAIRequest {
         lastError = nil
     }
 
-    func regenerate(reference: @escaping () throws -> ExplainReference = { .init() }) {
+    func regenerate(memory: CopilotMemoryPermit? = nil, isCurrent: @escaping () -> Bool = { true },
+                    reference: @escaping () throws -> ExplainReference = { .init() }) {
         if let submittedPrompt {
-            submit(submittedPrompt, display: answeredPrompt == nil ? .newTool : .regeneration, reference: reference)
+            let sameDestination = complete != nil || answeredConfiguration == (try? AIRequestConfiguration.current())
+            let prompt = sameDestination ? submittedPrompt :
+                Prompt(instruction: submittedPrompt.instruction, history: [],
+                       user: AIService.selectionUserMessage(instruction: submittedPrompt.instruction, context: selection?.text ?? ""),
+                       wrapsContext: true)
+            submit(prompt, display: answeredPrompt == nil ? .newTool : .regeneration,
+                   memory: memory, isCurrent: isCurrent, reference: reference)
         }
     }
 
-    private func submit(_ prompt: Prompt, display: DisplaySubmission, reference: @escaping () throws -> ExplainReference) {
+    private func submit(_ prompt: Prompt, display: DisplaySubmission, memory: CopilotMemoryPermit?,
+                        isCurrent: @escaping () -> Bool, reference: @escaping () throws -> ExplainReference) {
         guard let selection else { return }
         submittedPrompt = prompt
         pendingQuestion = display == .followUp ? prompt.instruction : nil
@@ -442,17 +460,9 @@ final class SelectionAIRequest {
         task = nil
         lastError = nil
         needsConfiguration = false
-        let operation: ReferenceCompletion
+        let configuration: AIRequestConfiguration?
         do {
-            if let complete {
-                operation = complete
-            } else {
-                let configuration = try AIRequestConfiguration.current()
-                operation = { instruction, context, history, reference in
-                    try await AIService.complete(instruction: instruction, context: context,
-                                                 contextKind: .selection, configuration: configuration, history: history, reference: reference)
-                }
-            }
+            configuration = complete == nil || memory != nil ? try AIRequestConfiguration.current() : nil
         } catch {
             busy = false
             lastError = error.localizedDescription
@@ -466,11 +476,27 @@ final class SelectionAIRequest {
         onChange?()
         task = Task { @MainActor [weak self] in
             do {
-                guard !Task.isCancelled, self?.requestID == id else { return }
+                guard let self, !Task.isCancelled, self.requestID == id else { return }
+                let snippets = try await memory?.prepare(for: configuration) {
+                    self.requestID == id && isCurrent()
+                } ?? []
+                guard self.requestID == id, !Task.isCancelled else { return }
+                guard isCurrent() else { throw CopilotMemoryError.changed }
                 let context = prompt.wrapsContext ? selection.text : ""
                 let fields = try reference()
-                let text = try await operation(prompt.instruction, context, prompt.history, fields)
-                guard let self, !Task.isCancelled, self.requestID == id else { return }
+                var history = prompt.history
+                if let draft = memory?.previousDraft {
+                    history.append(.init(role: "assistant", content: draft))
+                }
+                let text: String
+                if let complete = self.complete {
+                    text = try await complete(prompt.instruction, context, history, fields)
+                } else {
+                    text = try await AIService.complete(instruction: prompt.instruction, context: context,
+                        contextKind: .selection, configuration: configuration, history: history,
+                        reference: fields, memory: snippets, protectPrivateDraft: memory != nil)
+                }
+                guard !Task.isCancelled, self.requestID == id else { return }
                 guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     throw APIError(status: -2, message: L10n.text("The model returned no text. Try again."))
                 }
@@ -490,6 +516,9 @@ final class SelectionAIRequest {
                 }
                 self.pendingQuestion = nil
                 self.answeredPrompt = prompt
+                self.answeredConfiguration = configuration
+                self.resultMayContainMemory = memory != nil
+                self.regenerationDraft = memory?.previousDraft
                 self.sentReference = fields
                 self.resultText = text
                 self.generatedText = text
@@ -555,6 +584,9 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     private let formatTitles: () -> [String]
     private let defaults: UserDefaults
     private var panel: SelectionKeyPanel?
+    private let copilotMemory = CopilotMemoryPanel()
+    @Published var reviewMemoryOnNextAction = false
+    private var reviewingCopilotMemory = false
     @Published private(set) var localDraft: LocalDraftSession?
     private var closeWritingToolsWithLocalDraft = false
     private(set) var returnedFromLocalDraft = false
@@ -749,6 +781,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     var displayEditedDrafts: [String] { request.displayEditedDrafts }
     var displaySession: UUID { request.displaySession }
     var resultEdited: Bool { request.resultEdited }
+    var resultMayContainMemory: Bool { request.resultMayContainMemory }
     var reviewModes: [ReviewMode] {
         guard phase == .review, isDetachedBrowserReview || !result.isEmpty || resultEdited else { return [] }
         return original.isEmpty || result.isEmpty ? [.preview, .edit] : [.preview, .edit, .original, .changes]
@@ -976,6 +1009,8 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     private func resetSession() {
+        copilotMemory.cancel()
+        reviewMemoryOnNextAction = false
         isDetachedBrowserReview = false
         confirmingDetachedDiscard = false
         let detachedReviewClosed = self.detachedReviewClosed
@@ -1342,12 +1377,98 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func run(_ action: SelectionQuickAction) {
-        guard localDraft == nil, !writing, !request.busy, request.selection != nil else { return }
+        guard localDraft == nil, !writing, !request.busy, request.selection != nil, !reviewingCopilotMemory else { return }
         guard isSourceAllowed else { hide(); return }
         submit(action, instruction: action.instruction.prompt(for: original), followUp: isComposingFollowUp)
     }
 
+    private func memorySourceIsCurrent() -> Bool {
+        guard isSourceAllowed, !staleSelection else { return false }
+        switch request.selection {
+        case .notes(let target): return notes.readNotesSnapshot().map(target.matches) == true
+        case .input(let target):
+            return InputFieldBridge.isCurrent(target) || InputFieldBridge.selectionSurvivesFocusHandoff(target)
+        case .readOnlyNotes(let text):
+            guard let anchor else { return false }
+            return anchor.extent.text(in: anchor.element)?.utf16.elementsEqual(text.utf16) == true
+        case .instruction:
+            return insertionTarget.map { $0.isCurrentForReview(panelIsKey: panelIsKey) } ?? true
+        case .service, .chrome: return true
+        case nil: return false
+        }
+    }
+
+    private func chooseMemory(instruction: String, reference: ExplainReference, previousDraft: String?,
+                              includeHistory: Bool,
+                              perform: @escaping (CopilotMemoryPermit?, @escaping () -> Bool) -> Void) {
+        guard let configuration = try? AIRequestConfiguration.current() else {
+            status = L10n.text("No model configured")
+            return
+        }
+        let session = sessionID
+        let version = resultVersion
+        let draftInstruction = customInstruction
+        let phase = self.phase
+        let mode = isComposingFollowUp
+        let options = explainOptions
+        let valid: () -> Bool = { [weak self] in
+            guard let self else { return false }
+            return self.sessionID == session && self.resultVersion == version && self.memorySourceIsCurrent()
+                && self.customInstruction == draftInstruction && self.explainOptions == options
+                && self.validatedReference(reference) == reference
+                && (try? AIRequestConfiguration.current()) == configuration
+        }
+        var details = reference.fields.sorted { $0.key < $1.key }.map { ($0.key, $0.value) }
+        if includeHistory {
+            details += request.historyForFollowUp().map { ($0.role, $0.content) }
+        }
+        reviewingCopilotMemory = true
+        copilotMemory.show(.init(task: instruction, source: original, details: details,
+                                 configuration: configuration, snippetToSave: original,
+                                 previousDraft: previousDraft), parent: panel) { [weak self] decision in
+            guard let self else { return }
+            self.reviewingCopilotMemory = false
+            if case .cancelled = decision { return }
+            guard self.phase == phase, self.isComposingFollowUp == mode, valid(),
+                  (try? AIRequestConfiguration.current()) == configuration else {
+                self.status = CopilotMemoryError.changed.localizedDescription
+                return
+            }
+            switch decision {
+            case .withMemory(let permit): perform(permit, valid)
+            case .withoutMemory: perform(nil, valid)
+            case .cancelled: break
+            }
+        }
+    }
+
+    func manageCopilotMemory() {
+        guard !reviewingCopilotMemory, !request.busy, isSourceAllowed else { return }
+        let text = result.isEmpty ? original : result
+        reviewingCopilotMemory = true
+        copilotMemory.show(.init(task: "", source: "", configuration: nil,
+                                 snippetToSave: text.isEmpty ? nil : text), parent: panel, manage: true) { [weak self] _ in
+            self?.reviewingCopilotMemory = false
+        }
+    }
+
     private func submit(_ action: SelectionQuickAction, instruction: String, followUp: Bool) {
+        let shouldReview = reviewMemoryOnNextAction || (followUp && request.resultMayContainMemory)
+        reviewMemoryOnNextAction = false
+        if shouldReview {
+            let reference = action.titleKey == "Explain" && !isStandaloneSession ? explainPreview : .init()
+            chooseMemory(instruction: instruction, reference: reference,
+                         previousDraft: followUp && request.resultMayContainMemory ? result : nil, includeHistory: followUp) {
+                [weak self] permit, valid in
+                self?.send(action, instruction: instruction, followUp: followUp, memory: permit, isCurrent: valid)
+            }
+        } else {
+            send(action, instruction: instruction, followUp: followUp)
+        }
+    }
+
+    private func send(_ action: SelectionQuickAction, instruction: String, followUp: Bool,
+                      memory: CopilotMemoryPermit? = nil, isCurrent: @escaping () -> Bool = { true }) {
         if phase == .review { captureDraftView() }
         returnedFromLocalDraft = false
         returnedFromFollowUp = false
@@ -1365,7 +1486,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         status = ""
         explainExpanded = false
         present(.working)
-        request.run(instruction: instruction, followUp: followUp) { [weak self] in
+        request.run(instruction: instruction, followUp: followUp, memory: memory, isCurrent: isCurrent) { [weak self] in
             self?.validatedReference(reference) ?? .init()
         }
     }
@@ -1386,7 +1507,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
 
     func runCustom() {
         let instruction = customInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard localDraft == nil, !instruction.isEmpty, !writing, !request.busy, request.selection != nil,
+        guard localDraft == nil, !instruction.isEmpty, !writing, !request.busy, !reviewingCopilotMemory, request.selection != nil,
               panel?.hasMarkedText != true else { return }
         guard isSourceAllowed else { hide(); return }
         if isComposingFollowUp, let reviewedAction {
@@ -1568,7 +1689,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func regenerate() {
-        guard localDraft == nil, phase == .review, !writing, let generation = requestedGeneration else { return }
+        guard localDraft == nil, phase == .review, !writing, !reviewingCopilotMemory, let generation = requestedGeneration else { return }
         guard isSourceAllowed else { hide(); return }
         let reference = generation.reference
         let profileMatches = generation.profileIdentity == (try? AIRequestConfiguration.current().profileIdentity)
@@ -1578,6 +1699,22 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
             status = L10n.text("Explain reference or destination changed. Review the materials and choose Explain again.")
             return
         }
+        let previous = request.regenerationDraft
+        let shouldReview = reviewMemoryOnNextAction || previous != nil
+        reviewMemoryOnNextAction = false
+        if shouldReview {
+            chooseMemory(instruction: request.regenerationInstruction ?? generation.action.instruction.prompt(for: original),
+                         reference: reference, previousDraft: previous, includeHistory: false) { [weak self] permit, valid in
+                self?.sendRegeneration(generation, memory: permit, isCurrent: valid)
+            }
+        } else {
+            sendRegeneration(generation)
+        }
+    }
+
+    private func sendRegeneration(_ generation: GenerationIntent, memory: CopilotMemoryPermit? = nil,
+                                  isCurrent: @escaping () -> Bool = { true }) {
+        let reference = generation.reference
         captureDraftView()
         returnedFromFollowUp = false
         action = generation.action
@@ -1589,7 +1726,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         status = ""
         explainExpanded = false
         present(.working)
-        request.regenerate { [weak self] in
+        request.regenerate(memory: memory, isCurrent: isCurrent) { [weak self] in
             guard let self, self.validatedReference(reference) == reference else {
                 throw APIError(status: -4, message: L10n.text("Explain reference changed. Review the available materials and choose Explain again."))
             }
@@ -1936,7 +2073,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func windowDidResignKey(_ notification: Notification) {
-        if !writing, localDraft == nil { chromeTarget?.sourceLost() }
+        if !writing, localDraft == nil, !reviewingCopilotMemory { chromeTarget?.sourceLost() }
     }
 
     func windowWillClose(_ notification: Notification) {

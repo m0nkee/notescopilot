@@ -13,7 +13,8 @@ trap 'rm -rf "$OUT"' EXIT
 
 COMMON_SOURCES=(src/ExplainContext.swift src/WritingInstruction.swift src/InputFieldSelection.swift src/NotesBridge.swift src/Slash.swift src/SlashSuggest.swift src/UrlTitle.swift
   src/TemplateEngine.swift src/FormatBridge.swift src/Topotext.swift src/FrontmostTracker.swift
-  src/LiberatorLite.swift src/Chat.swift src/Markdown.swift src/NotesTemplateImporter.swift)
+  src/LiberatorLite.swift src/Chat.swift src/Markdown.swift src/NotesTemplateImporter.swift
+  src/CopilotMemory.swift src/LocalMemory*.swift)
 
 # Test a single source snapshot, even when an editor is saving files during a run.
 cp -R src tests "$OUT/"
@@ -34,7 +35,7 @@ for suite in "${SUITES[@]}"; do
     update-tests)
       run_suite "$suite" tests/update-tests/main.swift src/AppUpdater.swift src/UpdateInstaller.swift ;;
     selai-tests|writeback-tests)
-      run_suite "$suite" "tests/$suite/main.swift" src/SelectionAI.swift src/SelectionToolsView.swift src/ConversationResultsView.swift src/LocalDraft*.swift src/LocalMemory*.swift "${COMMON_SOURCES[@]}" ;;
+      run_suite "$suite" "tests/$suite/main.swift" src/SelectionAI.swift src/SelectionToolsView.swift src/ConversationResultsView.swift src/LocalDraft*.swift src/CopilotMemoryPanel.swift "${COMMON_SOURCES[@]}" ;;
     writeback-host-fixtures)
       run_suite "$suite" -parse-as-library tests/writeback-host-fixtures.swift "${COMMON_SOURCES[@]}" ;;
     slashgroup-tests|template-tests|urltitle-tests|template-runner-tests|chat-tests)

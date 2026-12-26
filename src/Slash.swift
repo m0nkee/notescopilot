@@ -1211,6 +1211,14 @@ static func performGlobalSlash(_ cmd: SlashCommand, deleteCount: Int,
     #endif
     guard NotesCommandExecution.shared.claim(target, allowRepeat: isExplicitSelection) else { return }
     SlashSuggestPanel.shared.hide()
+    #if NC_APP
+    if case .run(let instruction) = cmd.action, onCleaned == nil,
+       let delegate = NSApp.delegate as? AppDelegate {
+        runGlobalNotesAI(cmd, instruction: instruction, target: target, range: range,
+                         deleteCount: deleteCount, notes: notes, delegate: delegate)
+        return
+    }
+    #endif
     if case .insertTemplate(let template) = cmd.action {
         // 一次替换命令与内容，避免清空新笔记标题时 Notes 暂时撤掉空草稿的身份。
         defer { NotesCommandExecution.shared.release(suppressUnchangedTarget: true, commandRange: range) }
@@ -1224,7 +1232,7 @@ static func performGlobalSlash(_ cmd: SlashCommand, deleteCount: Int,
             range: CFRange(location: range.location, length: 0), text: "", bounds: target.bounds,
             noteID: target.noteID, documentText: contextDocument, window: target.window)
         let context = NotesBridge.context(in: contextTarget)?.text ?? ""
-        TemplateRunner.runInNotes(template, selection: context, target: target, replacementRange: range,
+        TemplateRunner.runInNotes(template, selection: context, bridge: notes, target: target, replacementRange: range,
                                  isOperationValid: { engine.operationGeneration == generation }) { error in
             guard engine.operationGeneration == generation else { return }
             engine.lastError = error
@@ -1250,6 +1258,86 @@ static func performGlobalSlash(_ cmd: SlashCommand, deleteCount: Int,
         }
     }
 }
+
+#if NC_APP
+@MainActor
+private static func runGlobalNotesAI(_ command: SlashCommand, instruction: WritingInstruction,
+                                     target: NotesBridge.SelectionSnapshot, range: CFRange,
+                                     deleteCount: Int, notes: NotesBridge, delegate: AppDelegate) {
+    let engine = delegate.engine
+    let generation = engine.operationGeneration
+    let config = Result { try AIRequestConfiguration.current() }
+    let document = (target.documentText as NSString).replacingCharacters(
+        in: NSRange(location: range.location, length: range.length), with: "")
+    let cleanTarget = NotesBridge.SelectionSnapshot(element: target.element,
+        range: CFRange(location: range.location, length: 0), text: "", bounds: target.bounds,
+        noteID: target.noteID, documentText: document, window: target.window)
+    let context = NotesBridge.context(in: cleanTarget)?.text ?? ""
+    let release = { NotesCommandExecution.shared.release(suppressUnchangedTarget: true, commandRange: range) }
+    let valid = {
+        engine.operationGeneration == generation && buildSlashCommands().contains(where: { $0.id == command.id }) &&
+        (try? config.get()) == (try? AIRequestConfiguration.current()) &&
+        notes.readNotesSnapshot().map(target.matches) == true
+    }
+    let execute: (CopilotMemoryPermit?) -> Void = { permit in
+        Task { @MainActor in
+            do {
+                guard valid() else { throw CopilotMemoryError.changed }
+                if let permit { _ = try await permit.prepare(for: config.get(), while: valid) }
+                notes.withNotesTargetActive(in: target, isOperationValid: valid) { error in
+                    guard error == nil, valid() else {
+                        release()
+                        engine.lastError = error ?? CopilotMemoryError.changed.localizedDescription
+                        return
+                    }
+                    notes.removeSuffix(in: target, characterCount: deleteCount) { current, error in
+                        defer { release() }
+                        guard let current, error == nil, engine.operationGeneration == generation,
+                              notes.isCurrent(current), (try? config.get()) == (try? AIRequestConfiguration.current()) else {
+                            engine.lastError = error ?? CopilotMemoryError.changed.localizedDescription
+                            return
+                        }
+                        let writeTarget = NSWorkspace.shared.frontmostApplication.flatMap {
+                            SelectionScope.allowsResultWrite(in: $0) ? InstructionInsertionTarget.capture(in: $0, notesSelection: current) : nil
+                        }
+                        delegate.revealPanel(captureContext: false)
+                        engine.runNotesCommand(instruction, target: current, resultTarget: writeTarget,
+                                               memory: permit, commandContext: context,
+                                               isSourceCurrent: { notes.readNotesSnapshot().map(current.matches) == true })
+                    }
+                }
+            } catch {
+                release()
+                engine.lastError = error.localizedDescription
+                SlashSuggestPanel.shared.showFailure(error.localizedDescription, at: target.bounds)
+            }
+        }
+    }
+    let destination = AIRequestConfiguration.destination(for: Config.activeProfile)
+    let decision = CopilotMemoryPanel.directAction(title: command.displayName,
+        details: L10n.format("Sends the Notes cursor context and command to %@.", destination))
+    switch decision {
+    case .alertFirstButtonReturn: execute(nil)
+    case .alertSecondButtonReturn:
+        guard let destination = try? config.get(), valid() else {
+            release()
+            SlashSuggestPanel.shared.showFailure(L10n.text("No model configured"), at: target.bounds)
+            return
+        }
+        let picker = CopilotMemoryPanel()
+        picker.show(.init(task: instruction.prompt(for: context), source: context, configuration: destination,
+                          snippetToSave: context)) { [picker] decision in
+            _ = picker
+            switch decision {
+            case .cancelled: release()
+            case .withoutMemory: execute(nil)
+            case .withMemory(let permit): execute(permit)
+            }
+        }
+    default: release()
+    }
+}
+#endif
 
 @MainActor
 private static func executeGlobalSlash(_ cmd: SlashCommand, target: NotesBridge.SelectionSnapshot) {

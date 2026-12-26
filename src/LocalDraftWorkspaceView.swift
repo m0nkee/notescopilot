@@ -45,8 +45,10 @@ struct LocalDraftWorkspaceView: View {
     @ObservedObject var session: LocalDraftSession
     var close: () -> Void
     var canOpenModelSettings = true
+    var snippetToSave: String? = nil
     @State private var details = false
     @State private var reviewDetails = false
+    @FocusState private var memorySearchFocused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -57,7 +59,7 @@ struct LocalDraftWorkspaceView: View {
                 GeometryReader { viewport in
                     ScrollView {
                         VStack(alignment: .leading, spacing: 10) {
-                            if !session.isManager {
+                            if !session.isManager && !session.isCopilotPicker {
                                 if session.isReviewing {
                                     review(editorHeight: max(120, viewport.size.height - 116))
                                 } else {
@@ -77,13 +79,16 @@ struct LocalDraftWorkspaceView: View {
                     Text(status).font(.caption).foregroundStyle(.secondary)
                         .accessibilityIdentifier("localDraft.status")
                 }
-                if !session.isManager, session.confirmation == nil { actions }
+                if !session.isManager, !session.isCopilotPicker, session.confirmation == nil { actions }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .controlSize(.small)
         .onChange(of: details) { if $0 { session.refreshContext() } }
         .onChange(of: reviewDetails) { if $0 { session.refreshContext() } }
+        .onChange(of: session.snapshot != nil) {
+            if $0 && session.isCopilotPicker { memorySearchFocused = true }
+        }
     }
 
     private var materials: some View {
@@ -179,8 +184,8 @@ struct LocalDraftWorkspaceView: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button(session.isManager ? L10n.text("Add Snippet") : L10n.text("Remember This Text")) {
-                    session.beginEdit()
+                Button(L10n.text(session.isManager && snippetToSave == nil ? "Add Snippet" : "Remember This Text")) {
+                    session.beginEdit(startingWith: snippetToSave)
                 }
                 .accessibilityIdentifier("localMemory.add")
                 .disabled(session.snapshot == nil || session.memoryBusy || session.editor != nil)
@@ -194,6 +199,7 @@ struct LocalDraftWorkspaceView: View {
             }
             if let snapshot = session.snapshot {
                 TextField(L10n.text("Search Snippets"), text: $session.query)
+                    .focused($memorySearchFocused)
                     .accessibilityIdentifier("localMemory.search")
                 if canShowSuggestions && !session.isManager && !session.selectionChanged &&
                     (!suggested.isEmpty || !session.instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
@@ -206,7 +212,7 @@ struct LocalDraftWorkspaceView: View {
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer(minLength: 4)
-                        if !session.instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        if !session.isCopilotPicker && !session.instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             Button(L10n.text("Suggest for This Request"), action: session.suggestForIntent)
                                 .accessibilityIdentifier("localMemory.suggest")
                         }

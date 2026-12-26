@@ -376,9 +376,9 @@ struct SelectionToolsView: View {
             if model.isComposingFollowUp {
                 instructionField
                 HStack {
-                    Text(L10n.format("Follow-up, draft and conversation → %@", model.modelDestination))
+                    Text(model.resultMayContainMemory ? L10n.text("Review before sharing the previous draft") :
+                         L10n.format("Follow-up, draft and conversation → %@", model.modelDestination))
                         .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                        .help(L10n.format("Follow-up, draft and conversation → %@", model.modelDestination))
                     Spacer(minLength: 4)
                     if !model.isStandaloneSession {
                         Menu(L10n.text("Tools")) {
@@ -390,6 +390,7 @@ struct SelectionToolsView: View {
                     Button(L10n.text("Back"), action: model.cancelFollowUp)
                 }
             }
+            if model.phase == .review || model.isComposingFollowUp { memoryControls }
         }
     }
 
@@ -505,6 +506,7 @@ struct SelectionToolsView: View {
                 }
                 .fixedSize()
             }
+            memoryControls
             feedback
             if !model.isStandaloneSession {
                 Text(L10n.text("Choose by letter · Return to run · Esc to go back"))
@@ -531,6 +533,25 @@ struct SelectionToolsView: View {
                     .accessibilityFocused($localDraftFocused)
             }
         }
+    }
+
+    private var memoryControls: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack { memoryToggle; Spacer(minLength: 4); manageMemoryButton }
+            VStack(alignment: .leading, spacing: 4) { memoryToggle; manageMemoryButton }
+        }
+        .controlSize(.small)
+    }
+
+    private var memoryToggle: some View {
+        Toggle(L10n.text("Use Memory on Next Action"), isOn: $model.reviewMemoryOnNextAction)
+            .keyboardShortcut("m", modifiers: [.command, .shift])
+            .accessibilityIdentifier("copilotMemory.arm")
+    }
+
+    private var manageMemoryButton: some View {
+        Button(L10n.text("Save or Manage Memory…"), action: model.manageCopilotMemory)
+            .accessibilityIdentifier("copilotMemory.manage")
     }
 
     private var excerpt: some View {

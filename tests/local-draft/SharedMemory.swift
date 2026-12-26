@@ -1,0 +1,395 @@
+import AppKit
+import CryptoKit
+
+@MainActor
+@main
+final class SharedMemoryFixture {
+    private struct Failure: Error, CustomStringConvertible {
+        let description: String
+        init(_ description: String) { self.description = description }
+    }
+
+    private let work: URL
+    private let output: URL
+    private let port: UInt16
+    private let defaults = UserDefaults(suiteName: "local.notescopilot.shared-memory.fixture." + UUID().uuidString)!
+    private let source = "Synthetic Quartz project · check the schedule and freight."
+    private let first = "Quartz project · review the freight amount."
+    private let second = "Quartz project · use the plant delivery date."
+    private let third = "Separate Cedar project · use the updated quotation."
+
+    private let store: LocalMemoryStore
+    private var records: [LocalMemoryRecord] = []
+    private var picker: CopilotMemoryPanel.TestPresentation?
+
+    private init(work: URL, output: URL, port: UInt16, store: LocalMemoryStore) {
+        self.work = work
+        self.output = output
+        self.port = port
+        self.store = store
+    }
+
+    static func main() async {
+        let args = CommandLine.arguments
+        let work = URL(fileURLWithPath: args[1])
+        let key = SymmetricKey(size: .bits256)
+        let store = LocalMemoryStore(directory: work.appendingPathComponent("SyntheticMemory"), key: { _ in key })
+        let fixture = SharedMemoryFixture(work: work, output: URL(fileURLWithPath: args[2]),
+                                          port: UInt16(args[3])!, store: store)
+        do {
+            try await fixture.run(other: LocalMemoryStore(directory: work.appendingPathComponent("SyntheticMemory"),
+                                                         key: { _ in key }))
+        } catch {
+            fputs("Shared memory fixture: \(error)\n", stderr)
+            exit(1)
+        }
+    }
+
+    private static func check(_ value: @autoclosure () -> Bool, _ message: String) throws {
+        guard value() else { throw Failure(message) }
+    }
+
+    private func eventually(_ name: String, condition: () -> Bool) async throws {
+        for _ in 0..<300 {
+            if condition() { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        throw Failure("Timed out: \(name)")
+    }
+
+    private func profile(_ route: String = "http://127.0.0.1", model: String = "fixture") throws {
+        let endpoint = route.hasPrefix("http://127.") ? "\(route):\(port)/shared/v1" : route
+        let profile = ModelProfile(name: "Quartz Fixture", baseURL: endpoint, model: model)
+        let values: [String: Any] = [
+            ProfileStore.key: try JSONEncoder().encode([profile]),
+            ProfileStore.activeKey: profile.id.uuidString,
+            L10n.preferenceKey: "zh-Hans", "nc.continuous": true
+        ]
+        defaults.setVolatileDomain(values, forName: UserDefaults.argumentDomain)
+        UserDefaults.standard.setVolatileDomain(values, forName: UserDefaults.argumentDomain)
+    }
+
+    private func requests() -> [[[String: Any]]] {
+        let captured = (try? String(contentsOf: work.appendingPathComponent("capture.jsonl"), encoding: .utf8)) ?? ""
+        return captured.split(separator: "\n").compactMap { line in
+            guard let envelope = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any],
+                  let raw = envelope["body"] as? String,
+                  let body = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] else { return nil }
+            return body["messages"] as? [[String: Any]]
+        }
+    }
+
+    private func wireMemory(_ messages: [[String: Any]]) -> [String] {
+        let marker = "Saved memory snippets (JSON)\n"
+        return messages.compactMap { ($0["content"] as? String).flatMap { value -> [String]? in
+            guard value.hasPrefix(marker) else { return nil }
+            return try? JSONDecoder().decode([String].self, from: Data(value.dropFirst(marker.count).utf8))
+        } }.flatMap { $0 }
+    }
+
+    private func text(_ request: [[String: Any]]) -> String {
+        (try? JSONSerialization.data(withJSONObject: request)).map { String(decoding: $0, as: UTF8.self) } ?? ""
+    }
+
+    private func waitForPicker() async throws -> CopilotMemoryPanel.TestPresentation {
+        try await eventually("memory loaded") { picker?.session.snapshot != nil }
+        guard let presentation = picker else { throw Failure("Missing picker") }
+        picker = nil
+        try Self.check(presentation.session.checked.isEmpty, "The next picker inherited checked snippets")
+        return presentation
+    }
+
+    private func screenshot(_ name: String, window: NSWindow, width: Double = 425) throws {
+        window.appearance = NSAppearance(named: .aqua)
+        window.setContentSize(NSSize(width: width, height: 600))
+        guard let view = window.contentView else { throw Failure("Picker has no content") }
+        view.layoutSubtreeIfNeeded()
+        guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { throw Failure("No bitmap") }
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        guard let png = bitmap.representation(using: .png, properties: [:]) else { throw Failure("No PNG") }
+        try png.write(to: output.appendingPathComponent(name + ".png"))
+    }
+
+    private func run(other: LocalMemoryStore) async throws {
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.prohibited)
+        ProfileStore.defaults = defaults
+        Config.defaults = defaults
+        ChatSessionStore.defaults = defaults
+        try profile()
+        var contents = try await store.snapshot()
+        for value in [third, second, first] {
+            contents = try await store.commit(.add(value), expected: contents.revision)
+        }
+        records = contents.items
+        CopilotMemoryPanel.testStore = store
+        CopilotMemoryPanel.presentOffscreen = { [weak self] in self?.picker = $0 }
+        defer {
+            CopilotMemoryPanel.presentOffscreen = nil
+            CopilotMemoryPanel.testStore = nil
+            CopilotMemoryPanel.chooseDirectAction = nil
+            TemplateRunner.testNotesBridge = nil
+            ChatSessionStore.clear()
+        }
+        try await selections(other: other)
+        try await chat()
+        try await notesCommandsAndTemplates()
+        try await nativeFields()
+        print("PASS shared memory wire, revisions, history, cancellation, Services, Notes commands, templates and browser field handoffs")
+    }
+
+    private func showService(_ model: SelectionAIPanel, text: String) {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.setString(text, forType: .string)
+        model.openSelectionWritingTools(board, userData: nil, error: nil)
+    }
+
+    private func selections(other: LocalMemoryStore) async throws {
+        let request = SelectionAIRequest()
+        let panel = SelectionAIPanel(request: request, defaults: defaults)
+        panel.presentOffscreen = { $0.contentView?.layoutSubtreeIfNeeded() }
+        defer { panel.hide() }
+
+        for count in 0...2 {
+            showService(panel, text: source)
+            panel.reviewMemoryOnNextAction = true
+            let before = requests().count
+            let shortcuts = ["t", "r", "e"]
+            try Self.check(panel.performToolKey(shortcuts[count]), "A writing action was not accepted")
+            let current = try await waitForPicker()
+            try Self.check(requests().count == before && current.materials.source == source,
+                           "Opening a picker uploaded or lost its source")
+            try Self.check(current.session.suggestions.contains { $0.record.id == records[0].id && !$0.terms.isEmpty },
+                           "Selection recommendations lack reasons")
+            if count == 0 { current.withoutMemory() }
+            else {
+                for item in records.prefix(count) { current.session.toggle(item.id) }
+                if count == 2 {
+                    current.session.toggle(records[2].id)
+                    try Self.check(current.session.checked.count == 2, "Picker accepted a third choice")
+                    try screenshot("01-选区-两条短句", window: current.window, width: 350)
+                }
+                current.confirm(false)
+            }
+            await request.task?.value
+            try Self.check(requests().count == before + 1 && wireMemory(requests()[before]) == records.prefix(count).map(\.text),
+                           "Wrong snippet count or order on the wire for \(shortcuts[count])")
+        }
+
+        let previous = panel.result
+        let followupCount = requests().count
+        try Self.check(panel.performToolKey("f"), "F did not enter the next turn")
+        panel.customInstruction = "Shorten the previous draft"
+        panel.runCustom()
+        let followup = try await waitForPicker()
+        try Self.check(followup.materials.previousDraft == previous && requests().count == followupCount,
+                       "F sent the previous draft without granting a fresh choice")
+        try screenshot("02-追问-显式附上上一稿", window: followup.window)
+        followup.confirm(true)
+        await request.task?.value
+        try Self.check(requests().count == followupCount + 1 && wireMemory(requests()[followupCount]).isEmpty &&
+                       requests()[followupCount].contains { $0["role"] as? String == "assistant" && $0["content"] as? String == previous },
+                       "Follow-up dropped the approved previous draft or resent short snippets")
+        try Self.check(panel.displayEarlierTurns.last?.answer == previous, "The previous draft vanished from the display")
+
+        let safeCount = requests().count
+        panel.beginFollowUp()
+        try Self.check(panel.performToolKey("t"), "F could not change action")
+        let changeAction = try await waitForPicker()
+        changeAction.withoutMemory()
+        await request.task?.value
+        try Self.check(requests().count == safeCount + 1 && !text(requests()[safeCount]).contains("prior-draft marker"),
+                       "Declining previous context sent a private answer")
+
+        panel.openStandaloneInstruction()
+        panel.customInstruction = "Draft at the cursor · Quartz project"
+        panel.reviewMemoryOnNextAction = true
+        panel.runCustom()
+        let cancelled = try await waitForPicker()
+        cancelled.session.toggle(records[0].id)
+        let cancelCount = requests().count
+        cancelled.cancel()
+        try Self.check(panel.customInstruction.contains("Draft at the cursor") && requests().count == cancelCount,
+                       "Cancelling lost the composer or uploaded")
+
+        try profile("https://remote.invalid/private/v1", model: "remote-fixture")
+        panel.reviewMemoryOnNextAction = true
+        panel.runCustom()
+        let remote = try await waitForPicker()
+        try Self.check(remote.materials.configuration?.model == "remote-fixture", "Wrong remote model shown")
+        remote.session.toggle(records[0].id)
+        try screenshot("03-远端目标-发送前", window: remote.window)
+        try profile()
+        remote.confirm(false)
+        try Self.check(requests().count == cancelCount, "A model change reused approval")
+
+        panel.reviewMemoryOnNextAction = true
+        panel.runCustom()
+        let pending = try await waitForPicker()
+        pending.session.toggle(records[0].id)
+        let old = try await other.snapshot()
+        _ = try await other.commit(.edit(records[0].id, first + " Revised."), expected: old.revision)
+        pending.confirm(false)
+        await request.task?.value
+        try Self.check(requests().count == cancelCount &&
+                       panel.status.contains(CopilotMemoryError.changed.localizedDescription),
+                       "A second window's edit did not fence the first window's approval")
+        records = try await store.snapshot().items
+        print("PASS selection translate/polish/explain 0/1/2, Services, F, action change, cursor cancel, destination change and second window edit")
+    }
+
+    private func chat() async throws {
+        let engine = ChatEngine()
+        engine.beginSession()
+        engine.setContext(source, source: "笔记库 · Quartz", noteID: "quartz-fixture")
+        let configuration = try AIRequestConfiguration.current()
+        let good = CopilotMemoryPermit(records: Array(records.prefix(2)), configuration: configuration, store: store)
+        let start = requests().count
+        engine.run(prompt: "Draft with the approved material", memory: good)
+        try await eventually("private panel reply") { !engine.busy }
+        try Self.check(requests().count == start + 1 && wireMemory(requests()[start]) == good.records.map(\.text) &&
+                       engine.output.contains("prior-draft marker") && engine.outputMayContainMemory && engine.history.isEmpty &&
+                       ChatSessionStore.load()?.output.contains("prior-draft marker") != true,
+                       "Private streaming reply escaped into ordinary history or missed its memory data")
+        let previous = engine.output
+        let continued = CopilotMemoryPermit(records: [], configuration: configuration, store: store, previousDraft: previous)
+        engine.run(prompt: "Shorten the earlier version", memory: continued)
+        try await eventually("explicit previous panel draft") { !engine.busy }
+        try Self.check(requests().count == start + 2 && wireMemory(requests()[start + 1]).isEmpty &&
+                       requests()[start + 1].contains { $0["role"] as? String == "assistant" && $0["content"] as? String == previous },
+                       "The panel did not isolate the approved prior answer")
+        engine.run(prompt: "New task after a private turn")
+        try await eventually("clean next turn") { !engine.busy }
+        try Self.check(requests().count == start + 3 && !text(requests()[start + 2]).contains("prior-draft marker") &&
+                       engine.history.count == 2 && engine.completedDisplayTurns.count == 3,
+                       "The ordinary panel turn replayed a private answer or discarded display history")
+
+        let mode = work.appendingPathComponent("mode")
+        try Data("redirect".utf8).write(to: mode)
+        engine.run(prompt: "Do not follow a redirect", memory: good)
+        try await eventually("redirect rejected") { !engine.busy }
+        try FileManager.default.removeItem(at: mode)
+        try Self.check(engine.canRetry && engine.lastError?.contains(CopilotMemoryError.requestFailed.localizedDescription) == true,
+                       "Redirect was not rejected as a private request failure")
+        let retryStart = requests().count
+        engine.retryLastRequest()
+        try await eventually("clean retry") { !engine.busy }
+        try Self.check(requests().count == retryStart + 1 && wireMemory(requests()[retryStart]).isEmpty,
+                       "Retry implicitly reused memory")
+        print("PASS main panel library context, private display history, explicit previous draft, redirect, and clean retry")
+    }
+
+    private func notesCommandsAndTemplates() async throws {
+        let delegate = AppDelegate(startBackgroundServices: false)
+        NSApp.delegate = delegate
+        let main = delegate.buildMainPanelForTests()
+        delegate.presentMainPanelOffscreen = { $0.contentView?.layoutSubtreeIfNeeded() }
+        defer { main.close(); NSApp.delegate = nil }
+        let editor = AXUIElementCreateApplication(getpid())
+        let window = AXUIElementCreateSystemWide()
+        func snapshot(_ value: String, cursor: Int? = nil) -> NotesBridge.SelectionSnapshot {
+            .init(element: editor, range: .init(location: cursor ?? value.utf16.count, length: 0),
+                  text: "", bounds: .zero, noteID: "synthetic-notes", documentText: value, window: window)
+        }
+        var current = snapshot(source)
+        var writes: [String] = []
+        let notes = NotesBridge(snapshotReader: { current }, replacementWriter: { anchor, range, text, _ in
+            let value = (anchor.documentText as NSString).replacingCharacters(
+                in: NSRange(location: range.location, length: range.length), with: text)
+            writes.append(text)
+            current = snapshot(value, cursor: range.location + text.utf16.count)
+            return nil
+        })
+        TemplateRunner.testNotesBridge = notes
+        let engine = delegate.engine
+        engine.setContext("UNSENT PANEL CONTEXT", source: "手动输入")
+        engine.history = [["role": "assistant", "content": "UNSENT PANEL HISTORY"]]
+
+        guard let command = buildSlashCommands().first(where: {
+            if case .run = $0.action { return true }
+            return false
+        }) else { throw Failure("No AI slash command registered") }
+        let token = "/" + command.name + " "
+        func slash() {
+            KeywordListener.performGlobalSlash(command, deleteCount: token.count, target: current,
+                                               expectedToken: token, isExplicitSelection: true, notes: notes)
+        }
+        current = snapshot(source + " " + token)
+        let before = requests().count
+        CopilotMemoryPanel.chooseDirectAction = { .alertSecondButtonReturn }
+        slash()
+        let cancel = try await waitForPicker()
+        cancel.session.toggle(records[0].id)
+        cancel.cancel()
+        try Self.check(writes.isEmpty && requests().count == before && current.documentText.hasSuffix(token),
+                       "Cancelling a Notes command consumed the source or sent traffic")
+        slash()
+        let approve = try await waitForPicker()
+        approve.session.toggle(records[0].id)
+        approve.confirm(false)
+        try await eventually("actual Notes command finished") { requests().count > before && !engine.busy }
+        try Self.check(writes == [""] && wireMemory(requests()[before]) == [records[0].text] &&
+                       text(requests()[before]).contains(source) && !text(requests()[before]).contains("UNSENT PANEL"),
+                       "Direct Notes command included panel context or lost its host text")
+
+        current = snapshot(source)
+        let ai = TemplateNote(name: "Quartz AI", content: "Report\n{{ai:First slot}}\n{{ai:Second slot}}")
+        let templateStart = requests().count
+        let task = TemplateRunner.runInNotes(ai, selection: source, bridge: notes, target: current) { error in
+            fputs("AI template: \(error)\n", stderr)
+        }
+        let aiPicker = try await waitForPicker()
+        aiPicker.session.toggle(records[0].id)
+        aiPicker.session.toggle(records[1].id)
+        aiPicker.confirm(false)
+        await task?.value
+        try Self.check(requests().count == templateStart + 2 &&
+                       requests()[templateStart..<templateStart + 2].allSatisfy { wireMemory($0) == Array(records.prefix(2)).map(\.text) } &&
+                       writes.last?.contains("Synthetic reply") == true,
+                       "The real multi-slot template did not use the same confirmed set for both requests")
+
+        current = snapshot(source)
+        let literal = TemplateNote(name: "Quartz Plain", content: "Line one")
+        let unchanged = requests().count
+        let literalTask = TemplateRunner.runInNotes(literal, selection: source, bridge: notes, target: current)
+        let literalPicker = try await waitForPicker()
+        try Self.check(literalPicker.materials.configuration == nil, "Plain template selected a model")
+        literalPicker.session.toggle(records[1].id)
+        literalPicker.confirm(false)
+        await literalTask?.value
+        try Self.check(requests().count == unchanged && writes.last == "Line one\n\n" + records[1].text,
+                       "Plain template sent traffic or failed to append a literal snippet")
+        print("PASS Notes command cancel before cleanup, isolated request, two AI slots, and offline plain template")
+    }
+
+    private func nativeFields() async throws {
+        for (safari, selected) in [(false, true), (true, false)] {
+            let id = UUID().uuidString
+            var panel: SelectionAIPanel?
+            let harness = ChromeFieldDesktopSession.Harness(canOpen: { true }, ownsFocus: { true }, restore: { true },
+                completion: nil, inspectPanel: { model, _ in
+                    panel = model
+                    model.presentOffscreen = { $0.contentView?.layoutSubtreeIfNeeded() }
+                })
+            let message = ChromeFieldDesktopMessage(type: "desktop-open", id: id, text: selected ? source : "",
+                                                   selected: selected, workflow: .writing)
+            let session = ChromeFieldDesktopSession(message, chrome: nil, harness: harness, safari: safari,
+                ownsLease: { true }, transmit: { _ in true }, didFinish: {})
+            session.begin()
+            session.receive(.init(type: "desktop-handoff", id: id))
+            guard let panel else { throw Failure("Native browser did not present a panel") }
+            panel.reviewMemoryOnNextAction = true
+            let count = requests().count
+            if selected { _ = panel.performToolKey("r") }
+            else { panel.customInstruction = "Quartz cursor task"; panel.runCustom() }
+            let current = try await waitForPicker()
+            current.session.toggle(records[1].id)
+            current.confirm(false)
+            try await eventually("native browser generation") { panel.phase == .review }
+            try Self.check(requests().count == count + 1 && wireMemory(requests()[count]) == [records[1].text],
+                           "Configured browser field skipped the approved short snippet")
+            session.receive(.init(type: "desktop-cancel", id: id))
+        }
+    }
+}

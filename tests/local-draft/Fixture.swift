@@ -1221,7 +1221,8 @@ struct Fixture {
         try check(session.duplicate?.exact == false && session.duplicate?.record == savedRecord, "Missing near comparison")
         try snapshot(tools, size: NSSize(width: 330, height: 690), "11-local-memory-similar-zh", output)
         session.cancelComparison()
-        try check(session.editor?.text == proposed && session.checked == [savedRecord.id], "Comparison cancel changed input or picks")
+        try check(session.editor?.text == proposed && session.checked.isEmpty,
+                  "Comparison cancel changed input or restored the previous request’s picks")
         session.saveEditor()
         let updatedElsewhere = "请帮忙确认蓝鲸项目 PRJ42 的验收联系人。"
         current = try await otherWindow.commit(.edit(savedRecord.id, updatedElsewhere), expected: current.revision)

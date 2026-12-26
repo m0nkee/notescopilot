@@ -14,7 +14,7 @@ import threading
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def run(output, fixture):
+def run(output, fixture, shared_memory=False):
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="local-draft-") as temporary:
         work = Path(temporary)
@@ -70,9 +70,17 @@ def run(output, fixture):
                     message["content"] = "x" * 262145
                 payload = json.dumps({"choices": [{"message": message, "finish_reason": finish}]}).encode()
                 request = json.loads(body)
+                if shared_memory:
+                    messages = request.get("messages", [])
+                    selected = [item["content"].split("\n", 1)[1] for item in messages
+                                if isinstance(item.get("content"), str) and
+                                item["content"].startswith("Saved memory snippets (JSON)\n")]
+                    message["content"] = "Synthetic reply" + (" · prior-draft marker " + " ".join(selected) if selected else "")
+                    payload = json.dumps({"choices": [{"message": message, "finish_reason": finish}]}).encode()
                 is_stream = request.get("stream") is True
                 if is_stream:
-                    stream = {"choices": [{"delta": {"content": "Synthetic panel reply"}, "finish_reason": "stop"}]}
+                    stream_content = message["content"] if shared_memory else "Synthetic panel reply"
+                    stream = {"choices": [{"delta": {"content": stream_content}, "finish_reason": "stop"}]}
                     payload = ("data: " + json.dumps(stream) + "\n\ndata: [DONE]\n\n").encode()
                 try:
                     self.send_response(status)
@@ -116,11 +124,20 @@ def run(output, fixture):
             shutil.copy2(ROOT / "tests/local-draft/LegacyMemoryFixture.swift", work)
             sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
             sources = [str(p) for p in sorted((work / "src").glob("*.swift")) if p.name != "main.swift"]
+            flags = ["-D", "NC_CHROME_FIELD_DEVELOPMENT"]
+            test_sources = [str(work / name) for name in ("Fixture.swift", "SlashAcceptance.swift", "LegacyMemoryFixture.swift")]
+            if shared_memory:
+                flags += ["-D", "NC_APP"]
+                delegate, marker, _ = (work / "src" / "main.swift").read_text().partition("// MARK: - 入口")
+                assert marker
+                (work / "AppDelegate.swift").write_text(delegate)
+                test_sources = [str(ROOT / "tests" / "local-draft" / "SharedMemory.swift")]
             subprocess.run(["swiftc", "-parse-as-library", "-D", "NC_LOCAL_DRAFT_TEST", "-D", "NC_APP_TEST",
-                            "-D", "NC_CHROME_FIELD_DEVELOPMENT",
+                            *flags,
                             "-sdk", sdk, "-target", "arm64-apple-macos13", "-module-cache-path", str(work / "modules"),
-                            "-o", str(binary), *sources, str(work / "AppDelegateStub.swift"), str(work / "Fixture.swift"),
-                            str(work / "SlashAcceptance.swift"), str(work / "LegacyMemoryFixture.swift")], check=True)
+                            "-o", str(binary), *sources,
+                            str(work / ("AppDelegate.swift" if shared_memory else "AppDelegateStub.swift")),
+                            *test_sources], check=True)
             sandbox = work / "isolation.sb"
             sandbox.write_text("\n".join([
                 "(version 1)", "(allow default)", "(deny network*)",
@@ -137,7 +154,7 @@ def run(output, fixture):
             ]) + "\n")
             # Stage the read-only acceptance data inside the fixture sandbox.
             acceptance = []
-            if fixture is not None:
+            if fixture is not None and not shared_memory:
                 staged = work / "acceptance.json"
                 shutil.copyfile(fixture, staged)
                 acceptance.append(str(staged))
@@ -156,4 +173,5 @@ def run(output, fixture):
 
 
 if __name__ == "__main__":
-    run(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve() if len(sys.argv) == 3 else None)
+    shared = len(sys.argv) == 3 and sys.argv[2] == "--shared-memory"
+    run(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve() if len(sys.argv) == 3 and not shared else None, shared)

@@ -346,6 +346,8 @@ struct PanelView: View {
     @AccessibilityFocusState private var generateFocused: Bool
     @State private var showHistory = false
     @State private var showRawOutput = false
+    @State private var copilotMemoryPanel: CopilotMemoryPanel?
+    @State private var reviewMemoryOnNextAction = false
     @StateObject private var conversationScroll = ConversationScrollState()
 
     var body: some View {
@@ -355,6 +357,7 @@ struct PanelView: View {
                 VStack(spacing: 10) {
                     if showHistory { historySection }
                     promptSection
+                    if !engine.busy { memoryActions }
                     sendDetails
                     if suggestions.isEmpty { quickActionsRow }
                 }
@@ -374,6 +377,7 @@ struct PanelView: View {
             refreshNotesAccess()
             destination = AIRequestConfiguration.destination(for: Config.activeProfile)
         }
+        .onDisappear { copilotMemoryPanel?.cancel() }
         .onReceive(NotificationCenter.default.publisher(for: ProfileStore.changedNotification).receive(on: DispatchQueue.main)) { _ in
             destination = AIRequestConfiguration.destination(for: Config.activeProfile)
         }
@@ -443,6 +447,70 @@ struct PanelView: View {
                 if engine.history.isEmpty { Text(L10n.text("No completed exchanges in this chat")).font(.caption).foregroundColor(.secondary) }
             }
         }.padding(10).background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private var memoryActions: some View {
+        HStack {
+            Toggle(L10n.text("Use Memory on Next Action"), isOn: $reviewMemoryOnNextAction)
+                .keyboardShortcut("m", modifiers: [.command, .shift])
+                .accessibilityIdentifier("copilotMemory.arm")
+            Spacer(minLength: 4)
+            Button(L10n.text("Save or Manage Memory…")) { openMemoryManager() }
+                .accessibilityIdentifier("copilotMemory.manage")
+        }.controlSize(.small)
+    }
+
+    private func openMemoryManager() {
+        let text = engine.output.isEmpty ? engine.noteContext : engine.output
+        let panel = CopilotMemoryPanel()
+        copilotMemoryPanel?.cancel()
+        copilotMemoryPanel = panel
+        panel.show(.init(task: "", source: "", configuration: nil, snippetToSave: text.isEmpty ? nil : text),
+                   manage: true) { _ in copilotMemoryPanel = nil }
+    }
+
+    private func submitPrompt(_ submitted: String) {
+        let previous = engine.previousMemoryDraft
+        let shouldReview = reviewMemoryOnNextAction || previous != nil
+        reviewMemoryOnNextAction = false
+        guard shouldReview else { engine.run(prompt: submitted); return }
+        guard let configuration = try? AIRequestConfiguration.current() else {
+            engine.lastError = L10n.text("No model configured")
+            return
+        }
+        let generation = engine.operationGeneration
+        let source = engine.noteContext
+        let sourceName = engine.contextSource
+        let history = engine.outgoingHistory
+        let imageIDs = engine.images.map(\.id)
+        let continuous = engine.continuous
+        let currentPrompt = prompt
+        let writeTarget = engine.nextWriteTarget
+        var details = history.map { ($0.role == "assistant" ? "AI response" : "My task", $0.content) }
+        if !imageIDs.isEmpty { details.insert(("Attach Image", L10n.format("Images: %lld", imageIDs.count)), at: 0) }
+        let panel = CopilotMemoryPanel()
+        copilotMemoryPanel?.cancel()
+        copilotMemoryPanel = panel
+        panel.show(.init(task: submitted, source: source, details: details, configuration: configuration,
+                         snippetToSave: source.isEmpty ? nil : source, previousDraft: previous)) { decision in
+            copilotMemoryPanel = nil
+            if case .cancelled = decision { return }
+            guard engine.operationGeneration == generation, !engine.busy, engine.noteContext == source,
+                  engine.contextSource == sourceName, engine.images.map(\.id) == imageIDs,
+                  engine.outgoingHistory == history, engine.continuous == continuous, prompt == currentPrompt,
+                  engine.previousMemoryDraft == previous,
+                  engine.nextWriteTarget.map({ live in writeTarget.map(live.sharesHostCapture) == true }) ?? (writeTarget == nil),
+                  writeTarget.map({ $0.isCurrentForReview(panelIsKey: true) }) != false,
+                  (try? AIRequestConfiguration.current()) == configuration else {
+                engine.lastError = CopilotMemoryError.changed.localizedDescription
+                return
+            }
+            switch decision {
+            case .withMemory(let permit): engine.run(prompt: submitted, memory: permit)
+            case .withoutMemory: engine.run(prompt: submitted)
+            case .cancelled: break
+            }
+        }
     }
 
     private func refreshContext() {
@@ -608,7 +676,7 @@ struct PanelView: View {
                                onRun: {
                                    guard !engine.busy else { return }
                                    suggestions = []
-                                   engine.run(prompt: prompt)
+                                   submitPrompt(prompt)
                                },
                                onCancelSuggestions: { suggestions = [] },
                                selectedIndex: { selectedIdx })
@@ -622,7 +690,7 @@ struct PanelView: View {
                 VStack(spacing: 6) {
                     Button {
                         suggestions = []
-                        engine.run(prompt: prompt)
+                        submitPrompt(prompt)
                     } label: {
                         Label(engine.busy ? L10n.text("Generating…") : L10n.text("Generate"), systemImage: "paperplane.fill")
                     }
@@ -876,8 +944,7 @@ struct PanelView: View {
     // MARK: 斜杠命令执行
 
     private func run(_ instruction: WritingInstruction) {
-        prompt = instruction.prompt(for: engine.noteContext)
-        engine.run(prompt: prompt)
+        submitPrompt(instruction.prompt(for: engine.noteContext))
     }
 
     private func commandDetail(_ cmd: SlashCommand) -> String {
@@ -922,8 +989,11 @@ struct PanelView: View {
             }
             engine.stop()
             let generation = engine.operationGeneration
-            TemplateRunner.runInNotes(tpl, selection: engine.noteContext, target: target,
-                                      isOperationValid: { engine.operationGeneration == generation }) { msg in
+            let context = engine.noteContext
+            let source = engine.contextSource
+            TemplateRunner.runInNotes(tpl, selection: context, target: target,
+                                      isOperationValid: { engine.operationGeneration == generation },
+                                      isSelectionCurrent: { engine.noteContext == context && engine.contextSource == source }) { msg in
                 guard engine.operationGeneration == generation else { return }
                 engine.lastError = msg
             }

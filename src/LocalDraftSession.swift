@@ -34,6 +34,7 @@ final class LocalDraftSession: ObservableObject {
     private static let memoryChanged = Notification.Name("nc.localMemoryCommitted")
 
     let isManager: Bool
+    let isCopilotPicker: Bool
     private let store: LocalMemoryStore
     private let skillsSource: () -> [LocalDraftSkill]
     private let targetsSource: () -> [LocalDraftTarget]
@@ -76,15 +77,21 @@ final class LocalDraftSession: ObservableObject {
     @Published var confirmation: Confirmation?
 
     init(original: String? = nil, store: LocalMemoryStore = .shared,
+         copilotIntent: String? = nil,
          skills: (() -> [LocalDraftSkill])? = nil, targets: (() -> [LocalDraftTarget])? = nil,
          generate: @escaping (LocalDraftPlan) async throws -> String = LocalDraftClient.generate,
          privacyLock: (() -> Void)? = nil) {
         self.original = original
         isManager = original == nil
+        isCopilotPicker = copilotIntent != nil
         self.store = store
         skillsSource = skills ?? Self.availableSkills
         targetsSource = targets ?? Self.availableTargets
         self.generate = generate
+        if let copilotIntent {
+            instruction = copilotIntent
+            recallIntent = copilotIntent
+        }
         let center = NotificationCenter.default
         center.publisher(for: Self.memoryChanged)
             .sink { [weak self] event in
@@ -93,7 +100,7 @@ final class LocalDraftSession: ObservableObject {
                 self.invalidateRecords(affected)
                 self.reloadMemory()
             }.store(in: &subscriptions)
-        if !isManager {
+        if !isManager && !isCopilotPicker {
             center.publisher(for: ProfileStore.changedNotification)
                 .merge(with: center.publisher(for: UserDefaults.didChangeNotification))
                 .receive(on: DispatchQueue.main)
@@ -113,7 +120,7 @@ final class LocalDraftSession: ObservableObject {
                    screen.publisher(for: .init("com.apple.screenIsUnlocked")))
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.snooze = false }.store(in: &subscriptions)
-        refreshOptions()
+        if !isCopilotPicker { refreshOptions() }
         reloadMemory()
     }
 
@@ -196,13 +203,14 @@ final class LocalDraftSession: ObservableObject {
     private func invalidateRecords(_ ids: Set<UUID>) {
         let pickedChanged = !checked.isDisjoint(with: ids)
         let reviewChanged = reviewPlan?.records.contains { ids.contains($0.id) } ?? false
+        let requestChanged = frozenPlan?.records.contains { ids.contains($0.id) } ?? false
         if pickedChanged { checked.subtract(ids) }
-        if pickedChanged || reviewChanged { invalidate() }
+        if pickedChanged || reviewChanged || requestChanged { invalidate() }
     }
 
-    func beginEdit(_ record: LocalMemoryRecord? = nil) {
+    func beginEdit(_ record: LocalMemoryRecord? = nil, startingWith text: String? = nil) {
         guard !memoryBusy, let snapshot else { return }
-        editor = Editor(record: record, expected: snapshot.revision, text: record?.text ?? original ?? "")
+        editor = Editor(record: record, expected: snapshot.revision, text: text ?? record?.text ?? original ?? "")
         duplicate = nil
         confirmation = nil
     }
@@ -375,7 +383,7 @@ final class LocalDraftSession: ObservableObject {
     }
 
     private func refreshOptions() {
-        guard !isManager, !hiddenForPrivacy else { return }
+        guard !isManager, !isCopilotPicker, !hiddenForPrivacy else { return }
         let newSkills = skillsSource()
         let newTargets = targetsSource()
         if newSkills != skills { skills = newSkills }
@@ -443,6 +451,7 @@ final class LocalDraftSession: ObservableObject {
         let id = UUID()
         pendingID = id
         frozenPlan = plan
+        checked.removeAll()
         isReviewing = false
         running = true
         longWait = false

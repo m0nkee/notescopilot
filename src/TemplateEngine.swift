@@ -321,6 +321,7 @@ private final class TemplateCancellationToken: @unchecked Sendable {
 enum TemplateRunner {
     typealias Ask = @MainActor (String) async -> String?
     typealias Completion = @MainActor (String, String) async throws -> String
+    typealias MemoryReview = @MainActor (TemplateExpansionPlan, Result<AIRequestConfiguration, Error>?) async throws -> CopilotMemoryPermit?
     enum MissingDecision { case cancel, keepPlaceholders, retry }
     typealias ResolveMissing = @MainActor (Int, String?) -> MissingDecision
 
@@ -332,6 +333,9 @@ enum TemplateRunner {
 
     private static var tasks: [UUID: Task<Void, Never>] = [:]
     private static var cancellationGeneration = UUID()
+    #if NC_APP_TEST
+    static var testNotesBridge: NotesBridge?
+    #endif
 
     /// 同时停止 ask/AI 与等待 Notes 激活的写入；已排队的桥接回调也会失效。
     static func cancelAll() {
@@ -349,11 +353,13 @@ enum TemplateRunner {
                     ask: Ask? = nil,
                     complete: Completion? = nil,
                     resolveMissing: ResolveMissing? = nil,
+                    reviewMemory: MemoryReview? = nil,
                     isOperationValid: @escaping () -> Bool = { true },
                     insert: @escaping (String) -> Void,
                     onError: @escaping (String) -> Void) -> Task<Void, Never> {
         start(template, selection: selection, clipboard: clipboard, ask: ask, complete: complete,
-              resolveMissing: resolveMissing, isOperationValid: isOperationValid, insert: { text, _, _ in insert(text) }, onError: onError)
+              resolveMissing: resolveMissing, reviewMemory: reviewMemory,
+              isOperationValid: isOperationValid, insert: { text, _, _ in insert(text) }, onError: onError)
     }
 
     @discardableResult
@@ -373,6 +379,7 @@ enum TemplateRunner {
     private static func start(_ template: TemplateNote,
                               selection: String, clipboard: String?, ask: Ask?, complete: Completion?,
                               resolveMissing: ResolveMissing?,
+                              reviewMemory: MemoryReview? = nil,
                               validateDraft: @escaping () -> Bool = { true },
                               isOperationValid: @escaping () -> Bool,
                               insert: @escaping (String, String?, @escaping () -> Bool) async -> Void,
@@ -382,7 +389,8 @@ enum TemplateRunner {
         let plan = TemplateEngine.plan(template.content, selection: selection, clipboard: clip,
                                        keepMissingInputs: resolveMissing != nil)
         // 在 Task/ask 开始前抓取，设置切换不会改变本次运行的任一 AI 请求。
-        let complete = snapshotCompletion(for: plan, injected: complete)
+        let configuration = plan.ais.isEmpty ? nil : Result { try AIRequestConfiguration.current() }
+        let standardCompletion = snapshotCompletion(for: plan, injected: complete, configuration: configuration)
         let id = UUID()
         let generation = cancellationGeneration
         let token = TemplateCancellationToken()
@@ -395,11 +403,25 @@ enum TemplateRunner {
                     guard valid() else { return }
                     let answers = try await collectAnswers(plan, ask: ask)
                     var ais: [Int: String] = [:]
+                    var memory: CopilotMemoryPermit?
                     while true {
                         guard valid(), validateDraft() else { return }
+                        memory = try await reviewMemory?(plan, configuration)
+                        guard valid(), validateDraft() else { return }
+                        let complete: Completion?
+                        if let permit = memory, let configuration {
+                            complete = { instruction, context in
+                                let destination = try configuration.get()
+                                let snippets = try await permit.prepare(for: destination) { valid() && validateDraft() }
+                                return try await AIService.complete(instruction: instruction, context: context,
+                                                                    configuration: destination, memory: snippets)
+                            }
+                        } else {
+                            complete = standardCompletion
+                        }
                         let error = try await fillAI(plan, selection: selection, complete: complete, ais: &ais,
-                                                     isOperationValid: valid)
-                        guard valid() else { return }
+                                                     isOperationValid: { valid() && validateDraft() })
+                        guard valid(), validateDraft() else { return }
                         let missing = plan.missingInputs + plan.asks.count - answers.count + plan.ais.count - ais.count
                         if missing == 0 { break }
                         let decision = resolveMissing?(missing, error) ?? .cancel
@@ -417,8 +439,8 @@ enum TemplateRunner {
                         break
                     }
                     let output = makeOutput(plan, answers: answers, ais: ais)
-                    let text: String
-                    let html: String
+                    var text: String
+                    var html: String
                     if let source = template.sourceDocument, source.text == template.content, source.isComplete {
                         let expanded = TemplateEngine.expanding(source, replacements: output.replacements)
                         text = expanded.text
@@ -426,6 +448,13 @@ enum TemplateRunner {
                     } else {
                         text = output.text
                         html = MarkdownDocument.html(output.text)
+                    }
+                    if let memory, plan.ais.isEmpty {
+                        let append = try await memory.prepare(for: nil) { valid() && validateDraft() }
+                        text += (text.isEmpty ? "" : "\n\n") + append.joined(separator: "\n")
+                        html += append.map {
+                            "<p>" + NotesBridge.htmlEscaped($0).replacingOccurrences(of: "\n", with: "<br>") + "</p>"
+                        }.joined()
                     }
                     await insert(text, html, valid)
                 } catch is CancellationError {
@@ -487,6 +516,7 @@ enum TemplateRunner {
                     if error is CancellationError || (error as? URLError)?.code == .cancelled {
                         throw CancellationError()
                     }
+                    if case CopilotMemoryError.changed = error { throw error }
                     let message = L10n.format("Template {{ai:%@}}… request failed: %@",
                                               String(instruction.prefix(20)), error.localizedDescription)
                     firstError = firstError ?? message
@@ -504,10 +534,11 @@ enum TemplateRunner {
     }
 
     private static func snapshotCompletion(for plan: TemplateExpansionPlan,
-                                           injected: Completion?) -> Completion? {
+                                           injected: Completion?,
+                                           configuration: Result<AIRequestConfiguration, Error>? = nil) -> Completion? {
         if let injected { return injected }
         guard !plan.ais.isEmpty else { return nil }
-        let configuration = Result { try AIRequestConfiguration.current() }
+        let configuration = configuration ?? Result { try AIRequestConfiguration.current() }
         return { instruction, context in
             try await AIService.complete(instruction: instruction, context: context,
                                          configuration: configuration.get())
@@ -527,23 +558,6 @@ enum TemplateRunner {
         alert.window.initialFirstResponder = field
         let resp = alert.runModal()
         return resp == .alertFirstButtonReturn ? field.stringValue : nil
-    }
-
-    private static func confirmDataUse(_ template: TemplateNote) -> Bool {
-        let kinds = Set(TemplateEngine.specs(in: template.content).map(\.kind))
-        guard kinds.contains(.clipboard) || kinds.contains(.ai) else { return true }
-        let alert = NSAlert()
-        alert.messageText = L10n.format("Run template /%@?", template.commandName)
-        var details: [String] = []
-        if kinds.contains(.clipboard) { details.append(L10n.text("Reads the clipboard to fill this template.")) }
-        if kinds.contains(.ai) {
-            details.append(L10n.format("Sends the template’s AI instructions and current context to %@.",
-                                       AIRequestConfiguration.destination(for: Config.activeProfile)))
-        }
-        alert.informativeText = details.joined(separator: "\n")
-        alert.addButton(withTitle: L10n.text("Cancel"))
-        alert.addButton(withTitle: L10n.text("Continue"))
-        return alert.runModal() == .alertSecondButtonReturn
     }
 
     private static func reviewMissing(_ count: Int, error: String?) -> MissingDecision {
@@ -572,17 +586,70 @@ enum TemplateRunner {
                            target: NotesBridge.SelectionSnapshot? = nil,
                            replacementRange: CFRange? = nil,
                            isOperationValid: @escaping () -> Bool = { true },
+                           isSelectionCurrent: @escaping () -> Bool = { true },
                            onError: ((String) -> Void)? = nil) -> Task<Void, Never>? {
         let report: (String) -> Void = onError ?? { NCLog.log("模板执行警告：\($0)") }
         guard let target = target ?? bridge.readTextSnapshot() else {
             report(L10n.text("Template insertion was canceled because the original cursor in Notes couldn't be found."))
             return nil
         }
-        let production = bridge === NotesBridge.shared && ask == nil && complete == nil && clipboard == nil
-        if production && !confirmDataUse(template) { return nil }
+        #if NC_APP_TEST
+        let isApplicationBridge = bridge === NotesBridge.shared || bridge === testNotesBridge
+        #else
+        let isApplicationBridge = bridge === NotesBridge.shared
+        #endif
+        let production = isApplicationBridge && ask == nil && complete == nil && clipboard == nil
+        var review: MemoryReview?
+        #if NC_APP
+        if production {
+            let kinds = Set(TemplateEngine.specs(in: template.content).map(\.kind))
+            var details: [String] = []
+            if kinds.contains(.clipboard) { details.append(L10n.text("Reads the clipboard to fill this template.")) }
+            if kinds.contains(.ai) {
+                details.append(L10n.format("Sends the template’s AI instructions and current context to %@.",
+                                           AIRequestConfiguration.destination(for: Config.activeProfile)))
+            } else {
+                details.append(L10n.text("Memory snippets can be appended as plain text."))
+            }
+            let decision = CopilotMemoryPanel.directAction(title: L10n.format("Run template /%@?", template.commandName),
+                                                          details: details.joined(separator: "\n"))
+            if decision == .alertSecondButtonReturn {
+                review = { plan, configuration in
+                    let destination = try configuration?.get()
+                    let instructions = plan.ais.keys.sorted().compactMap { plan.ais[$0] }
+                    let panel = CopilotMemoryPanel()
+                    return try await withTaskCancellationHandler {
+                        try Task.checkCancellation()
+                        let decision = await withCheckedContinuation { continuation in
+                            panel.show(.init(task: template.commandName, source: selection,
+                                             details: instructions.map { ("Template AI Slot", $0) },
+                                             configuration: destination, snippetToSave: selection)) {
+                                continuation.resume(returning: $0)
+                            }
+                        }
+                        try Task.checkCancellation()
+                        switch decision {
+                        case .cancelled: throw CancellationError()
+                        case .withoutMemory:
+                            guard destination == nil || destination == (try? AIRequestConfiguration.current()) else {
+                                throw CopilotMemoryError.changed
+                            }
+                            return nil
+                        case .withMemory(let permit): return permit
+                        }
+                    } onCancel: {
+                        Task { @MainActor in panel.cancel() }
+                    }
+                }
+            } else if decision != .alertFirstButtonReturn { return nil }
+        }
+        #endif
         return start(template, selection: selection, clipboard: clipboard, ask: ask, complete: complete,
                      resolveMissing: resolveMissing ?? (production ? reviewMissing : nil),
-                     validateDraft: { !production || bridge.readNotesSnapshot().map(target.matches) == true },
+                     reviewMemory: review,
+                     validateDraft: {
+                         isSelectionCurrent() && (!production || bridge.readNotesSnapshot().map(target.matches) == true)
+                     },
                      isOperationValid: isOperationValid, insert: { text, html, valid in
             // 保持任务运行直到桥接结束；Task.cancel 会同步使 durable token 失效，
             // DispatchQueue 的回调只检查 token，不读取自己的 Task.isCancelled。

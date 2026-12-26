@@ -179,7 +179,7 @@ struct APIError: LocalizedError {
 }
 
 /// 一轮请求使用同一份值，避免调度、切换配置及重试时混用服务商凭据。
-struct AIRequestConfiguration: Sendable {
+struct AIRequestConfiguration: Equatable, Sendable {
     let baseURL: String
     let apiKey: String
     let model: String
@@ -325,18 +325,28 @@ enum AIService {
     static func complete(instruction: String, context: String,
                          contextKind: ContextKind = .note,
                          configuration: AIRequestConfiguration? = nil,
-                         history: [ChatMessageRecord] = [], reference: ExplainReference = .init()) async throws -> String {
+                         history: [ChatMessageRecord] = [], reference: ExplainReference = .init(),
+                         memory: [String] = [], protectPrivateDraft: Bool = false) async throws -> String {
         let configuration = try configuration ?? AIRequestConfiguration.current()
         try Task.checkCancellation()
         let req = try completionRequest(instruction: instruction, context: context, contextKind: contextKind,
-                                        configuration: configuration, history: history, reference: reference)
+                                        configuration: configuration, history: history, reference: reference, memory: memory)
+        if !memory.isEmpty || protectPrivateDraft {
+            do {
+                let (data, response) = try await CopilotMemoryTransport.session.data(for: req)
+                return try decodeCompletion(data, response)
+            } catch {
+                try Task.checkCancellation()
+                throw CopilotMemoryError.requestFailed
+            }
+        }
         let (data, resp) = try await URLSession.shared.data(for: req)
         return try decodeCompletion(data, resp)
     }
 
     static func completionRequest(instruction: String, context: String, contextKind: ContextKind,
                                   configuration: AIRequestConfiguration, history: [ChatMessageRecord] = [],
-                                  reference: ExplainReference = .init()) throws -> URLRequest {
+                                  reference: ExplainReference = .init(), memory: [String] = []) throws -> URLRequest {
         let user: String
         if contextKind == .selection {
             user = selectionUserMessage(instruction: instruction, context: context)
@@ -365,6 +375,14 @@ enum AIService {
             messages.append(["role": "user", "content": "参考数据 (JSON)\n" + String(decoding: data, as: UTF8.self)])
         }
         messages += history.map { ["role": $0.role, "content": $0.content] }
+        if !memory.isEmpty {
+            if messages.first?["role"] == "system" {
+                messages[0]["content", default: ""] += CopilotMemoryTransport.guidance
+            } else {
+                messages.insert(["role": "system", "content": CopilotMemoryTransport.guidance], at: 0)
+            }
+            messages.append(["role": "user", "content": try CopilotMemoryTransport.reference(memory)])
+        }
         messages.append(["role": "user", "content": user])
         var body: [String: Any] = [
             "model": configuration.model,
@@ -527,6 +545,7 @@ final class ChatEngine: ObservableObject {
     /// 每次提交都发布，包括重复命令；面板草稿只在提交或新会话时同步。
     @Published private(set) var submittedPrompt = ""
     @Published var output = ""
+    @Published private(set) var outputMayContainMemory = false
     @Published private(set) var completedDisplayTurns: [ConversationTurn] = []
     @Published private(set) var displayQuestion: String?
     @Published private(set) var displaySession = UUID()
@@ -633,8 +652,21 @@ final class ChatEngine: ObservableObject {
         return historyForRequest(configuration).count
     }
 
+    var outgoingHistory: [ChatMessageRecord] {
+        guard let configuration = try? AIRequestConfiguration.current() else { return [] }
+        return historyForRequest(configuration).compactMap {
+            guard let role = $0["role"] as? String, let content = $0["content"] as? String else { return nil }
+            return .init(role: role, content: content)
+        }
+    }
+
+    var previousMemoryDraft: String? {
+        outputMayContainMemory && !output.isEmpty ? output : nil
+    }
+
     private func historyForRequest(_ configuration: AIRequestConfiguration) -> [[String: Any]] {
-        guard continuous, sessionProfileIdentity == nil || sessionProfileIdentity == configuration.profileIdentity else { return [] }
+        guard continuous, !outputMayContainMemory,
+              sessionProfileIdentity == nil || sessionProfileIdentity == configuration.profileIdentity else { return [] }
         return Array(history.suffix(Self.historyMessageLimit))
     }
 
@@ -703,7 +735,7 @@ final class ChatEngine: ObservableObject {
         if wasBusy {
             responseState = .stopped
             canRetry = lastRequest != nil
-            canContinue = lastRequest != nil && !output.isEmpty
+            canContinue = lastRequest != nil && !output.isEmpty && !outputMayContainMemory
         }
         // Preserve an interrupted response for the next launch, just as
         // completed responses are preserved.
@@ -786,15 +818,18 @@ final class ChatEngine: ObservableObject {
 
     private func persistSession() {
         guard notesCommandContextCount == nil else { return }
-        guard continuous, !history.isEmpty || !output.isEmpty else { ChatSessionStore.clear(); return }
+        guard continuous, !history.isEmpty || (!outputMayContainMemory && !output.isEmpty) else {
+            ChatSessionStore.clear()
+            return
+        }
         let record = ChatSessionRecord(
             history: history.compactMap { message in
                 guard let role = message["role"] as? String,
                       let content = message["content"] as? String else { return nil }
                 return ChatMessageRecord(role: role, content: content)
             },
-            output: output,
-            submittedPrompt: submittedPrompt,
+            output: outputMayContainMemory ? "" : output,
+            submittedPrompt: outputMayContainMemory ? "" : submittedPrompt,
             noteContext: noteContext,
             contextSource: contextSource,
             profileIdentity: sessionProfileIdentity ?? "",
@@ -829,6 +864,7 @@ final class ChatEngine: ObservableObject {
         history = []
         clearDisplayConversation()
         output = ""
+        outputMayContainMemory = false
         lastError = nil
         lastRequest = nil
         canRetry = false
@@ -900,6 +936,7 @@ final class ChatEngine: ObservableObject {
 
     private func restoreLastRequest(continuing: Bool) {
         guard !busy, let previous = lastRequest else { return }
+        guard !continuing || !outputMayContainMemory else { return }
         do {
             guard try AIRequestConfiguration.current().profileIdentity == previous.profileIdentity else {
                 lastError = L10n.text("The model profile has changed. Generate again with the current profile."); return
@@ -943,24 +980,27 @@ final class ChatEngine: ObservableObject {
     }
 
     func run(prompt raw: String, writebackTarget: NotesBridge.SelectionSnapshot? = nil,
-             resultTarget: InstructionInsertionTarget? = nil) {
+             resultTarget: InstructionInsertionTarget? = nil, memory: CopilotMemoryPermit? = nil) {
         start(prompt: raw, writebackTarget: writebackTarget,
-              resultTarget: resultTarget ?? nextWriteTarget, continuationPrefix: "")
+              resultTarget: resultTarget ?? nextWriteTarget, continuationPrefix: "", memory: memory)
     }
 
     /// A command typed in Notes uses the verified note snapshot. Unsent panel
     /// input, attachments and conversation history belong to the panel's next turn.
     func runNotesCommand(_ instruction: WritingInstruction, target: NotesBridge.SelectionSnapshot,
-                         resultTarget: InstructionInsertionTarget? = nil) {
-        let context = NotesBridge.context(in: target)?.text ?? ""
+                         resultTarget: InstructionInsertionTarget? = nil, memory: CopilotMemoryPermit? = nil,
+                         commandContext: String? = nil, isSourceCurrent: @escaping () -> Bool = { true }) {
+        let context = commandContext ?? NotesBridge.context(in: target)?.text ?? ""
         start(prompt: instruction.prompt(for: context), writebackTarget: target,
-              resultTarget: resultTarget, continuationPrefix: "", notesCommandContext: context)
+              resultTarget: resultTarget, continuationPrefix: "", notesCommandContext: context,
+              memory: memory, isSourceCurrent: isSourceCurrent)
     }
 
     private func start(prompt raw: String, writebackTarget: NotesBridge.SelectionSnapshot?,
                        resultTarget: InstructionInsertionTarget?, continuationPrefix: String,
                        attachedImages: [ImageAttachment]? = nil, notesCommandContext: String? = nil,
-                       updateTaskField: Bool = true) {
+                       updateTaskField: Bool = true, memory: CopilotMemoryPermit? = nil,
+                       isSourceCurrent: @escaping () -> Bool = { true }) {
         let prompt = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return }
         let isNotesCommand = notesCommandContext != nil
@@ -986,11 +1026,18 @@ final class ChatEngine: ObservableObject {
             sessionProfileIdentity = configuration.profileIdentity
         }
         let context = (notesCommandContext ?? noteContext).trimmingCharacters(in: .whitespacesAndNewlines)
+        let sentHistory = isNotesCommand ? [] : historyForRequest(configuration)
+        let priorWasPrivate = outputMayContainMemory
+        let originalContext = noteContext
+        let originalSource = contextSource
+        let originalContinuous = continuous
+        let originalImageIDs = images.map(\.id)
         notesCommandContextCount = isNotesCommand ? context.count : nil
         completedTurnIsCurrent = false
         displayQuestion = !isNotesCommand && continuous ? prompt : nil
         let displaySession = self.displaySession
         output = continuationPrefix
+        outputMayContainMemory = memory != nil
         lastError = nil
         busy = true
         responseState = continuationPrefix.isEmpty ? .generating : .continuing
@@ -1009,30 +1056,50 @@ final class ChatEngine: ObservableObject {
             source: isNotesCommand ? "" : contextSource, noteID: isNotesCommand ? nil : contextNoteID,
             images: images, target: writebackTarget, resultTarget: resultTarget, review: reviewOnCompletion,
             isolatedNotesCommand: isNotesCommand, profileIdentity: configuration.profileIdentity)
-        let requestHistory = isNotesCommand ? [] : history
-        let sentHistory = isNotesCommand ? [] : historyForRequest(configuration)
+        let requestHistory = isNotesCommand || priorWasPrivate ? [] : history
         let requestContinuous = !isNotesCommand && continuous
-        var messages = Self.buildMessages(system: configuration.systemPrompt, history: sentHistory,
-            userText: user, images: images, continuous: requestContinuous)
-        if !continuationPrefix.isEmpty {
-            messages += [["role": "assistant", "content": continuationPrefix],
-                         ["role": "user", "content": "请从上面回答的中断处继续完成原任务，只输出续写部分，不要重复已有内容。"]]
-        }
-        let promptEstimate = TokenMath.estimate(messages.compactMap { $0["content"] as? String }.joined(separator: " "))
         let requestID = UUID()
         currentRequestID = requestID
         task = Task { [weak self] in
             guard let self, self.currentRequestID == requestID, !Task.isCancelled else { return }
             var result = StreamResult(output: continuationPrefix)
             var completed = false
+            var promptEstimate = 0
             do {
-                try await self.streamWithCompatibility(configuration: configuration, messages: messages,
+                let snippets = try await memory?.prepare(for: configuration) {
+                    self.currentRequestID == requestID && isSourceCurrent() &&
+                    (isNotesCommand || (self.noteContext == originalContext && self.contextSource == originalSource &&
+                                        self.continuous == originalContinuous && self.images.map(\.id) == originalImageIDs))
+                } ?? []
+                var references = sentHistory
+                if let draft = memory?.previousDraft { references.append(["role": "assistant", "content": draft]) }
+                var system = configuration.systemPrompt
+                if !snippets.isEmpty {
+                    system += CopilotMemoryTransport.guidance
+                    references.append(["role": "user", "content": try CopilotMemoryTransport.reference(snippets)])
+                }
+                var messages = Self.buildMessages(system: system, history: [], userText: user, images: images, continuous: false)
+                messages.insert(contentsOf: references, at: 1)
+                if !continuationPrefix.isEmpty {
+                    messages += [["role": "assistant", "content": continuationPrefix],
+                                 ["role": "user", "content": "请从上面回答的中断处继续完成原任务，只输出续写部分，不要重复已有内容。"]]
+                }
+                promptEstimate = TokenMath.estimate(messages.compactMap { $0["content"] as? String }.joined(separator: " "))
+                if memory != nil {
+                    try await self.stream(configuration: configuration, messages: messages, includeUsage: false,
+                                          requestID: requestID, result: &result, privateRequest: true)
+                } else {
+                    try await self.streamWithCompatibility(configuration: configuration, messages: messages,
                                                         includeUsage: true, requestID: requestID,
                                                         continuationPrefix: continuationPrefix, result: &result)
+                }
                 completed = true
             } catch {
                 guard self.currentRequestID == requestID, !Task.isCancelled else { return }
-                if !(error is CancellationError) { self.lastError = L10n.format("Request failed: %@", error.localizedDescription) }
+                if !(error is CancellationError) {
+                    let failure = memory == nil || error is CopilotMemoryError ? error : CopilotMemoryError.requestFailed
+                    self.lastError = L10n.format("Request failed: %@", failure.localizedDescription)
+                }
             }
             guard self.currentRequestID == requestID, !Task.isCancelled else { return }
             self.busy = false
@@ -1041,7 +1108,7 @@ final class ChatEngine: ObservableObject {
             self.output = result.output
             self.responseState = completed ? .completed : (result.output.isEmpty ? .failed : .incomplete)
             self.canRetry = !completed
-            self.canContinue = !completed && !result.output.isEmpty
+            self.canContinue = !completed && !result.output.isEmpty && memory == nil
             if result.sawContent {
                 self.promptTokens = result.promptTokens == 0 ? promptEstimate : result.promptTokens
                 self.completionTokens = result.completionTokens == 0 ? TokenMath.estimate(String(result.output.dropFirst(continuationPrefix.count))) : result.completionTokens
@@ -1057,8 +1124,10 @@ final class ChatEngine: ObservableObject {
                 let sentImageIDs = Set(images.map(\.id))
                 self.images.removeAll { sentImageIDs.contains($0.id) }
                 if requestContinuous && self.continuous {
-                    self.history = requestHistory + [["role": "user", "content": userForHistory],
-                                                     ["role": "assistant", "content": result.output]]
+                    if memory == nil {
+                        self.history = requestHistory + [["role": "user", "content": userForHistory],
+                                                         ["role": "assistant", "content": result.output]]
+                    }
                     if self.displaySession == displaySession && ResultWriteAction.hasOutput(result.output) {
                         self.completedDisplayTurns.append(ConversationTurn(question: prompt, answer: result.output))
                         self.completedTurnIsCurrent = true
@@ -1099,7 +1168,7 @@ final class ChatEngine: ObservableObject {
 
     /// 发起 SSE 流式请求；includeUsage 时带 stream_options.include_usage
     private func stream(configuration: AIRequestConfiguration, messages: [[String: Any]], includeUsage: Bool, requestID: UUID,
-                        result: inout StreamResult) async throws {
+                        result: inout StreamResult, privateRequest: Bool = false) async throws {
         var body: [String: Any] = [
             "model": configuration.model,
             "messages": messages,
@@ -1124,7 +1193,8 @@ final class ChatEngine: ObservableObject {
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (bytes, resp) = try await URLSession.shared.bytes(for: req)
+        let session = privateRequest ? CopilotMemoryTransport.session : URLSession.shared
+        let (bytes, resp) = try await session.bytes(for: req)
         guard currentRequestID == requestID, !Task.isCancelled else { throw CancellationError() }
         if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
             var errText = ""

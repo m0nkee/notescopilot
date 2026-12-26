@@ -609,6 +609,8 @@ struct InstructionInsertionTarget {
 
     var hasInvalidated: Bool { foreground.invalidated }
 
+    func sharesHostCapture(with other: Self) -> Bool { foreground === other.foreground }
+
     func isCurrentForReview(panelIsKey: Bool) -> Bool {
         guard !foreground.invalidated, !application.isTerminated, !IsSecureEventInputEnabled() else { return false }
         switch destination {
