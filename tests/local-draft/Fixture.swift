@@ -266,6 +266,19 @@ struct Fixture {
         let base = "http://localhost:11434/v1"
         try check(LocalDraftTarget(id: UUID(), baseURL: base, model: "fixture", hasKey: true) == nil, "Included keyed profile")
         try check(LocalDraftTarget(id: UUID(), baseURL: base, model: "fixture:cloud", hasKey: false) == nil, "Included Ollama cloud model")
+        let conflictSelection = "300 units at EUR 19 can ship on Jan 12, only if art is approved Jan 5. Freight is not included."
+        let conflictInstruction = "请先确认条件。不要承诺下单，也不要把 USD 和 EUR 换算。"
+        let conflicting = [LocalMemoryRecord(text: "青岚只询 100 件 USD 价格，预计到货日 1 月 22 日待确认。")]
+        let conflictPlan = try LocalDraftPlan(selection: conflictSelection, skill: .reply, instruction: conflictInstruction,
+                                              records: conflicting, target: Options().a)
+        try "success".write(to: mode, atomically: true, encoding: .utf8)
+        _ = try await LocalDraftClient.generate(conflictPlan, fixturePort: port)
+        let conflictBody = try JSONSerialization.jsonObject(with: Data((try requests().last!["body"] as! String).utf8)) as! [String: Any]
+        let conflictMessages = conflictBody["messages"] as! [[String: String]]
+        let conflictMaterials = try JSONSerialization.jsonObject(with: Data(conflictMessages[1]["content"]!.utf8)) as! [String: Any]
+        try check(conflictMaterials["selection"] as? String == conflictSelection &&
+                  conflictMaterials["instruction"] as? String == conflictInstruction &&
+                  conflictMaterials["memory"] as? [String] == conflicting.map(\.text), "T10 conflicting facts changed in transit")
         let plan = try LocalDraftPlan(selection: source, skill: .reply, instruction: "", records: [], target: Options().a)
         for (value, error): (String, LocalDraftError) in [
             ("disconnect", .serviceOffline), ("auth", .authentication), ("missing", .modelUnavailable),

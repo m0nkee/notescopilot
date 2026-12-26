@@ -22,6 +22,20 @@ struct SignedKeychainFixture {
         let password = "synthetic isolated keychain password"
         var keychain: SecKeychain?
         let account = work.lastPathComponent
+        if action == "protection-probe" {
+            let locator: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: "local.notescopilot.memory-capability-fixture",
+                kSecAttrAccount as String: account, kSecUseDataProtectionKeychain as String: true,
+                kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail]
+            var addition = locator
+            addition[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+            addition[kSecAttrSynchronizable as String] = false
+            addition[kSecValueData as String] = Data(repeating: 0x2a, count: 32)
+            let status = SecItemAdd(addition as CFDictionary, nil)
+            print("data protection keychain capability status: \(status)")
+            if status == errSecSuccess { try require(SecItemDelete(locator as CFDictionary)) }
+            return
+        }
         if action == "create" {
             try require(SecKeychainCreate(keychainPath, UInt32(password.utf8.count), password, false, nil, &keychain))
         } else {

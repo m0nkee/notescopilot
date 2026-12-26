@@ -37,6 +37,7 @@ make_bundle() {
   /usr/bin/codesign --verify --strict "$bundle"
 }
 make_bundle "$OLD" "local.notescopilot.app" FIRST
+"$PROBE" "$WORK" protection-probe
 "$PROBE" "$WORK" create
 "$PROBE" "$WORK" read
 make_bundle "$OLD" "local.notescopilot.app" REPLACEMENT
