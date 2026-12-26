@@ -321,7 +321,7 @@ private final class TemplateCancellationToken: @unchecked Sendable {
 enum TemplateRunner {
     typealias Ask = @MainActor (String) async -> String?
     typealias Completion = @MainActor (String, String) async throws -> String
-    typealias MemoryReview = @MainActor (TemplateExpansionPlan, Result<AIRequestConfiguration, Error>?) async throws -> CopilotMemoryPermit?
+    typealias MemoryReview = @MainActor ([String], Result<AIRequestConfiguration, Error>?) async throws -> CopilotMemoryPermit?
     enum MissingDecision { case cancel, keepPlaceholders, retry }
     typealias ResolveMissing = @MainActor (Int, String?) -> MissingDecision
 
@@ -406,7 +406,8 @@ enum TemplateRunner {
                     var memory: CopilotMemoryPermit?
                     while true {
                         guard valid(), validateDraft() else { return }
-                        memory = try await reviewMemory?(plan, configuration)
+                        let pendingInstructions = plan.ais.keys.sorted().filter { ais[$0] == nil }.compactMap { plan.ais[$0] }
+                        memory = try await reviewMemory?(pendingInstructions, configuration)
                         guard valid(), validateDraft() else { return }
                         let complete: Completion?
                         if let permit = memory, let configuration {
@@ -603,6 +604,8 @@ enum TemplateRunner {
         #if NC_APP
         if production {
             let kinds = Set(TemplateEngine.specs(in: template.content).map(\.kind))
+            let capturesModel = kinds.contains(.ai)
+            let confirmedModel = capturesModel ? try? AIRequestConfiguration.current() : nil
             var details: [String] = []
             if kinds.contains(.clipboard) { details.append(L10n.text("Reads the clipboard to fill this template.")) }
             if kinds.contains(.ai) {
@@ -613,10 +616,13 @@ enum TemplateRunner {
             }
             let decision = CopilotMemoryPanel.directAction(title: L10n.format("Run template /%@?", template.commandName),
                                                           details: details.joined(separator: "\n"))
+            if capturesModel, confirmedModel != (try? AIRequestConfiguration.current()) {
+                report(CopilotMemoryError.changed.localizedDescription)
+                return nil
+            }
             if decision == .alertSecondButtonReturn {
-                review = { plan, configuration in
+                review = { instructions, configuration in
                     let destination = try configuration?.get()
-                    let instructions = plan.ais.keys.sorted().compactMap { plan.ais[$0] }
                     let panel = CopilotMemoryPanel()
                     return try await withTaskCancellationHandler {
                         try Task.checkCancellation()

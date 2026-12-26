@@ -57,13 +57,13 @@ final class SharedMemoryFixture {
         throw Failure("Timed out: \(name)")
     }
 
-    private func profile(_ route: String = "http://127.0.0.1", model: String = "fixture") throws {
+    private func profile(_ route: String = "http://127.0.0.1", model: String = "fixture", language: String = "zh-Hans") throws {
         let endpoint = route.hasPrefix("http://127.") ? "\(route):\(port)/shared/v1" : route
         let profile = ModelProfile(name: "Quartz Fixture", baseURL: endpoint, model: model)
         let values: [String: Any] = [
             ProfileStore.key: try JSONEncoder().encode([profile]),
             ProfileStore.activeKey: profile.id.uuidString,
-            L10n.preferenceKey: "zh-Hans", "nc.continuous": true
+            L10n.preferenceKey: language, "nc.continuous": true
         ]
         defaults.setVolatileDomain(values, forName: UserDefaults.argumentDomain)
         UserDefaults.standard.setVolatileDomain(values, forName: UserDefaults.argumentDomain)
@@ -105,7 +105,16 @@ final class SharedMemoryFixture {
         guard let view = window.contentView else { throw Failure("Picker has no content") }
         view.layoutSubtreeIfNeeded()
         guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { throw Failure("No bitmap") }
-        view.cacheDisplay(in: view.bounds, to: bitmap)
+        window.effectiveAppearance.performAsCurrentDrawingAppearance {
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            if let context = NSGraphicsContext(bitmapImageRep: bitmap) {
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = context
+                NSColor.windowBackgroundColor.setFill()
+                view.bounds.fill(using: .destinationOver)
+                NSGraphicsContext.restoreGraphicsState()
+            }
+        }
         guard let png = bitmap.representation(using: .png, properties: [:]) else { throw Failure("No PNG") }
         try png.write(to: output.appendingPathComponent(name + ".png"))
     }
@@ -213,6 +222,16 @@ final class SharedMemoryFixture {
         try Self.check(panel.customInstruction.contains("Draft at the cursor") && requests().count == cancelCount,
                        "Cancelling lost the composer or uploaded")
 
+        panel.reviewMemoryOnNextAction = true
+        panel.runCustom()
+        let closed = try await waitForPicker()
+        closed.session.toggle(records[0].id)
+        panel.hide()
+        closed.confirm(false)
+        try Self.check(requests().count == cancelCount, "A closed window accepted a late approval")
+        panel.openStandaloneInstruction()
+        panel.customInstruction = "Draft at the cursor · Quartz project"
+
         try profile("https://remote.invalid/private/v1", model: "remote-fixture")
         panel.reviewMemoryOnNextAction = true
         panel.runCustom()
@@ -236,6 +255,15 @@ final class SharedMemoryFixture {
                        panel.status.contains(CopilotMemoryError.changed.localizedDescription),
                        "A second window's edit did not fence the first window's approval")
         records = try await store.snapshot().items
+        try profile(language: "en")
+        showService(panel, text: source)
+        panel.reviewMemoryOnNextAction = true
+        try Self.check(panel.performToolKey("t"), "English writing tools did not open memory")
+        let english = try await waitForPicker()
+        english.session.toggle(records[0].id)
+        try screenshot("04-english-writing-review", window: english.window)
+        english.cancel()
+        try profile()
         print("PASS selection translate/polish/explain 0/1/2, Services, F, action change, cursor cancel, destination change and second window edit")
     }
 
@@ -243,6 +271,10 @@ final class SharedMemoryFixture {
         let engine = ChatEngine()
         engine.beginSession()
         engine.setContext(source, source: "笔记库 · Quartz", noteID: "quartz-fixture")
+        engine.run(prompt: "Obsolete ordinary history marker")
+        try await eventually("ordinary panel turn available for restart") { !engine.busy }
+        try Self.check(ChatSessionStore.load()?.submittedPrompt == "Obsolete ordinary history marker",
+                       "The restart regression did not seed the previous ordinary draft")
         let configuration = try AIRequestConfiguration.current()
         let good = CopilotMemoryPermit(records: Array(records.prefix(2)), configuration: configuration, store: store)
         let start = requests().count
@@ -252,17 +284,26 @@ final class SharedMemoryFixture {
                        engine.output.contains("prior-draft marker") && engine.outputMayContainMemory && engine.history.isEmpty &&
                        ChatSessionStore.load()?.output.contains("prior-draft marker") != true,
                        "Private streaming reply escaped into ordinary history or missed its memory data")
+        let reopened = ChatEngine()
+        try Self.check(reopened.history.isEmpty && reopened.output.isEmpty && ChatSessionStore.load() == nil,
+                       "Reopening after a private turn resurrected the previous ordinary draft")
+        reopened.run(prompt: "Shorten that")
+        try await eventually("reopened panel sent a new task") { !reopened.busy }
+        try Self.check(requests().count == start + 2 &&
+                       !text(requests()[start + 1]).contains("Obsolete ordinary history marker") &&
+                       !text(requests()[start + 1]).contains("prior-draft marker"),
+                       "The reopened request was silently grounded in the older ordinary draft")
         let previous = engine.output
         let continued = CopilotMemoryPermit(records: [], configuration: configuration, store: store, previousDraft: previous)
         engine.run(prompt: "Shorten the earlier version", memory: continued)
         try await eventually("explicit previous panel draft") { !engine.busy }
-        try Self.check(requests().count == start + 2 && wireMemory(requests()[start + 1]).isEmpty &&
-                       requests()[start + 1].contains { $0["role"] as? String == "assistant" && $0["content"] as? String == previous },
+        try Self.check(requests().count == start + 3 && wireMemory(requests()[start + 2]).isEmpty &&
+                       requests()[start + 2].contains { $0["role"] as? String == "assistant" && $0["content"] as? String == previous },
                        "The panel did not isolate the approved prior answer")
         engine.run(prompt: "New task after a private turn")
         try await eventually("clean next turn") { !engine.busy }
-        try Self.check(requests().count == start + 3 && !text(requests()[start + 2]).contains("prior-draft marker") &&
-                       engine.history.count == 2 && engine.completedDisplayTurns.count == 3,
+        try Self.check(requests().count == start + 4 && !text(requests()[start + 3]).contains("prior-draft marker") &&
+                       engine.history.count == 2 && engine.completedDisplayTurns.count == 4,
                        "The ordinary panel turn replayed a private answer or discarded display history")
 
         let mode = work.appendingPathComponent("mode")
@@ -277,7 +318,23 @@ final class SharedMemoryFixture {
         try await eventually("clean retry") { !engine.busy }
         try Self.check(requests().count == retryStart + 1 && wireMemory(requests()[retryStart]).isEmpty,
                        "Retry implicitly reused memory")
-        print("PASS main panel library context, private display history, explicit previous draft, redirect, and clean retry")
+
+        try Data("partial-stream".utf8).write(to: mode)
+        engine.run(prompt: "Continue a partial private reply", memory: good)
+        try await eventually("private partial response") { !engine.busy }
+        try FileManager.default.removeItem(at: mode)
+        let partial = engine.output
+        let counted = requests().count
+        try Self.check(engine.canContinue && partial.contains("prior-draft marker"), "A private partial result could not be continued")
+        engine.continueLastResponse()
+        try Self.check(!engine.busy && requests().count == counted, "A private continuation sent without renewed consent")
+        let renewed = CopilotMemoryPermit(records: [records[1]], configuration: configuration, store: store, previousDraft: partial)
+        engine.continueLastResponse(memory: renewed)
+        try await eventually("private continuation used newly approved data") { !engine.busy }
+        try Self.check(requests().count == counted + 1 && wireMemory(requests()[counted]) == [records[1].text] &&
+                       requests()[counted].filter { $0["role"] as? String == "assistant" && $0["content"] as? String == partial }.count == 1 &&
+                       ChatSessionStore.load() == nil, "Continuation resent old snippets or duplicated the previous draft")
+        print("PASS panel library context, restart history fence, explicit previous and partial drafts, redirect, and clean retry")
     }
 
     private func notesCommandsAndTemplates() async throws {
@@ -333,12 +390,32 @@ final class SharedMemoryFixture {
                        text(requests()[before]).contains(source) && !text(requests()[before]).contains("UNSENT PANEL"),
                        "Direct Notes command included panel context or lost its host text")
 
+        let mode = work.appendingPathComponent("mode")
+        try Data("missing".utf8).write(to: mode)
+        CopilotMemoryPanel.chooseDirectAction = { .alertFirstButtonReturn }
+        current = snapshot(source + " " + token)
+        let failedAt = requests().count
+        slash()
+        try await eventually("clean Notes command failed") { requests().count == failedAt + 1 && engine.canRetry }
+        try FileManager.default.removeItem(at: mode)
+        current = snapshot("Synthetic replacement note, never share the earlier text.")
+        let replacement = current
+        let writesAtFailure = writes
+        let stalePermit = CopilotMemoryPermit(records: [records[0]], configuration: try AIRequestConfiguration.current(),
+                                             store: store)
+        engine.retryLastRequest()
+        engine.retryLastRequest(memory: stalePermit)
+        try Self.check(!engine.busy && requests().count == failedAt + 1 && writesAtFailure == writes &&
+                       current.matches(replacement) && engine.lastError == L10n.text("The original note changed. Return to it or run the command again."),
+                       "Cross-note retry sent the captured source or touched the replacement note")
+        CopilotMemoryPanel.chooseDirectAction = { .alertSecondButtonReturn }
+
         current = snapshot(source)
         let ai = TemplateNote(name: "Quartz AI", content: "Report\n{{ai:First slot}}\n{{ai:Second slot}}")
         let templateStart = requests().count
-        let task = TemplateRunner.runInNotes(ai, selection: source, bridge: notes, target: current) { error in
+        let task = TemplateRunner.runInNotes(ai, selection: source, bridge: notes, target: current, onError: { error in
             fputs("AI template: \(error)\n", stderr)
-        }
+        })
         let aiPicker = try await waitForPicker()
         aiPicker.session.toggle(records[0].id)
         aiPicker.session.toggle(records[1].id)
@@ -348,6 +425,67 @@ final class SharedMemoryFixture {
                        requests()[templateStart..<templateStart + 2].allSatisfy { wireMemory($0) == Array(records.prefix(2)).map(\.text) } &&
                        writes.last?.contains("Synthetic reply") == true,
                        "The real multi-slot template did not use the same confirmed set for both requests")
+
+        current = snapshot(source)
+        let delay = work.appendingPathComponent("mode")
+        try Data("fail-second-template".utf8).write(to: delay)
+        let retryStart = requests().count
+        let selectedRecord = records[0]
+        var missingCounts: [Int] = []
+        let retryTask = TemplateRunner.runInNotes(ai, selection: source, bridge: notes,
+            resolveMissing: { count, error in
+                missingCounts.append(count)
+                guard error != nil, missingCounts.count == 1 else { return .cancel }
+                try? FileManager.default.removeItem(at: delay)
+                return .retry
+            }, target: current)
+        let initialReview = try await waitForPicker()
+        try Self.check(initialReview.materials.details.map(\.1) == ["First slot", "Second slot"], "Initial template review lost a slot")
+        initialReview.session.toggle(selectedRecord.id)
+        initialReview.confirm(false)
+        let retryReview = try await waitForPicker()
+        try Self.check(requests().count == retryStart + 2 && missingCounts == [1] &&
+                       retryReview.materials.details.map(\.1) == ["Second slot"],
+                       "Retry review included a completed slot or omitted the pending slot")
+        let revised = "Quartz project · revised for the retried slot only."
+        let beforeEdit = try await store.snapshot()
+        _ = try await store.commit(.edit(selectedRecord.id, revised), expected: beforeEdit.revision)
+        retryReview.session.reloadMemory()
+        try await eventually("retry review shows revised snippet") {
+            retryReview.session.snapshot?.items.contains(where: { $0.id == selectedRecord.id && $0.text == revised }) == true
+        }
+        retryReview.session.toggle(selectedRecord.id)
+        retryReview.confirm(false)
+        await retryTask?.value
+        try Self.check(requests().count == retryStart + 3 &&
+                       wireMemory(requests()[retryStart]) == [selectedRecord.text] &&
+                       wireMemory(requests()[retryStart + 1]) == [selectedRecord.text] &&
+                       wireMemory(requests()[retryStart + 2]) == [revised] &&
+                       text(requests()[retryStart + 2]).contains("Second slot") &&
+                       !text(requests()[retryStart + 2]).contains("First slot") &&
+                       writes.last?.contains(selectedRecord.text) == true && writes.last?.contains(revised) == true,
+                       "Retry resent a completed slot, used an old revision, or rewrote the first slot")
+        records = try await store.snapshot().items
+
+        current = snapshot(source)
+        try Data("delay".utf8).write(to: delay)
+        let revisionStart = requests().count
+        let beforeWrites = writes
+        var staleError: String?
+        let staleTask = TemplateRunner.runInNotes(ai, selection: source, bridge: notes, target: current,
+                                                 onError: { staleError = $0 })
+        let stalePicker = try await waitForPicker()
+        stalePicker.session.toggle(records[0].id)
+        stalePicker.confirm(false)
+        try await eventually("first slot reached the loopback service") { requests().count == revisionStart + 1 }
+        let latest = try await store.snapshot()
+        _ = try await store.commit(.edit(records[0].id, first + " Slot revision."), expected: latest.revision)
+        await staleTask?.value
+        try FileManager.default.removeItem(at: delay)
+        try Self.check(requests().count == revisionStart + 1 && writes == beforeWrites &&
+                       staleError == CopilotMemoryError.changed.localizedDescription,
+                       "Template reused a stale approval after its first slot or inserted a partial draft")
+        records = try await store.snapshot().items
 
         current = snapshot(source)
         let literal = TemplateNote(name: "Quartz Plain", content: "Line one")
@@ -360,7 +498,7 @@ final class SharedMemoryFixture {
         await literalTask?.value
         try Self.check(requests().count == unchanged && writes.last == "Line one\n\n" + records[1].text,
                        "Plain template sent traffic or failed to append a literal snippet")
-        print("PASS Notes command cancel before cleanup, isolated request, two AI slots, and offline plain template")
+        print("PASS Notes command cancel before cleanup, isolated request, cross-note retry, slot revision fence, and offline plain template")
     }
 
     private func nativeFields() async throws {

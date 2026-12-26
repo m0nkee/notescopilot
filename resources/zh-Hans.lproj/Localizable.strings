@@ -1002,7 +1002,8 @@
 "Insert text on this Mac" = "在本机插入文本";
 "The materials, destination, or saved snippets changed. Open Memory again to review." = "材料、目的地或已保存短句发生变化，请重新打开记忆检查。";
 "The request with memory failed. Choose the snippets again if you want to retry with memory." = "含私人材料的请求失败。若要再次使用记忆，请重新选择短句。";
-"Memory snippets can be appended as plain text." = "可以将选中的记忆短句以纯文本附在模板末尾。";
+"Memory snippets can be appended as plain text." = "选中的短句会以纯文本写入备忘录正文，附在模板末尾。";
+"The original note changed. Return to it or run the command again." = "原笔记已变化。请回到原笔记，或重新运行命令。";
 "Template AI Slot" = "模板 AI 槽";
 "Sends the Notes cursor context and command to %@." = "将把备忘录光标上下文和命令发送给 %@。";
 "Review before sharing the previous draft" = "分享上一稿前先检查";

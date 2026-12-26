@@ -71,22 +71,33 @@ final class CopilotMemoryPanel: NSObject, NSWindowDelegate {
                     .accessibilityIdentifier("copilotMemory.review")
                 }
                 ViewThatFits(in: .horizontal) {
-                    HStack { actions }
-                    VStack(alignment: .trailing, spacing: 7) { actions }
+                    HStack { cancelButton; withoutMemoryButton; sendButton }
+                    VStack(alignment: .leading, spacing: 7) {
+                        HStack { cancelButton; withoutMemoryButton }
+                        sendButton
+                    }
                 }
             }
             .padding(16)
             .accessibilityIdentifier("copilotMemory.panel")
         }
 
-        @ViewBuilder private var actions: some View {
+        private var cancelButton: some View {
             Button(L10n.text(manage ? "Done" : "Cancel")) { finish(.cancelled) }
                 .keyboardShortcut(.cancelAction)
+        }
+
+        @ViewBuilder private var withoutMemoryButton: some View {
             if !manage {
                 Button(L10n.text(materials.previousDraft == nil ? "Continue Without Memory" : "Skip Previous Draft and Memory")) {
                     finish(.withoutMemory)
                 }
                 .accessibilityIdentifier("copilotMemory.without")
+            }
+        }
+
+        @ViewBuilder private var sendButton: some View {
+            if !manage {
                 Button(L10n.text(materials.configuration == nil ? "Insert with Memory" :
                                      (session.pickedRecords.isEmpty ? "Send with Previous Draft" : "Send with Memory"))) {
                     confirm(includePrevious)
@@ -161,6 +172,7 @@ final class CopilotMemoryPanel: NSObject, NSWindowDelegate {
     #endif
 
     func show(_ materials: Materials, parent: NSWindow? = nil, manage: Bool = false,
+              preserveExternalFocus: Bool = false,
               store: LocalMemoryStore = .shared, completion: @escaping (Decision) -> Void) {
         cancel()
         self.completion = completion
@@ -172,11 +184,15 @@ final class CopilotMemoryPanel: NSObject, NSWindowDelegate {
                                         copilotIntent: manage ? nil : materials.task,
                                         privacyLock: { [weak self] in self?.cancel() })
         self.session = session
+        var style: NSWindow.StyleMask = [.titled, .closable, .resizable]
+        if preserveExternalFocus { style.insert(.nonactivatingPanel) }
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 590),
-                            styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+                            styleMask: style, backing: .buffered, defer: false)
         panel.title = L10n.text(manage ? "Manage Local Memory…" : "Use Local Memory")
         panel.identifier = NSUserInterfaceItemIdentifier("copilotMemory")
         panel.minSize = NSSize(width: 350, height: 510)
+        panel.level = .modalPanel
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.isReleasedWhenClosed = false
         panel.delegate = self
         let confirm: (Bool) -> Void = { [weak self, weak session] includePrevious in
@@ -211,7 +227,7 @@ final class CopilotMemoryPanel: NSObject, NSWindowDelegate {
         }
         #endif
         panel.center()
-        NSApp.activate(ignoringOtherApps: true)
+        if !preserveExternalFocus { NSApp.activate(ignoringOtherApps: true) }
         panel.makeKeyAndOrderFront(nil)
     }
 

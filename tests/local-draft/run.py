@@ -72,6 +72,8 @@ def run(output, fixture, shared_memory=False):
                 request = json.loads(body)
                 if shared_memory:
                     messages = request.get("messages", [])
+                    if response == "fail-second-template" and "Second slot" in messages[-1]["content"]:
+                        status = 404
                     selected = [item["content"].split("\n", 1)[1] for item in messages
                                 if isinstance(item.get("content"), str) and
                                 item["content"].startswith("Saved memory snippets (JSON)\n")]
@@ -82,6 +84,9 @@ def run(output, fixture, shared_memory=False):
                     stream_content = message["content"] if shared_memory else "Synthetic panel reply"
                     stream = {"choices": [{"delta": {"content": stream_content}, "finish_reason": "stop"}]}
                     payload = ("data: " + json.dumps(stream) + "\n\ndata: [DONE]\n\n").encode()
+                    if response == "partial-stream":
+                        stream["choices"][0]["finish_reason"] = "length"
+                        payload = ("data: " + json.dumps(stream) + "\n\n").encode()
                 try:
                     self.send_response(status)
                     self.send_header("Content-Type", "text/event-stream" if is_stream else "application/json")

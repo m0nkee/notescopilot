@@ -1236,6 +1236,7 @@ static func performGlobalSlash(_ cmd: SlashCommand, deleteCount: Int,
                                  isOperationValid: { engine.operationGeneration == generation }) { error in
             guard engine.operationGeneration == generation else { return }
             engine.lastError = error
+            SlashSuggestPanel.shared.showFailure(error, at: target.bounds)
         }
         #endif
         return
@@ -1274,6 +1275,14 @@ private static func runGlobalNotesAI(_ command: SlashCommand, instruction: Writi
         noteID: target.noteID, documentText: document, window: target.window)
     let context = NotesBridge.context(in: cleanTarget)?.text ?? ""
     let release = { NotesCommandExecution.shared.release(suppressUnchangedTarget: true, commandRange: range) }
+    let returnApplication = NSWorkspace.shared.frontmostApplication
+    let cancel = {
+        release()
+        if let returnApplication, returnApplication.bundleIdentifier == NotesBridge.notesBundleID,
+           NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() {
+            returnApplication.activate()
+        }
+    }
     let valid = {
         engine.operationGeneration == generation && buildSlashCommands().contains(where: { $0.id == command.id }) &&
         (try? config.get()) == (try? AIRequestConfiguration.current()) &&
@@ -1282,6 +1291,7 @@ private static func runGlobalNotesAI(_ command: SlashCommand, instruction: Writi
     let execute: (CopilotMemoryPermit?) -> Void = { permit in
         Task { @MainActor in
             do {
+                _ = try config.get()
                 guard valid() else { throw CopilotMemoryError.changed }
                 if let permit { _ = try await permit.prepare(for: config.get(), while: valid) }
                 notes.withNotesTargetActive(in: target, isOperationValid: valid) { error in
@@ -1329,12 +1339,12 @@ private static func runGlobalNotesAI(_ command: SlashCommand, instruction: Writi
                           snippetToSave: context)) { [picker] decision in
             _ = picker
             switch decision {
-            case .cancelled: release()
+            case .cancelled: cancel()
             case .withoutMemory: execute(nil)
             case .withMemory(let permit): execute(permit)
             }
         }
-    default: release()
+    default: cancel()
     }
 }
 #endif

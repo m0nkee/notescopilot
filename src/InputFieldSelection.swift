@@ -1148,6 +1148,18 @@ enum InputFieldBridge {
             && original.text.utf16.elementsEqual(current.text.utf16)
     }
 
+    static func readOnlySelectionSurvivesMemoryReview(_ original: InputFieldSelection) -> Bool {
+        guard !original.host.editable, !IsSecureEventInputEnabled(),
+              isInSourceContext(original, front: NSWorkspace.shared.frontmostApplication),
+              !AXText.isProtected(original.anchor.element) else { return false }
+        // A browser can stop exposing the selection after a panel takes the
+        // keyboard. Preserve the captured excerpt if the same source is still
+        // active. An observable change of editor or selection invalidates it.
+        guard let live = anchor(in: original.host.application) else { return true }
+        return CFEqual(live.element, original.anchor.element) && live.extent.identity == original.anchor.extent.identity &&
+            live.extent.text(in: live.element)?.utf16.elementsEqual(original.text.utf16) == true
+    }
+
     // Electron can leave its focused element empty while a nonactivating tool panel
     // owns the keyboard. The original editor still exposes its exact live selection.
     static func selectionSurvivesFocusHandoff(_ original: InputFieldSelection) -> Bool {

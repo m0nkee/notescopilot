@@ -622,7 +622,9 @@ final class ChatEngine: ObservableObject {
         let resultTarget: InstructionInsertionTarget?
         let review: Bool
         let isolatedNotesCommand: Bool
-        let profileIdentity: String
+        let configuration: AIRequestConfiguration
+        let sourceIsCurrent: (() -> Bool)?
+        let priorDraftForReview: String?
     }
     private var lastRequest: LastRequest?
     private var task: Task<Void, Never>?
@@ -735,7 +737,7 @@ final class ChatEngine: ObservableObject {
         if wasBusy {
             responseState = .stopped
             canRetry = lastRequest != nil
-            canContinue = lastRequest != nil && !output.isEmpty && !outputMayContainMemory
+            canContinue = lastRequest != nil && !output.isEmpty
         }
         // Preserve an interrupted response for the next launch, just as
         // completed responses are preserved.
@@ -818,7 +820,7 @@ final class ChatEngine: ObservableObject {
 
     private func persistSession() {
         guard notesCommandContextCount == nil else { return }
-        guard continuous, !history.isEmpty || (!outputMayContainMemory && !output.isEmpty) else {
+        guard continuous, !outputMayContainMemory, !history.isEmpty || !output.isEmpty else {
             ChatSessionStore.clear()
             return
         }
@@ -828,8 +830,8 @@ final class ChatEngine: ObservableObject {
                       let content = message["content"] as? String else { return nil }
                 return ChatMessageRecord(role: role, content: content)
             },
-            output: outputMayContainMemory ? "" : output,
-            submittedPrompt: outputMayContainMemory ? "" : submittedPrompt,
+            output: output,
+            submittedPrompt: submittedPrompt,
             noteContext: noteContext,
             contextSource: contextSource,
             profileIdentity: sessionProfileIdentity ?? "",
@@ -926,27 +928,40 @@ final class ChatEngine: ObservableObject {
                 retainedImages(from: previous).count, previous.isolatedNotesCommand ? 0 : outgoingHistoryCount)
     }
 
+    var recoveryPreviousDraft: String? { lastRequest?.priorDraftForReview }
+
     private func retainedImages(from previous: LastRequest) -> [ImageAttachment] {
         let activeIDs = Set(images.map(\.id))
         return previous.images.filter { activeIDs.contains($0.id) }
     }
 
-    func retryLastRequest() { restoreLastRequest(continuing: false) }
-    func continueLastResponse() { restoreLastRequest(continuing: true) }
+    func retryLastRequest(memory: CopilotMemoryPermit? = nil) { restoreLastRequest(continuing: false, memory: memory) }
+    func continueLastResponse(memory: CopilotMemoryPermit? = nil) { restoreLastRequest(continuing: true, memory: memory) }
 
-    private func restoreLastRequest(continuing: Bool) {
-        guard !busy, let previous = lastRequest else { return }
-        guard !continuing || !outputMayContainMemory else { return }
+    func canReviewRecovery() -> Bool {
+        guard !busy, let previous = lastRequest else { return false }
         do {
-            guard try AIRequestConfiguration.current().profileIdentity == previous.profileIdentity else {
-                lastError = L10n.text("The model profile has changed. Generate again with the current profile."); return
+            guard try AIRequestConfiguration.current() == previous.configuration else {
+                lastError = L10n.text("The model profile has changed. Generate again with the current profile.")
+                return false
             }
-        } catch { lastError = error.localizedDescription; return }
+        } catch { lastError = error.localizedDescription; return false }
+        guard previous.sourceIsCurrent?() != false else {
+            lastError = L10n.text("The original note changed. Return to it or run the command again.")
+            return false
+        }
+        return true
+    }
+
+    private func restoreLastRequest(continuing: Bool, memory: CopilotMemoryPermit?) {
+        guard canReviewRecovery(), let previous = lastRequest else { return }
+        guard !continuing || !outputMayContainMemory || memory?.previousDraft == output else { return }
         let prefix = continuing ? output : ""
         if previous.isolatedNotesCommand {
             start(prompt: previous.prompt, writebackTarget: previous.target,
                   resultTarget: previous.resultTarget, continuationPrefix: prefix,
-                  notesCommandContext: previous.context)
+                  notesCommandContext: previous.context, memory: memory,
+                  isSourceCurrent: previous.sourceIsCurrent)
             return
         }
         noteContext = previous.context
@@ -956,7 +971,7 @@ final class ChatEngine: ObservableObject {
         autoInsertNext = previous.review
         start(prompt: previous.prompt, writebackTarget: previous.target,
               resultTarget: previous.resultTarget, continuationPrefix: prefix,
-              attachedImages: retryImages, updateTaskField: false)
+              attachedImages: retryImages, updateTaskField: false, memory: memory)
     }
 
     /// 组装 messages（独立出来便于测试）：system + 历史 + 多模态 user
@@ -989,7 +1004,7 @@ final class ChatEngine: ObservableObject {
     /// input, attachments and conversation history belong to the panel's next turn.
     func runNotesCommand(_ instruction: WritingInstruction, target: NotesBridge.SelectionSnapshot,
                          resultTarget: InstructionInsertionTarget? = nil, memory: CopilotMemoryPermit? = nil,
-                         commandContext: String? = nil, isSourceCurrent: @escaping () -> Bool = { true }) {
+                         commandContext: String? = nil, isSourceCurrent: (() -> Bool)? = nil) {
         let context = commandContext ?? NotesBridge.context(in: target)?.text ?? ""
         start(prompt: instruction.prompt(for: context), writebackTarget: target,
               resultTarget: resultTarget, continuationPrefix: "", notesCommandContext: context,
@@ -1000,9 +1015,13 @@ final class ChatEngine: ObservableObject {
                        resultTarget: InstructionInsertionTarget?, continuationPrefix: String,
                        attachedImages: [ImageAttachment]? = nil, notesCommandContext: String? = nil,
                        updateTaskField: Bool = true, memory: CopilotMemoryPermit? = nil,
-                       isSourceCurrent: @escaping () -> Bool = { true }) {
+                       isSourceCurrent: (() -> Bool)? = nil) {
         let prompt = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return }
+        guard isSourceCurrent?() != false else {
+            lastError = L10n.text("The original note changed. Return to it or run the command again.")
+            return
+        }
         let isNotesCommand = notesCommandContext != nil
         if !isNotesCommand && updateTaskField { submittedPrompt = prompt }
         let reviewOnCompletion = isNotesCommand || autoInsertNext
@@ -1055,7 +1074,8 @@ final class ChatEngine: ObservableObject {
         lastRequest = LastRequest(prompt: prompt, context: isNotesCommand ? context : noteContext,
             source: isNotesCommand ? "" : contextSource, noteID: isNotesCommand ? nil : contextNoteID,
             images: images, target: writebackTarget, resultTarget: resultTarget, review: reviewOnCompletion,
-            isolatedNotesCommand: isNotesCommand, profileIdentity: configuration.profileIdentity)
+            isolatedNotesCommand: isNotesCommand, configuration: configuration, sourceIsCurrent: isSourceCurrent,
+            priorDraftForReview: memory?.previousDraft)
         let requestHistory = isNotesCommand || priorWasPrivate ? [] : history
         let requestContinuous = !isNotesCommand && continuous
         let requestID = UUID()
@@ -1067,12 +1087,21 @@ final class ChatEngine: ObservableObject {
             var promptEstimate = 0
             do {
                 let snippets = try await memory?.prepare(for: configuration) {
-                    self.currentRequestID == requestID && isSourceCurrent() &&
+                    self.currentRequestID == requestID && isSourceCurrent?() != false &&
                     (isNotesCommand || (self.noteContext == originalContext && self.contextSource == originalSource &&
                                         self.continuous == originalContinuous && self.images.map(\.id) == originalImageIDs))
                 } ?? []
+                guard isSourceCurrent?() != false else {
+                    throw APIError(status: -1, message: L10n.text("The original note changed. Return to it or run the command again."))
+                }
+                if memory != nil {
+                    self.history = []
+                    ChatSessionStore.clear()
+                }
                 var references = sentHistory
-                if let draft = memory?.previousDraft { references.append(["role": "assistant", "content": draft]) }
+                if let draft = memory?.previousDraft, draft != continuationPrefix {
+                    references.append(["role": "assistant", "content": draft])
+                }
                 var system = configuration.systemPrompt
                 if !snippets.isEmpty {
                     system += CopilotMemoryTransport.guidance
@@ -1091,7 +1120,10 @@ final class ChatEngine: ObservableObject {
                 } else {
                     try await self.streamWithCompatibility(configuration: configuration, messages: messages,
                                                         includeUsage: true, requestID: requestID,
-                                                        continuationPrefix: continuationPrefix, result: &result)
+                                                        continuationPrefix: continuationPrefix, result: &result,
+                                                        isSourceCurrent: isSourceCurrent.map { validate in
+                                                            { validate() && (try? AIRequestConfiguration.current()) == configuration }
+                                                        })
                 }
                 completed = true
             } catch {
@@ -1108,7 +1140,7 @@ final class ChatEngine: ObservableObject {
             self.output = result.output
             self.responseState = completed ? .completed : (result.output.isEmpty ? .failed : .incomplete)
             self.canRetry = !completed
-            self.canContinue = !completed && !result.output.isEmpty && memory == nil
+            self.canContinue = !completed && !result.output.isEmpty
             if result.sawContent {
                 self.promptTokens = result.promptTokens == 0 ? promptEstimate : result.promptTokens
                 self.completionTokens = result.completionTokens == 0 ? TokenMath.estimate(String(result.output.dropFirst(continuationPrefix.count))) : result.completionTokens
@@ -1146,7 +1178,11 @@ final class ChatEngine: ObservableObject {
     /// 兼容不支持 stream_options 或自定义 temperature 的服务商；每种兼容问题最多重试一次。
     private func streamWithCompatibility(configuration: AIRequestConfiguration, messages: [[String: Any]],
                                           includeUsage: Bool, requestID: UUID, continuationPrefix: String,
-                                          result: inout StreamResult) async throws {
+                                          result: inout StreamResult, isSourceCurrent: (() -> Bool)?) async throws {
+        guard currentRequestID == requestID, !Task.isCancelled else { throw CancellationError() }
+        guard isSourceCurrent?() != false else {
+            throw APIError(status: -1, message: L10n.text("The original note changed. Return to it or run the command again."))
+        }
         do {
             try await stream(configuration: configuration, messages: messages, includeUsage: includeUsage,
                              requestID: requestID, result: &result)
@@ -1155,14 +1191,16 @@ final class ChatEngine: ObservableObject {
             result = StreamResult(output: continuationPrefix)
             try await streamWithCompatibility(configuration: configuration, messages: messages,
                                               includeUsage: false, requestID: requestID,
-                                              continuationPrefix: continuationPrefix, result: &result)
+                                              continuationPrefix: continuationPrefix, result: &result,
+                                              isSourceCurrent: isSourceCurrent)
         } catch let error as APIError
             where error.status == 400 && configuration.temperature != nil
                 && AIRequestConfiguration.isTemperatureUnsupportedError(error.message) {
             result = StreamResult(output: continuationPrefix)
             try await streamWithCompatibility(configuration: configuration.omittingTemperature(), messages: messages,
                                               includeUsage: includeUsage, requestID: requestID,
-                                              continuationPrefix: continuationPrefix, result: &result)
+                                              continuationPrefix: continuationPrefix, result: &result,
+                                              isSourceCurrent: isSourceCurrent)
         }
     }
 

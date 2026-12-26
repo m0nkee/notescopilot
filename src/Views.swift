@@ -513,6 +513,59 @@ struct PanelView: View {
         }
     }
 
+    private func recover(continuing: Bool) {
+        guard engine.canReviewRecovery() else { return }
+        let isPrivateContinuation = continuing && engine.outputMayContainMemory
+        let shouldReview = reviewMemoryOnNextAction || engine.outputMayContainMemory
+        reviewMemoryOnNextAction = false
+        guard shouldReview else {
+            if continuing { engine.continueLastResponse() } else { engine.retryLastRequest() }
+            return
+        }
+        guard let materials = engine.recoveryMaterials, let configuration = try? AIRequestConfiguration.current() else {
+            engine.lastError = L10n.text("No model configured")
+            return
+        }
+        let generation = engine.operationGeneration
+        let output = engine.output
+        let images = engine.images.map(\.id)
+        let continuous = engine.continuous
+        let history = engine.outgoingHistory
+        var details = materials.historyCount == 0 ? [] :
+            history.map { ($0.role == "assistant" ? "AI response" : "My task", $0.content) }
+        if materials.imageCount > 0 {
+            details.insert(("Attach Image", L10n.format("Images: %lld", materials.imageCount)), at: 0)
+        }
+        if continuing && !isPrivateContinuation { details.append(("Previous draft", output)) }
+        let panel = CopilotMemoryPanel()
+        copilotMemoryPanel?.cancel()
+        copilotMemoryPanel = panel
+        panel.show(.init(task: materials.prompt, source: materials.context, details: details,
+                         configuration: configuration,
+                         previousDraft: isPrivateContinuation ? output : engine.recoveryPreviousDraft)) { decision in
+            copilotMemoryPanel = nil
+            if case .cancelled = decision { return }
+            guard engine.operationGeneration == generation, !engine.busy, engine.output == output,
+                  engine.images.map(\.id) == images, engine.continuous == continuous, engine.outgoingHistory == history,
+                  (try? AIRequestConfiguration.current()) == configuration else {
+                engine.lastError = CopilotMemoryError.changed.localizedDescription
+                return
+            }
+            switch decision {
+            case .withMemory(let permit):
+                if continuing && (!isPrivateContinuation || permit.previousDraft != nil) {
+                    engine.continueLastResponse(memory: permit)
+                } else {
+                    engine.retryLastRequest(memory: permit)
+                }
+            case .withoutMemory:
+                if continuing && !isPrivateContinuation { engine.continueLastResponse() }
+                else { engine.retryLastRequest() }
+            case .cancelled: break
+            }
+        }
+    }
+
     private func refreshContext() {
         let target = NotesBridge.shared.readNotesSnapshot()
         let context = target.flatMap { NotesBridge.context(in: $0) }
@@ -887,8 +940,8 @@ struct PanelView: View {
                     }.font(.caption)
                 }
                 HStack {
-                    if engine.canRetry { Button(L10n.text("Regenerate")) { engine.retryLastRequest() } }
-                    if engine.canContinue { Button(L10n.text("Continue Generating")) { engine.continueLastResponse() } }
+                    if engine.canRetry { Button(L10n.text("Regenerate")) { recover(continuing: false) } }
+                    if engine.canContinue { Button(L10n.text("Continue Generating")) { recover(continuing: true) } }
                 }.controlSize(.small)
             }
         }.frame(maxHeight: .infinity)

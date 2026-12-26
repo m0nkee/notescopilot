@@ -34,6 +34,8 @@ A native writing tool for Apple Notes and other Mac apps. Connect your own cloud
 
 ### Skills & Memory (2.19)
 
+The 2.22.0 release candidate shares one encrypted snippet library across Writing Tools, follow-ups, the AI panel, Notes slash commands, templates, Services and configured browser fields. Choose **Use Memory on Next Action** in the current workflow or **Use Local Memory…** in a Notes command confirmation. Each request starts with zero snippets selected. Pick up to two and check the materials and model before sending. Replies that use memory remain available in the current conversation. To continue from one, review and explicitly attach the previous draft. [Usage guide](docs/USAGE.md#copilot-共用本机记忆)
+
 Select text, open Writing Tools, and click `+` beside the instruction field. Choose Draft a Reply, an enabled plain-text custom command, or enter your own instructions. Use **Settings → General & Diagnostics → Manage Local Memory** to save, search, edit, copy or delete encrypted snippets. Each draft starts with zero snippets selected. Choose up to two and expand **Materials** to verify what the request will include.
 
 Choose an installed offline model in Ollama (11434) or LM Studio (1234) without an API key. Choose **Generate Locally** to generate once, then review, edit or copy the draft. Memory management and copying work when the service is unavailable. Ordinary writing continues to use its existing model settings.

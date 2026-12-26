@@ -448,8 +448,9 @@ final class NotesBridge {
         return rendered.string
     }
 
-    private func selectedNotesRange() -> (AXUIElement, CFRange)? {
-        guard !IsSecureEventInputEnabled(), let focused = focusedNotesTextElement(), !AXText.isProtected(focused),
+    private func selectedNotesRange(allowInactiveNotes: Bool = false) -> (AXUIElement, CFRange)? {
+        guard !IsSecureEventInputEnabled(),
+              let focused = focusedNotesTextElement(allowInactiveNotes: allowInactiveNotes), !AXText.isProtected(focused),
               AXText.attribute(focused, kAXRoleAttribute) as? String == kAXTextAreaRole,
               let range = AXText.range(of: focused), range.location >= 0, range.length > 0 else { return nil }
         return (focused, range)
@@ -460,8 +461,8 @@ final class NotesBridge {
         return TextSelectionAnchor(element: element, range: range, bounds: nil).signature
     }
 
-    func selectionAnchor() -> TextSelectionAnchor? {
-        guard let (element, range) = selectedNotesRange() else { return nil }
+    func selectionAnchor(allowInactiveNotes: Bool = false) -> TextSelectionAnchor? {
+        guard let (element, range) = selectedNotesRange(allowInactiveNotes: allowInactiveNotes) else { return nil }
         return TextSelectionAnchor(element: element, range: range, bounds: AXText.bounds(element, range))
     }
 

@@ -354,8 +354,13 @@ final class SelectionAIRequest {
     private var answeredPrompt: Prompt?
     private var answeredConfiguration: AIRequestConfiguration?
     private(set) var resultMayContainMemory = false
+    private(set) var lastRunWasPrivate = false
     private(set) var regenerationDraft: String?
     var regenerationInstruction: String? { submittedPrompt?.instruction }
+    var regenerationHistory: [ChatMessageRecord] {
+        complete != nil || answeredConfiguration == (try? AIRequestConfiguration.current())
+            ? (submittedPrompt?.history ?? []) : []
+    }
     private var requestID: UUID?
     private var writeOperationID: UUID?
     private(set) var selection: WritingSelection?
@@ -392,6 +397,7 @@ final class SelectionAIRequest {
         answeredPrompt = nil
         answeredConfiguration = nil
         resultMayContainMemory = false
+        lastRunWasPrivate = false
         regenerationDraft = nil
         earlierTurns = []
         answeredTurn = nil
@@ -452,6 +458,7 @@ final class SelectionAIRequest {
     private func submit(_ prompt: Prompt, display: DisplaySubmission, memory: CopilotMemoryPermit?,
                         isCurrent: @escaping () -> Bool, reference: @escaping () throws -> ExplainReference) {
         guard let selection else { return }
+        lastRunWasPrivate = memory != nil
         submittedPrompt = prompt
         pendingQuestion = display == .followUp ? prompt.instruction : nil
         writeOperationID = nil
@@ -1387,10 +1394,12 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         switch request.selection {
         case .notes(let target): return notes.readNotesSnapshot().map(target.matches) == true
         case .input(let target):
-            return InputFieldBridge.isCurrent(target) || InputFieldBridge.selectionSurvivesFocusHandoff(target)
+            if InputFieldBridge.isCurrent(target) || InputFieldBridge.selectionSurvivesFocusHandoff(target) { return true }
+            return InputFieldBridge.readOnlySelectionSurvivesMemoryReview(target)
         case .readOnlyNotes(let text):
-            guard let anchor else { return false }
-            return anchor.extent.text(in: anchor.element)?.utf16.elementsEqual(text.utf16) == true
+            guard let anchor, let live = notes.selectionAnchor(allowInactiveNotes: true),
+                  CFEqual(anchor.element, live.element), anchor.extent.identity == live.extent.identity else { return false }
+            return live.extent.text(in: live.element)?.utf16.elementsEqual(text.utf16) == true
         case .instruction:
             return insertionTarget.map { $0.isCurrentForReview(panelIsKey: panelIsKey) } ?? true
         case .service, .chrome: return true
@@ -1399,7 +1408,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     private func chooseMemory(instruction: String, reference: ExplainReference, previousDraft: String?,
-                              includeHistory: Bool,
+                              history: [ChatMessageRecord],
                               perform: @escaping (CopilotMemoryPermit?, @escaping () -> Bool) -> Void) {
         guard let configuration = try? AIRequestConfiguration.current() else {
             status = L10n.text("No model configured")
@@ -1419,13 +1428,12 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
                 && (try? AIRequestConfiguration.current()) == configuration
         }
         var details = reference.fields.sorted { $0.key < $1.key }.map { ($0.key, $0.value) }
-        if includeHistory {
-            details += request.historyForFollowUp().map { ($0.role, $0.content) }
-        }
+        details += history.map { ($0.role == "assistant" ? "AI response" : "My task", $0.content) }
         reviewingCopilotMemory = true
         copilotMemory.show(.init(task: instruction, source: original, details: details,
                                  configuration: configuration, snippetToSave: original,
-                                 previousDraft: previousDraft), parent: panel) { [weak self] decision in
+                                 previousDraft: previousDraft), parent: panel,
+                           preserveExternalFocus: isInputSession || instructionSource != nil) { [weak self] decision in
             guard let self else { return }
             self.reviewingCopilotMemory = false
             if case .cancelled = decision { return }
@@ -1447,7 +1455,8 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         let text = result.isEmpty ? original : result
         reviewingCopilotMemory = true
         copilotMemory.show(.init(task: "", source: "", configuration: nil,
-                                 snippetToSave: text.isEmpty ? nil : text), parent: panel, manage: true) { [weak self] _ in
+                                 snippetToSave: text.isEmpty ? nil : text), parent: panel, manage: true,
+                           preserveExternalFocus: isInputSession || instructionSource != nil) { [weak self] _ in
             self?.reviewingCopilotMemory = false
         }
     }
@@ -1458,7 +1467,8 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         if shouldReview {
             let reference = action.titleKey == "Explain" && !isStandaloneSession ? explainPreview : .init()
             chooseMemory(instruction: instruction, reference: reference,
-                         previousDraft: followUp && request.resultMayContainMemory ? result : nil, includeHistory: followUp) {
+                         previousDraft: followUp && request.resultMayContainMemory ? result : nil,
+                         history: followUp ? request.historyForFollowUp() : []) {
                 [weak self] permit, valid in
                 self?.send(action, instruction: instruction, followUp: followUp, memory: permit, isCurrent: valid)
             }
@@ -1700,11 +1710,12 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
             return
         }
         let previous = request.regenerationDraft
-        let shouldReview = reviewMemoryOnNextAction || previous != nil
+        let shouldReview = reviewMemoryOnNextAction || request.lastRunWasPrivate || request.resultMayContainMemory
         reviewMemoryOnNextAction = false
         if shouldReview {
             chooseMemory(instruction: request.regenerationInstruction ?? generation.action.instruction.prompt(for: original),
-                         reference: reference, previousDraft: previous, includeHistory: false) { [weak self] permit, valid in
+                         reference: reference, previousDraft: previous, history: request.regenerationHistory) {
+                [weak self] permit, valid in
                 self?.sendRegeneration(generation, memory: permit, isCurrent: valid)
             }
         } else {
