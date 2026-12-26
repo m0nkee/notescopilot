@@ -203,6 +203,25 @@ enum SlashAcceptance {
             try require(panelChoices.count == 3 && exact.content == "unique-exact-template" && bodies().count == beforeExact,
                         "the main panel dispatched an AI prefix instead of the exact template")
         } else { throw Failure("main panel did not default to the unique exact template") }
+
+        show("/DAILY")
+        type("/DAILY")
+        TemplateStore.updateNotesTemplates([.init(name: "daily", content: "exact-rescan-marker", sourceNotesID: "daily-scan")])
+        show("/DAILY")
+        try await key(36)
+        editor.doCommand(by: enter)
+        try require(note.hasSuffix("/DAILY") && accepted.count == 5 && panelChoices.count == 3,
+                    "refreshing the sole exact choice did not invalidate its old selection")
+        try await key(126)
+        try await key(36)
+        editor.doCommand(by: #selector(NSResponder.moveDown(_:)))
+        editor.doCommand(by: enter)
+        try await Task.sleep(for: .milliseconds(30))
+        if case .insertTemplate(let refreshed) = panelChoices.last?.action {
+            try require(panelChoices.count == 4 && refreshed.content == "exact-rescan-marker" &&
+                        note.hasSuffix("exact-rescan-marker") && bodies().count == beforeExact,
+                        "new keyboard selections did not use the refreshed exact template")
+        } else { throw Failure("the refreshed explicit selection dispatched a non-template") }
         print("SLASH: native Notes table keyboard and mouse, full-catalogue collisions, stale input, scan, main-panel editor and isolated requests passed")
     }
 }
