@@ -390,7 +390,6 @@ struct SelectionToolsView: View {
                     Button(L10n.text("Back"), action: model.cancelFollowUp)
                 }
             }
-            if model.phase == .review || model.isComposingFollowUp { memoryControls }
         }
     }
 
@@ -442,6 +441,18 @@ struct SelectionToolsView: View {
                 Text(L10n.format(model.original.count == 1 ? "%@ · %lld character" : "%@ · %lld characters",
                                  source, Int64(model.original.count))).lineLimit(1)
                     .font(.caption).foregroundStyle(.secondary)
+            }
+            if model.localDraft == nil && (model.phase == .review || model.isComposingFollowUp) {
+                Menu {
+                    memoryToggle
+                    manageMemoryButton
+                } label: {
+                    Image(systemName: model.reviewMemoryOnNextAction ? "bookmark.fill" : "bookmark")
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .accessibilityLabel(L10n.text("Local Memory"))
+                .help(L10n.text("Use Memory on Next Action"))
             }
             Button(action: model.dismiss) {
                 Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
@@ -506,7 +517,7 @@ struct SelectionToolsView: View {
                 }
                 .fixedSize()
             }
-            memoryControls
+            if !model.isComposingFollowUp { memoryControls }
             feedback
             if !model.isStandaloneSession {
                 Text(L10n.text("Choose by letter · Return to run · Esc to go back"))

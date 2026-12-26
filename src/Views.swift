@@ -1046,10 +1046,11 @@ struct PanelView: View {
             let source = engine.contextSource
             TemplateRunner.runInNotes(tpl, selection: context, target: target,
                                       isOperationValid: { engine.operationGeneration == generation },
-                                      isSelectionCurrent: { engine.noteContext == context && engine.contextSource == source }) { msg in
+                                      isSelectionCurrent: { engine.noteContext == context && engine.contextSource == source },
+                                      onError: { msg in
                 guard engine.operationGeneration == generation else { return }
                 engine.lastError = msg
-            }
+            })
         }
     }
 }

@@ -1233,11 +1233,11 @@ static func performGlobalSlash(_ cmd: SlashCommand, deleteCount: Int,
             noteID: target.noteID, documentText: contextDocument, window: target.window)
         let context = NotesBridge.context(in: contextTarget)?.text ?? ""
         TemplateRunner.runInNotes(template, selection: context, bridge: notes, target: target, replacementRange: range,
-                                 isOperationValid: { engine.operationGeneration == generation }) { error in
+                                 isOperationValid: { engine.operationGeneration == generation }, onError: { error in
             guard engine.operationGeneration == generation else { return }
             engine.lastError = error
             SlashSuggestPanel.shared.showFailure(error, at: target.bounds)
-        }
+        })
         #endif
         return
     }

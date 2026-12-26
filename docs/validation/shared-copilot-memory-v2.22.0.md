@@ -28,12 +28,15 @@ python3 tests/local-draft/run.py build/shared-memory/rc-acceptance --shared-memo
 python3 tests/local-draft/run.py build/shared-memory/previous-local-draft
 tests/local-draft/check-sqlite.sh
 scripts/run-tests.sh chat-tests selai-tests template-runner-tests writeback-tests product-tests update-tests
+scripts/check-follow-up.sh build/shared-memory/follow-up
 NC_CODESIGN_IDENTITY=- NC_BUILD_OUTPUT=build/shared-memory/NotesCopilot.app ./build.sh
 if rg --files --hidden --no-ignore build/shared-memory/NotesCopilot.app -g '*.mlmodel*' -g '*proofread*'; then exit 1; fi
 codesign --verify --deep --strict build/shared-memory/NotesCopilot.app
 ```
 
 第一条会生成 `synthetic-requests.jsonl` 和代表性原生界面截图。截图中的模型、文本和远端地址均为测试值。截图使用 AppKit 离屏渲染，并检查了窄窗操作区和中英文界面。
+
+本轮共享记忆夹具捕获 24 条合成回环请求，重定向目标收到零请求。既有原生追问夹具在沙箱内通过 60 项，覆盖滚轮、F、手改稿、停止、重开、输出写回和 Safari 320×180 点结果视口。结果页与 F 的记忆操作放在标题栏书签菜单内，以保留正文高度。
 
 - [350 点窄窗、推荐理由、两条实际短句](shared-copilot-memory-v2.22.0/01-selection.png)
 - [F 显式附上上一稿](shared-copilot-memory-v2.22.0/02-follow-up.png)
