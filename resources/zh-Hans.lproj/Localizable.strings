@@ -251,6 +251,13 @@
 "Fix Spelling and Grammar" = "修拼写";
 "Folders" = "文件夹";
 "Follow Output" = "跟随输出";
+"Back to Latest" = "回到最新";
+"Initial Answer" = "初次回答";
+"Latest Answer" = "最新回答";
+"Answer" = "回答";
+"Your Question" = "你的提问";
+"Edited Draft Before Regeneration" = "重新生成前的手改稿";
+"Back" = "返回";
 "Follow System" = "跟随系统";
 "For example, type https://www.apple.com and press Space to create a link labeled Apple. If the page requires sign-in or the title cannot be fetched, the URL remains the link text. Each URL triggers at most once every 30 seconds." = "例：键入 https://www.apple.com 后敲空格，自动变成「Apple」蓝字标题超链。登录页/抓取失败时回退为「URL 本身做链接文字」，仍是可点超链。30 秒内同一 URL 不重复触发。";
 "Format" = "正文格式";

@@ -27,11 +27,15 @@ SOURCES=()
 for source in src/*.swift; do
   if [ "$source" != src/main.swift ]; then SOURCES+=("$source"); fi
 done
-swiftc -O -parse-as-library -D NC_APP -D NC_APP_TEST -sdk "$SDK" \
+OPTIMIZATION=(-O)
+if [ -n "${NC_TEST_FOLLOW_UP:-}" ] || [ "${NC_TEST_RESULT_PREVIEW_ONLY:-0}" = 1 ]; then
+  OPTIMIZATION=(-Onone -whole-module-optimization)
+fi
+swiftc "${OPTIMIZATION[@]}" -parse-as-library -D NC_APP -D NC_APP_TEST -sdk "$SDK" \
   -target arm64-apple-macos13 -module-cache-path "$MODULE_CACHE" \
   -o "$APP/Contents/MacOS/NotesCopilotLaunchTests" \
   "$OUT/AppDelegate.swift" "${SOURCES[@]}" tests/launch-tests/main.swift tests/launch-tests/InputFieldChecks.swift \
-  tests/launch-tests/ResultPreviewChecks.swift tests/launch-tests/ToolResizeChecks.swift
+  tests/launch-tests/ResultPreviewChecks.swift tests/launch-tests/ToolResizeChecks.swift tests/launch-tests/FollowUpChecks.swift
 if [ "${NC_TEST_INPUT_FIELDS:-0}" = 1 ]; then
   HOST="$OUT/SelectionInputHost.app"
   mkdir -p "$HOST/Contents/MacOS"

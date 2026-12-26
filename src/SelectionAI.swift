@@ -327,6 +327,27 @@ final class SelectionAIRequest {
         let wrapsContext: Bool
     }
 
+    private enum DisplaySubmission { case newTool, followUp, regeneration }
+    private var earlierTurns: [ConversationTurn] = []
+    private var answeredTurn: ConversationTurn?
+    private var pendingQuestion: String?
+    private(set) var displaySession = UUID()
+
+    private var reviewedTurn: ConversationTurn? {
+        guard var turn = answeredTurn else { return nil }
+        turn.answer = resultText
+        return turn
+    }
+
+    var displayEarlierTurns: [ConversationTurn] {
+        guard busy, pendingQuestion != nil, let reviewedTurn else { return earlierTurns }
+        return earlierTurns + [reviewedTurn]
+    }
+
+    var displayQuestion: String? { busy && pendingQuestion != nil ? pendingQuestion : answeredTurn?.question }
+    var displayAnswer: String { busy && pendingQuestion != nil ? "" : resultText }
+    var displayEditedDrafts: [String] { busy && pendingQuestion != nil ? [] : answeredTurn?.editedDrafts ?? [] }
+
     typealias ReferenceCompletion = (String, String, [ChatMessageRecord], ExplainReference) async throws -> String
     private let complete: ReferenceCompletion?
     private var submittedPrompt: Prompt?
@@ -365,6 +386,10 @@ final class SelectionAIRequest {
         selection = nil
         submittedPrompt = nil
         answeredPrompt = nil
+        earlierTurns = []
+        answeredTurn = nil
+        pendingQuestion = nil
+        displaySession = UUID()
         resultText = ""
         generatedText = ""
         sentReference = .init()
@@ -393,7 +418,7 @@ final class SelectionAIRequest {
         let user = AIService.selectionUserMessage(instruction: instruction,
                                                   context: wrapsContext ? (selection?.text ?? "") : "")
         submit(Prompt(instruction: instruction, history: history, user: user, wrapsContext: wrapsContext),
-               reference: reference)
+               display: followUp ? .followUp : .newTool, reference: reference)
     }
 
     func restoreAnsweredSubmission() {
@@ -402,12 +427,15 @@ final class SelectionAIRequest {
     }
 
     func regenerate(reference: @escaping () throws -> ExplainReference = { .init() }) {
-        if let submittedPrompt { submit(submittedPrompt, reference: reference) }
+        if let submittedPrompt {
+            submit(submittedPrompt, display: answeredPrompt == nil ? .newTool : .regeneration, reference: reference)
+        }
     }
 
-    private func submit(_ prompt: Prompt, reference: @escaping () throws -> ExplainReference) {
+    private func submit(_ prompt: Prompt, display: DisplaySubmission, reference: @escaping () throws -> ExplainReference) {
         guard let selection else { return }
         submittedPrompt = prompt
+        pendingQuestion = display == .followUp ? prompt.instruction : nil
         writeOperationID = nil
         requestID = nil
         task?.cancel()
@@ -446,6 +474,21 @@ final class SelectionAIRequest {
                 guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     throw APIError(status: -2, message: L10n.text("The model returned no text. Try again."))
                 }
+                switch display {
+                case .newTool:
+                    self.earlierTurns = []
+                    self.answeredTurn = ConversationTurn(question: nil, answer: text)
+                    self.displaySession = UUID()
+                case .followUp:
+                    if let previous = self.reviewedTurn { self.earlierTurns.append(previous) }
+                    self.answeredTurn = ConversationTurn(question: prompt.instruction, answer: text)
+                case .regeneration:
+                    if self.resultEdited, !self.resultText.isEmpty, self.resultText != text,
+                       self.answeredTurn?.editedDrafts.last != self.resultText {
+                        self.answeredTurn?.editedDrafts.append(self.resultText)
+                    }
+                }
+                self.pendingQuestion = nil
                 self.answeredPrompt = prompt
                 self.sentReference = fields
                 self.resultText = text
@@ -508,6 +551,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     static let shared = SelectionAIPanel()
     private let notes: NotesBridge
     private let request: SelectionAIRequest
+    let conversationScroll = ConversationScrollState()
     private let formatTitles: () -> [String]
     private let defaults: UserDefaults
     private var panel: SelectionKeyPanel?
@@ -527,6 +571,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     func localDraftKeyForTests(_ event: NSEvent) -> Bool { handleLocalDraftKey(event) }
     #endif
     private var userSize: NSSize?
+    private var keepingConversationFrame = false
     private var userMoved = false
     private var anchor: TextSelectionAnchor?
     private(set) var launcherExcerpt: InputFieldSelection?
@@ -698,6 +743,11 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
     var original: String { request.selection?.text ?? "" }
     var result: String { request.resultText }
+    var displayEarlierTurns: [ConversationTurn] { request.displayEarlierTurns }
+    var displayQuestion: String? { request.displayQuestion }
+    var displayAnswer: String { request.displayAnswer }
+    var displayEditedDrafts: [String] { request.displayEditedDrafts }
+    var displaySession: UUID { request.displaySession }
     var resultEdited: Bool { request.resultEdited }
     var reviewModes: [ReviewMode] {
         guard phase == .review, isDetachedBrowserReview || !result.isEmpty || resultEdited else { return [] }
@@ -937,6 +987,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         returnedFromLocalDraft = false
         chromeTarget = nil
         userSize = nil
+        keepingConversationFrame = false
         userMoved = false
         if let hostInputMonitor { NSEvent.removeMonitor(hostInputMonitor) }
         hostInputMonitor = nil
@@ -1728,6 +1779,10 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     private func present(_ phase: Phase, focus: Bool = false) {
+        let keepFrame = (phase == .working && hasPreviousDraft) || (phase == .menu && isComposingFollowUp)
+        let preserveConversationFrame = keepFrame ||
+            (keepingConversationFrame && (self.phase == .working || phase == .review))
+        keepingConversationFrame = keepFrame
         if phase != .launcher { launcherExcerpt = nil }
         self.phase = phase
         let window: SelectionKeyPanel
@@ -1752,7 +1807,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         }
 
         window.localDraftKey = localDraft == nil ? nil : { [weak self] event in self?.handleLocalDraftKey(event) == true }
-        layout(window)
+        layout(window, preserveConversationFrame: preserveConversationFrame)
         window.title = SelectionLauncherButton.displayName
         window.acceptsKeyboard = phase != .launcher
         if (phase == .review && reviewMode == .edit) || phase == .menu || phase == .working {
@@ -1792,7 +1847,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         }
     }
 
-    private func layout(_ window: SelectionKeyPanel) {
+    private func layout(_ window: SelectionKeyPanel, preserveConversationFrame: Bool = false) {
         let previous = window.frame
         let anchorScreen = NSScreen.screens.first { $0.frame.contains(NSPoint(x: placement.midX, y: placement.midY)) }
         let keepPosition = userMoved || userSize != nil
@@ -1810,7 +1865,8 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
             let height = min(max(userSize?.height ?? 550, 390), window.maxSize.height)
             content = toolContent(idealWidth: width, preserving: NSSize(width: width, height: height))
         } else if isTool {
-            let keepLiveFrame = window.inLiveResize || (phase == .working && window.isVisible)
+            let keepLiveFrame = window.inLiveResize || (previous.width > 0 &&
+                (preserveConversationFrame || (phase == .working && window.isVisible)))
             let width = min(phase == .review ? 600 : 340, window.maxSize.width)
             content = toolContent(idealWidth: width, preserving: keepLiveFrame ? previous.size : userSize)
         } else {
@@ -1880,6 +1936,10 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
 
     func windowDidResignKey(_ notification: Notification) {
         if !writing, localDraft == nil { chromeTarget?.sourceLost() }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        hide()
     }
 
     func windowDidBecomeKey(_ notification: Notification) {

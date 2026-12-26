@@ -35,7 +35,7 @@ final class SelectionKeyPanel: NSPanel {
     }
 
     private func scrollViews(in view: NSView?) -> [NSScrollView] {
-        guard let view else { return [] }
+        guard let view, !(view is ConversationDocumentScroll) else { return [] }
         return ([view as? NSScrollView].compactMap { $0 }) + view.subviews.flatMap { scrollViews(in: $0) }
     }
 
@@ -285,6 +285,10 @@ struct SelectionToolsView: View {
                                         canOpenModelSettings: model.canOpenLocalDraftModelSettings)
             } else if measuring {
                 contents(width: idealWidth - 24)
+            } else if showsConversation {
+                GeometryReader { viewport in
+                    conversation(compact: viewport.size.width < 400)
+                }
             } else {
                 GeometryReader { viewport in
                     let resultHeight = model.phase == .review ? viewport.size.height : nil
@@ -335,6 +339,48 @@ struct SelectionToolsView: View {
         }
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.secondary.opacity(0.22)))
+    }
+
+    private var showsConversation: Bool {
+        (model.phase == .review && model.reviewMode == .preview && !model.reviewModes.isEmpty) ||
+            (model.phase == .menu && model.isComposingFollowUp) ||
+            (model.phase == .working && model.hasPreviousDraft)
+    }
+
+    private func conversation(compact: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if model.phase == .review {
+                reviewContext
+                reviewPicker(compact: compact)
+            }
+            ConversationResultsView(document: ConversationDocument(earlier: model.displayEarlierTurns,
+                question: model.displayQuestion, answer: model.displayAnswer, editedDrafts: model.displayEditedDrafts,
+                locale: localization.locale), state: model.conversationScroll, session: model.displaySession)
+                .frame(minHeight: 40, maxHeight: .infinity)
+                .background(.background.opacity(0.7), in: RoundedRectangle(cornerRadius: 5))
+            HStack {
+                reviewFeedback(maxLines: 1)
+                Spacer(minLength: 0)
+                ConversationLatestButton(scroll: model.conversationScroll)
+            }
+            if model.isComposingFollowUp {
+                instructionField
+                HStack {
+                    Text(L10n.format("Follow-up, draft and conversation → %@", model.modelDestination))
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        .help(L10n.format("Follow-up, draft and conversation → %@", model.modelDestination))
+                    Spacer(minLength: 4)
+                    if !model.isStandaloneSession {
+                        Menu(L10n.text("Tools")) {
+                            ForEach(selectionQuickActions, id: \.name) { action in
+                                Button(action.displayName) { model.run(action) }
+                            }
+                        }.fixedSize()
+                    }
+                    Button(L10n.text("Back"), action: model.cancelFollowUp)
+                }
+            }
+        }
     }
 
     private func contents(width: CGFloat) -> some View {
@@ -561,28 +607,9 @@ struct SelectionToolsView: View {
 
     private func review(compact: Bool) -> some View {
         Group {
-            if model.explaining && !model.isChromeSession && model.hasSentExplain {
-                explainContext
-            }
-            if model.isDetachedBrowserReview {
-                Text(L10n.text("The browser session ended. Your edited draft is available to copy."))
-                    .font(.caption).foregroundStyle(.secondary)
-            } else if model.isChromeSession {
-                Text(model.browserFieldReviewHint)
-                    .font(.caption).foregroundStyle(.secondary)
-            }
+            reviewContext
             if !model.reviewModes.isEmpty {
-                Picker(L10n.text("View Text"), selection: Binding(
-                    get: { model.reviewMode }, set: { model.selectReviewMode($0) }
-                )) {
-                    ForEach(model.reviewModes, id: \.self) { mode in
-                        Text(verbatim: modeLabel(mode, compact: compact))
-                            .accessibilityLabel(Text(verbatim: modeLabel(mode, compact: false))).tag(mode)
-                    }
-                }
-                .labelsHidden().pickerStyle(.segmented)
-                .help(model.reviewModes.map { modeLabel($0, compact: false) }.joined(separator: " · "))
-                .disabled(model.writing)
+                reviewPicker(compact: compact)
                 switch model.reviewMode {
                 case .preview:
                     ScrollView {
@@ -655,6 +682,33 @@ struct SelectionToolsView: View {
             }
             feedback
         }
+    }
+
+    @ViewBuilder private var reviewContext: some View {
+        if model.explaining && !model.isChromeSession && model.hasSentExplain {
+            explainContext
+        }
+        if model.isDetachedBrowserReview {
+            Text(L10n.text("The browser session ended. Your edited draft is available to copy."))
+                .font(.caption).foregroundStyle(.secondary)
+        } else if model.isChromeSession {
+            Text(model.browserFieldReviewHint)
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func reviewPicker(compact: Bool) -> some View {
+        Picker(L10n.text("View Text"), selection: Binding(
+            get: { model.reviewMode }, set: { model.selectReviewMode($0) }
+        )) {
+            ForEach(model.reviewModes, id: \.self) { mode in
+                Text(verbatim: modeLabel(mode, compact: compact))
+                    .accessibilityLabel(Text(verbatim: modeLabel(mode, compact: false))).tag(mode)
+            }
+        }
+        .labelsHidden().pickerStyle(.segmented)
+        .help(model.reviewModes.map { modeLabel($0, compact: false) }.joined(separator: " · "))
+        .disabled(model.writing)
     }
 
     private var detachedDiscardConfirmation: some View {
@@ -751,10 +805,12 @@ struct SelectionToolsView: View {
         if primary { button.buttonStyle(.borderedProminent) } else { button }
     }
 
-    @ViewBuilder private var feedback: some View {
+    private var feedback: some View { reviewFeedback(maxLines: 4) }
+
+    @ViewBuilder private func reviewFeedback(maxLines: Int) -> some View {
         if !model.status.isEmpty {
             Text(verbatim: model.status).font(.caption).foregroundStyle(.secondary)
-                .lineLimit(4).help(model.status)
+                .lineLimit(maxLines).help(model.status)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
     }

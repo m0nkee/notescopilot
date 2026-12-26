@@ -478,6 +478,14 @@ struct ChatMessageRecord: Codable, Equatable {
     let content: String
 }
 
+/// Display data for the live results area. Requests and session storage use their own formats.
+struct ConversationTurn: Identifiable, Equatable {
+    let id = UUID()
+    var question: String?
+    var answer: String
+    var editedDrafts: [String] = []
+}
+
 struct ChatSessionRecord: Codable, Equatable {
     var history: [ChatMessageRecord] = []
     var output = ""
@@ -519,6 +527,22 @@ final class ChatEngine: ObservableObject {
     /// 每次提交都发布，包括重复命令；面板草稿只在提交或新会话时同步。
     @Published private(set) var submittedPrompt = ""
     @Published var output = ""
+    @Published private(set) var completedDisplayTurns: [ConversationTurn] = []
+    @Published private(set) var displayQuestion: String?
+    @Published private(set) var displaySession = UUID()
+    private var completedTurnIsCurrent = false
+
+    var earlierDisplayTurns: ArraySlice<ConversationTurn> {
+        guard notesCommandContextCount == nil else { return [] }
+        return completedTurnIsCurrent ? completedDisplayTurns.dropLast() : completedDisplayTurns[...]
+    }
+
+    func clearDisplayConversation() {
+        displayQuestion = nil
+        completedTurnIsCurrent = false
+        completedDisplayTurns = []
+        displaySession = UUID()
+    }
     @Published var busy = false
     @Published var lastError: String?
     /// Apple Notes 选中文本（通过 AX API 抓取），作为对话上下文
@@ -533,6 +557,7 @@ final class ChatEngine: ObservableObject {
             if !continuous {
                 history = []
                 ChatSessionStore.clear()
+                clearDisplayConversation()
             }
         }
     }
@@ -802,6 +827,7 @@ final class ChatEngine: ObservableObject {
         outputWriteTarget = nil
         if clearSubmittedPrompt { submittedPrompt = "" }
         history = []
+        clearDisplayConversation()
         output = ""
         lastError = nil
         lastRequest = nil
@@ -827,6 +853,9 @@ final class ChatEngine: ObservableObject {
             beginSession(clearSubmittedPrompt: false)
             images = []
             if hadConversation { sessionChange = .note }
+        } else if (source == "选中文本" || contextSource == "选中文本") &&
+                    (text != noteContext || source != contextSource) {
+            clearDisplayConversation()
         }
         noteContext = text
         contextSource = source
@@ -949,6 +978,7 @@ final class ChatEngine: ObservableObject {
         if !isNotesCommand {
             if let previous = sessionProfileIdentity, previous != configuration.profileIdentity {
                 history = []
+                clearDisplayConversation()
                 totalPromptTokens = 0
                 totalCompletionTokens = 0
                 sessionChange = .profile
@@ -957,6 +987,9 @@ final class ChatEngine: ObservableObject {
         }
         let context = (notesCommandContext ?? noteContext).trimmingCharacters(in: .whitespacesAndNewlines)
         notesCommandContextCount = isNotesCommand ? context.count : nil
+        completedTurnIsCurrent = false
+        displayQuestion = !isNotesCommand && continuous ? prompt : nil
+        let displaySession = self.displaySession
         output = continuationPrefix
         lastError = nil
         busy = true
@@ -1026,6 +1059,10 @@ final class ChatEngine: ObservableObject {
                 if requestContinuous && self.continuous {
                     self.history = requestHistory + [["role": "user", "content": userForHistory],
                                                      ["role": "assistant", "content": result.output]]
+                    if self.displaySession == displaySession && ResultWriteAction.hasOutput(result.output) {
+                        self.completedDisplayTurns.append(ConversationTurn(question: prompt, answer: result.output))
+                        self.completedTurnIsCurrent = true
+                    }
                 }
                 if reviewOnCompletion {
                     self.pendingReviewID = UUID()

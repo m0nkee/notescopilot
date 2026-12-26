@@ -346,7 +346,7 @@ struct PanelView: View {
     @AccessibilityFocusState private var generateFocused: Bool
     @State private var showHistory = false
     @State private var showRawOutput = false
-    @State private var followOutput = true
+    @StateObject private var conversationScroll = ConversationScrollState()
 
     var body: some View {
         VStack(spacing: 12) {
@@ -431,19 +431,17 @@ struct PanelView: View {
         VStack(alignment: .leading, spacing: 6) {
             Text(L10n.text("Continued chats include the last 6 turns. Changing the note source or model profile starts a new chat."))
                 .font(.caption2).foregroundColor(.secondary)
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
-                    ForEach(Array(engine.history.enumerated()), id: \.offset) { _, message in
-                        let assistant = message["role"] as? String == "assistant"
-                        let content = ChatEngine.historyDisplayContent(message)
-                        DisclosureGroup(assistant ? L10n.text("AI response") : L10n.text("My task")) {
-                            if assistant { MarkdownPreview(text: content) }
-                            else { Text(content).font(.caption).textSelection(.enabled) }
-                        }.font(.caption)
-                    }
-                    if engine.history.isEmpty { Text(L10n.text("No completed exchanges in this chat")).font(.caption).foregroundColor(.secondary) }
+            LazyVStack(alignment: .leading, spacing: 10) {
+                ForEach(Array(engine.history.enumerated()), id: \.offset) { _, message in
+                    let assistant = message["role"] as? String == "assistant"
+                    let content = ChatEngine.historyDisplayContent(message)
+                    DisclosureGroup(assistant ? L10n.text("AI response") : L10n.text("My task")) {
+                        if assistant { MarkdownPreview(text: content) }
+                        else { Text(content).font(.caption).textSelection(.enabled) }
+                    }.font(.caption)
                 }
-            }.frame(maxHeight: 160)
+                if engine.history.isEmpty { Text(L10n.text("No completed exchanges in this chat")).font(.caption).foregroundColor(.secondary) }
+            }
         }.padding(10).background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
     }
 
@@ -785,35 +783,20 @@ struct PanelView: View {
                 Text(engine.responseStatus.isEmpty ? L10n.text("Result") : engine.responseStatus)
                     .font(.caption).foregroundColor(.secondary)
                 Spacer()
-                Toggle(L10n.text("Follow Output"), isOn: $followOutput).toggleStyle(.checkbox).font(.caption2)
+                if engine.busy { ProgressView().controlSize(.small).accessibilityHidden(true) }
+                ConversationLatestButton(scroll: conversationScroll)
                 Picker(L10n.text("Display Mode"), selection: $showRawOutput) {
                     Text(L10n.text("Preview")).tag(false)
                     Text("Markdown").tag(true)
                 }.pickerStyle(.segmented).labelsHidden().fixedSize()
             }
-            ScrollViewReader { proxy in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
-                        if engine.output.isEmpty {
-                            Text(L10n.text("Enter a task to start writing, or type / to choose a command."))
-                                .font(.callout).foregroundColor(.secondary)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        } else if showRawOutput {
-                            Text(engine.output).font(.system(size: 12, design: .monospaced))
-                                .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                        } else {
-                            MarkdownPreview(text: engine.output)
-                        }
-                        Color.clear.frame(height: 1).id("outputBottom")
-                    }.padding(12)
-                }
-                .onChange(of: engine.output) { _ in
-                    if followOutput && engine.busy { proxy.scrollTo("outputBottom", anchor: .bottom) }
-                }
-            }
+            ConversationResultsView(document: ConversationDocument(earlier: Array(engine.earlierDisplayTurns),
+                question: engine.displayQuestion, answer: engine.output, raw: showRawOutput,
+                emptyMessage: engine.output.isEmpty && engine.displayQuestion == nil && !engine.busy
+                    ? L10n.text("Enter a task to start writing, or type / to choose a command.") : nil,
+                locale: localization.locale), state: conversationScroll, session: engine.displaySession)
             .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.08)))
-            .overlay(alignment: .topTrailing) { if engine.busy { ProgressView().controlSize(.small).padding(8) } }
             .frame(minHeight: 120, maxHeight: .infinity)
             if engine.busy {
                 Button(L10n.text("Stop")) {

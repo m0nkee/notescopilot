@@ -8,7 +8,7 @@ import Carbon.HIToolbox
 // MARK: - 应用主体（菜单栏常驻 + 浮动面板 + 全局快捷键 ⇧⌘Space）
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
     private let startBackgroundServices: Bool
     init(startBackgroundServices: Bool = true) {
         self.startBackgroundServices = startBackgroundServices
@@ -474,6 +474,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         p.contentMinSize = NSSize(width: 520, height: 640)
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         p.contentViewController = NSHostingController(rootView: PanelView(engine: engine))
+        p.delegate = self
         p.acceptsKeyboard = true
         p.performResultKey = { [weak self] action in self?.engine.performResultKey(action) == true }
         p.performToolKey = { [weak self] key in
@@ -488,8 +489,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         revealPanel()
     }
 
+    func windowWillClose(_ notification: Notification) {
+        if notification.object as? NSWindow === panel { engine.clearDisplayConversation() }
+    }
+
     @objc func togglePanel() {
         if panel.isVisible && !panel.isMiniaturized {
+            engine.clearDisplayConversation()
             panel.orderOut(nil)
             if NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier {
                 FrontmostTracker.shared.lastForeignApp?.activate()

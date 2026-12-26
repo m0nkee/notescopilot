@@ -99,6 +99,17 @@ struct LaunchTests {
             return
         }
         guard CommandLine.arguments.contains("--run-tests") else { exit(1) }
+        if let output = ProcessInfo.processInfo.environment["NC_TEST_FOLLOW_UP"] {
+            app.setActivationPolicy(.prohibited)
+            Task { @MainActor in
+                do { try await checkFollowUp(directory: URL(fileURLWithPath: output, isDirectory: true)) }
+                catch { check(false, error.localizedDescription) }
+                print("Offscreen follow-up: \(passed) passed, \(failed) failed")
+                exit(failed == 0 ? 0 : 1)
+            }
+            app.run()
+            return
+        }
         if ProcessInfo.processInfo.environment["NC_TEST_RESULT_PREVIEW_ONLY"] == "1" {
             app.setActivationPolicy(.prohibited)
             Task { @MainActor in
