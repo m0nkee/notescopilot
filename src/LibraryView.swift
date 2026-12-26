@@ -23,6 +23,15 @@ struct LibraryView: View {
     @State private var selectedTag: String?
     @State private var listRequestID = UUID()
     @State private var exportError: String?
+    @State private var openOriginalFailed = false
+    @State private var showFilters = false
+    @State private var showCompactDetail = false
+    @AccessibilityFocusState private var searchFocused: Bool
+    @AccessibilityFocusState private var titleFocused: Bool
+
+    private var hasFilters: Bool {
+        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || selectedFolder != nil || selectedTag != nil
+    }
 
     private var bodyMarkdown: String { selection.content?.markdown ?? "" }
     private var canUseContent: Bool {
@@ -39,14 +48,33 @@ struct LibraryView: View {
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            sidebar
-            Divider()
-            noteList
-            Divider()
-            detail
+        GeometryReader { viewport in
+            let compact = viewport.size.width < 650
+            HStack(spacing: 0) {
+                if viewport.size.width >= 880 {
+                    sidebar
+                    Divider()
+                }
+                if !compact || !showCompactDetail || selectedNote == nil {
+                    noteList(showFilterButton: viewport.size.width < 880)
+                        .frame(width: compact ? nil : 280)
+                }
+                if !compact {
+                    Divider()
+                    detail
+                } else if showCompactDetail && selectedNote != nil {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Button(L10n.text("Back to Notes")) {
+                            showCompactDetail = false
+                            searchFocused = true
+                        }.padding(8)
+                        Divider()
+                        detail
+                    }
+                }
+            }
         }
-        .frame(minWidth: 880, minHeight: 560)
+        .frame(minWidth: 360, minHeight: 320)
         .environment(\.locale, localization.locale)
         .toolbar {
             ToolbarItem {
@@ -57,7 +85,7 @@ struct LibraryView: View {
             ToolbarItem {
                 Button {
                     copyMarkdown()
-                } label: { Label(L10n.text("Copy Markdown"), systemImage: "doc.on.doc") }
+                } label: { Label(L10n.text(selection.content?.isComplete == false ? "Copy Extracted Markdown" : "Copy Markdown"), systemImage: "doc.on.doc") }
                 .disabled(!canUseContent)
             }
             ToolbarItem {
@@ -108,11 +136,12 @@ struct LibraryView: View {
                             selectedFolder = f.pk; selectedTag = nil
                             reload()
                         } label: {
-                            Label(f.name, systemImage: "folder").lineLimit(1)
+                            Label(f.name, systemImage: selectedFolder == f.pk ? "checkmark" : "folder").lineLimit(1)
                                 .foregroundStyle(selectedFolder == f.pk ? Color.accentColor : Color.primary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .buttonStyle(.borderless)
+                        .accessibilityAddTraits(selectedFolder == f.pk ? .isSelected : [])
                     }
                 }
                 .padding(.horizontal, 6)
@@ -132,11 +161,12 @@ struct LibraryView: View {
                             selectedTag = t; selectedFolder = nil
                             reload()
                         } label: {
-                            Label("#" + t, systemImage: "tag").lineLimit(1)
+                            Label("#" + t, systemImage: selectedTag == t ? "checkmark" : "tag").lineLimit(1)
                                 .foregroundStyle(selectedTag == t ? Color.accentColor : Color.primary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .buttonStyle(.borderless)
+                        .accessibilityAddTraits(selectedTag == t ? .isSelected : [])
                     }
                 }
                 .padding(.horizontal, 6)
@@ -148,12 +178,20 @@ struct LibraryView: View {
 
     // MARK: 中栏：搜索 + 列表
 
-    private var noteList: some View {
+    private func noteList(showFilterButton: Bool) -> some View {
         VStack(spacing: 0) {
             searchControls
+            if showFilterButton {
+                Button(L10n.text("Folders and Tags")) { showFilters.toggle() }
+                    .popover(isPresented: $showFilters) { sidebar.frame(minHeight: 300) }
+                    .padding(.bottom, 8)
+            }
             Divider()
             List(selection: Binding<Int64?>(get: { selection.selectedID }, set: { id in
-                select(id.flatMap { value in notesList.first { $0.pk == value } })
+                let note = id.flatMap { value in notesList.first { $0.pk == value } }
+                select(note)
+                showCompactDetail = note != nil
+                if note != nil { titleFocused = true }
             })) {
                 ForEach(notesList) { n in
                     NoteRow(note: n, query: searchText.trimmingCharacters(in: .whitespaces))
@@ -166,7 +204,16 @@ struct LibraryView: View {
                 if !busy && notesList.isEmpty && storeError == nil {
                     VStack(spacing: 8) {
                         Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                        Text(L10n.text("No matching notes")).font(.caption).foregroundStyle(.secondary)
+                        Text(L10n.text(hasFilters ? "No matching notes" : "The notes library is empty."))
+                            .font(.caption).foregroundStyle(.secondary)
+                        if hasFilters {
+                            Button(L10n.text("Clear Filters")) {
+                                searchText = ""
+                                selectedFolder = nil
+                                selectedTag = nil
+                                reload()
+                            }
+                        }
                     }
                 }
             }
@@ -189,7 +236,7 @@ struct LibraryView: View {
                     .font(.caption2).foregroundColor(.secondary).padding(4)
             }
         }
-        .frame(width: 280)
+        .frame(maxWidth: .infinity)
     }
 
     private var searchControls: some View {
@@ -199,6 +246,7 @@ struct LibraryView: View {
                 TextField(L10n.text("Search notes"), text: $searchText)
                     .textFieldStyle(.roundedBorder)
                     .accessibilityLabel(L10n.text("Search note titles and contents"))
+                    .accessibilityFocused($searchFocused)
                     .onSubmit { rememberSearch(); reload() }
                 if !searchText.isEmpty {
                     Button {
@@ -208,6 +256,7 @@ struct LibraryView: View {
                         Image(systemName: "xmark.circle.fill").foregroundColor(.secondary)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(L10n.text("Clear Search"))
                     .help(L10n.text("Clear Search"))
                 }
                 Button(L10n.text("Search")) { rememberSearch(); reload() }
@@ -252,50 +301,46 @@ struct LibraryView: View {
     private var detail: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let note = selectedNote {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(note.displayTitle).font(.title3.bold()).lineLimit(2)
-                        Text([note.folder, note.modified.map { dateFormat.format($0) } ?? ""]
-                            .filter { !$0.isEmpty }.joined(separator: " · "))
-                            .font(.caption).foregroundColor(.secondary)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(note.displayTitle).font(.title3.bold()).lineLimit(2)
+                        .accessibilityAddTraits(.isHeader)
+                        .accessibilityFocused($titleFocused)
+                    Text([note.folder, note.modified.map { dateFormat.format($0) } ?? ""]
+                        .filter { !$0.isEmpty }.joined(separator: " · "))
+                        .font(.caption).foregroundStyle(.secondary)
+                    if selection.isLoading {
+                        ProgressView(L10n.text("Reading note…"))
                     }
-                    Spacer()
-                    VStack(spacing: 6) {
-                        Button {
-                            // 用笔记上下文发起 AI 请求：桥接笔记库与 Ask AI
-                            guard canUseContent, let content = selection.content, content.isComplete else { return }
-                            NSApp.sendAction(#selector(AppDelegate.openPanelWithNote(_:)), to: nil,
-                                             from: NoteAIContext(note: note, content: content))
-                        } label: {
-                            Label(L10n.text("Ask AI"), systemImage: "sparkles")
-                        }
-                        .disabled(!canUseContent || selection.content?.isComplete != true)
-                        Button {
-                            copyMarkdown()
-                        } label: {
-                            Label(L10n.text("Copy MD"), systemImage: "doc.on.doc")
-                        }
-                        .disabled(!canUseContent)
-                        // 复制 deeplink（对应 ProNotes 的 CopyDeeplinkButton / copySelectedNoteLink）
-                        Button {
-                            let pb = NSPasteboard.general
-                            pb.clearContents()
-                            pb.setString(NotesBridge.deeplink(forNoteID: note.uuid), forType: .string)
-                        } label: {
-                            Label(L10n.text("Copy Link"), systemImage: "link")
+                    if canUseContent, let content = selection.content {
+                        if content.isComplete {
+                            Button {
+                                NSApp.sendAction(#selector(AppDelegate.openPanelWithNote(_:)), to: nil,
+                                                 from: NoteAIContext(note: note, content: content))
+                            } label: {
+                                Label(L10n.text("Load into AI Panel"), systemImage: "sparkles")
+                            }
+                            Text(L10n.text("Loads the full text. Choose Generate in the AI panel to send it."))
+                                .font(.caption).foregroundStyle(.secondary)
+                        } else {
+                            Label(content.warning ?? L10n.text("Only part of this note could be read."),
+                                  systemImage: "exclamationmark.triangle")
+                                .font(.caption).foregroundStyle(.secondary)
+                            Text(L10n.text("Open the complete note in Notes, or copy the extracted Markdown."))
+                                .font(.caption).foregroundStyle(.secondary)
                         }
                     }
-                    .controlSize(.small)
+                    ViewThatFits(in: .horizontal) {
+                        HStack { noteActions(note) }
+                        VStack(alignment: .leading) { noteActions(note) }
+                    }
+                    if openOriginalFailed {
+                        Text(L10n.text("Could not open this note. Copy its link to try again in Notes."))
+                            .font(.caption)
+                    }
                 }
+                .controlSize(.small)
                 .padding(12)
                 Divider()
-                if selection.isLoading {
-                    ProgressView(L10n.text("Reading note…")).padding(12)
-                }
-                if let warning = selection.content?.warning {
-                    Label(warning, systemImage: "exclamationmark.triangle")
-                        .font(.caption).foregroundStyle(.orange).padding(12)
-                }
                 HStack {
                     Picker(L10n.text("Format"), selection: $showMarkdownPreview) {
                         Text("Markdown").tag(false)
@@ -350,6 +395,25 @@ struct LibraryView: View {
             }
         }
         .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder private func noteActions(_ note: NoteSummary) -> some View {
+        Button {
+            let link = NotesBridge.deeplink(forNoteID: note.uuid)
+            openOriginalFailed = URL(string: link).map { !NSWorkspace.shared.open($0) } ?? true
+        } label: {
+            Label(L10n.text("Open in Notes"), systemImage: "arrow.up.forward.app")
+        }
+        Button {
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setString(NotesBridge.deeplink(forNoteID: note.uuid), forType: .string)
+        } label: {
+            Label(L10n.text("Copy Link"), systemImage: "link")
+        }
+        if canUseContent && selection.content?.isComplete == false {
+            Button(L10n.text("Copy Extracted Markdown"), action: copyMarkdown)
+        }
     }
 
     // MARK: 逻辑
@@ -411,6 +475,7 @@ struct LibraryView: View {
 
     private func select(_ note: NoteSummary?) {
         selectedNote = note
+        openOriginalFailed = false
         backlinksList = []
         guard let requestID = selection.begin(noteID: note?.pk), let note, let store else { return }
         DispatchQueue.global(qos: .userInitiated).async {

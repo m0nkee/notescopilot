@@ -23,8 +23,16 @@ enum WritingToolsInspection {
             lines.append(L10n.format("%@: %@", L10n.text(SelectionScope.privacyMode(in: defaults) == .allowlist ? "Allowlist" : "Blocklist"),
                                      L10n.text(listAllows ? "Allowed" : "Excluded")))
         }
-        lines.append(L10n.format("Accessibility: %@ · Double M: %@", L10n.text(trusted ? "Granted" : "Not granted"),
-                                 L10n.text(listening ? "Listening" : "Inactive")))
+        lines.append(L10n.format("Accessibility: %@", L10n.text(trusted ? "Granted" : "Not granted")))
+        lines.append(L10n.format("Keyboard listener: %@", L10n.text(listening ? "Listening" : "Inactive")))
+        let input: String
+        switch HostShortcutInputSource.current {
+        case .layout: input = "Keyboard layout"
+        case .chineseIME: input = "Apple Chinese input method · finish composition first"
+        case .unsupported: input = "Double M unavailable for this input source"
+        }
+        lines.append(L10n.format("Input source: %@", L10n.text(input)))
+        lines.append(L10n.text("Double M: press twice within 0.35 seconds. You can also click the selection button or use macOS Services."))
         if isNotes {
             lines.append(L10n.format("Notes Automation: %@", L10n.text(NotesBridge.shared.canIdentifyNoteWithoutPrompt ? "Granted" : "Unconfirmed")))
         }
@@ -79,7 +87,7 @@ enum WritingToolsInspection {
             }
             if AXText.attribute(anchor.element, "AXEditable") as? Bool == false
                 || [kAXStaticTextRole, "AXWebArea"].contains(AXText.attribute(anchor.element, kAXRoleAttribute) as? String ?? "") {
-                return status + " " + L10n.text("Read-only selection. Press M twice, then copy the result with C.")
+                return status + " " + L10n.text("Read-only selection. Open Writing Tools, then copy the result with C.")
             }
             return status + " " + L10n.text("The selection is readable. Open the writing tools and press C to copy the result.")
         }

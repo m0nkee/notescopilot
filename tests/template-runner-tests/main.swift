@@ -174,7 +174,7 @@ func runTests() async {
     var errors: [String] = []
     await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
         TemplateRunner.run(TemplateNote(name: "failure", content: "{{ai:broken}}|{{ai:healthy}}"),
-                           selection: "", clipboard: "") { text in
+                           selection: "", clipboard: "", resolveMissing: { _, _ in .keepPlaceholders }) { text in
             insertions.append(text)
             done.resume()
         } onError: { errors.append($0) }
@@ -464,7 +464,7 @@ func runTests() async {
         selection: "", clipboard: "", ask: { _ in
             defaults.setVolatileDomain(testDefaults(), forName: UserDefaults.argumentDomain)
             return "fixed-later"
-        }, insert: { invalidInsertions.append($0) }, onError: { invalidErrors.append($0) })
+        }, resolveMissing: { _, _ in .keepPlaceholders }, insert: { invalidInsertions.append($0) }, onError: { invalidErrors.append($0) })
     await invalidTask.value
     checks.check(TemplateResponseProtocol.instructions.count == invalidStart
                  && invalidInsertions == ["fixed-later|{{ai:one}}|{{ai:two}}"] && invalidErrors.count == 1,
@@ -478,13 +478,38 @@ func runTests() async {
         selection: "", clipboard: "", complete: { instruction, _ in
             boundedAttempts.append(instruction)
             throw APIError(status: 503, message: "failure-\(instruction)")
-        }, insert: { boundedInsertions.append($0) }, onError: { boundedErrors.append($0) })
+        }, resolveMissing: { _, _ in .keepPlaceholders }, insert: { boundedInsertions.append($0) }, onError: { boundedErrors.append($0) })
     await boundedTask.value
     checks.check(boundedAttempts == ["first", "second", "third"]
                  && boundedInsertions == ["{{ai:first}}|{{ai:second}}|{{ai:third}}"],
                  "全部槽持续失败时仍逐槽恰一次并完成一次")
     checks.check(boundedErrors.count == 1 && boundedErrors.first?.contains("failure-first") == true,
                  "多个失败只上报出现顺序最早的错误")
+
+    var attempts: [String] = []
+    var resolved: String?
+    let retry = TemplateRunner.run(TemplateNote(name: "retry", content: "{{ai:once}}|{{ai:retry}}|{{clipboard}}"),
+        selection: "", clipboard: "", complete: { prompt, _ in
+            let prior = attempts.contains(prompt)
+            attempts.append(prompt)
+            if prompt == "retry" && !prior { throw URLError(.cannotConnectToHost) }
+            return prompt
+        }, resolveMissing: { count, error in
+            checks.check(count == (error == nil ? 1 : 2), "decision counts missing inputs and failed slots")
+            return error == nil ? .keepPlaceholders : .retry
+        }, insert: { resolved = $0 }, onError: { _ in })
+    await retry.value
+    checks.check(attempts == ["once", "retry", "retry"] && resolved == "once|retry|{{clipboard}}",
+                 "retry keeps successful slots and inserts missing inputs only after explicit confirmation")
+    var unsafeInsertion = false
+    let cancel = TemplateRunner.run(TemplateNote(name: "cancel missing", content: "{{clipboard}}|{{ai:empty}}"),
+        selection: "", clipboard: "", complete: { _, _ in " " },
+        resolveMissing: { count, _ in
+            checks.check(count == 2, "blank model response counts as missing")
+            return .cancel
+        }, insert: { _ in unsafeInsertion = true }, onError: { _ in })
+    await cancel.value
+    checks.check(!unsafeInsertion, "cancelling missing fields prevents insertion")
 
     // 中央取消覆盖所有模板，而不是仅取消某个 ChatEngine 的网络 Task。
     let allGateA = Suspension(), allGateB = Suspension()

@@ -194,6 +194,7 @@ struct PromptTextView: NSViewRepresentable {
         }
 
         func textView(_ tv: NSTextView, doCommandBy selector: Selector) -> Bool {
+            guard !tv.hasMarkedText() else { return false }
             if active && !suggestions.isEmpty {
                 switch selector {
                 case #selector(NSResponder.moveUp(_:)):
@@ -295,12 +296,13 @@ struct PanelView: View {
     }
 
     @State private var prompt = ""
-    @State private var axTrusted = true
     @State private var notesAccessIssue: NotesAccessIssue?
     @State private var suggestions: [SlashCommand] = []
     @State private var selectedIdx = 0
     /// 当前生效模型配置（设置页切换后经通知实时刷新）
-    @State private var activeProfileLabel = ""
+    @State private var destination = ""
+    @State private var showSendDetails = false
+    @AccessibilityFocusState private var generateFocused: Bool
     @State private var showHistory = false
     @State private var showRawOutput = false
     @State private var followOutput = true
@@ -310,12 +312,13 @@ struct PanelView: View {
             header
             ScrollView {
                 VStack(spacing: 10) {
-                    contextSection
                     if showHistory { historySection }
                     promptSection
+                    sendDetails
                     if suggestions.isEmpty { quickActionsRow }
                 }
-            }.frame(maxHeight: .infinity)
+            }
+            .frame(maxHeight: showHistory || showSendDetails ? 300 : 172)
             if !suggestions.isEmpty { suggestionsMenu }
             outputSection
             if !engine.pendingResult.isEmpty { reviewBanner }
@@ -328,13 +331,13 @@ struct PanelView: View {
                    value: engine.pendingResult.isEmpty)
         .onAppear {
             refreshNotesAccess()
-            activeProfileLabel = Self.profileLabel()
+            destination = AIRequestConfiguration.destination(for: Config.activeProfile)
         }
         .onReceive(NotificationCenter.default.publisher(for: ProfileStore.changedNotification).receive(on: DispatchQueue.main)) { _ in
-            activeProfileLabel = Self.profileLabel()
+            destination = AIRequestConfiguration.destination(for: Config.activeProfile)
         }
         .onChange(of: localization.language) { _ in
-            activeProfileLabel = Self.profileLabel()
+            destination = AIRequestConfiguration.destination(for: Config.activeProfile)
         }
         .onReceive(engine.$submittedPrompt.receive(on: DispatchQueue.main)) { submitted in
             prompt = submitted
@@ -375,9 +378,6 @@ struct PanelView: View {
                     .controlSize(.small)
             }
             HStack(spacing: 8) {
-                Text(activeProfileLabel.isEmpty ? L10n.text("No model configured") : activeProfileLabel)
-                    .font(.caption).foregroundColor(.secondary).lineLimit(1).truncationMode(.middle)
-                Spacer(minLength: 4)
                 Toggle(L10n.text("Keep chat context"), isOn: $engine.continuous).toggleStyle(.switch).controlSize(.mini)
             }
             if let notice = engine.sessionNotice {
@@ -415,8 +415,37 @@ struct PanelView: View {
 
     private func refreshNotesAccess() {
         notesAccessIssue = notesAccessIssueProvider()
-        axTrusted = notesAccessIssue != .accessibilityRequired
     }
+    private var sendDetails: some View {
+        let context = engine.outgoingContext
+        let attachments = engine.images.count
+        let messages = engine.outgoingHistoryCount
+        let source = (engine.contextSource.hasPrefix("笔记库 · ") ? L10n.text("Full note")
+                      : engine.contextSourceLabel.isEmpty ? L10n.text("Context") : engine.contextSourceLabel)
+        var parts = context.isEmpty ? [] : [L10n.format("%@ · %lld characters", source, Int64(context.count))]
+        if attachments > 0 { parts.append(L10n.format("Images: %lld", Int64(attachments))) }
+        if messages > 0 { parts.append(L10n.format("History: %lld messages", Int64(messages))) }
+        return DisclosureGroup(isExpanded: $showSendDetails) {
+            VStack(alignment: .leading, spacing: 8) {
+                contextSection
+                if !engine.images.isEmpty { imagesStrip }
+                if messages > 0 {
+                    Text(L10n.text("History may include earlier source text. Images from earlier requests are represented by attachment counts."))
+                        .font(.caption).foregroundStyle(.secondary)
+                    Button(L10n.text("View Chat History")) { showHistory = true }
+                }
+            }.padding(.top, 6)
+        } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(L10n.format("Send to %@", destination)).font(.caption.bold())
+                Text(parts.isEmpty ? L10n.text("Current task only") : parts.joined(separator: "  ·  "))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            .accessibilityElement(children: .combine)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     // MARK: 笔记上下文
 
     private var contextSection: some View {
@@ -461,22 +490,25 @@ struct PanelView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(suggestions.enumerated()), id: \.offset) { i, cmd in
-                        HStack(spacing: 8) {
-                            Text(cmd.displayName)
-                                .font(.system(size: 12, weight: .medium))
-                            Text(cmd.alias.isEmpty ? L10n.text("Templates") : "/" + cmd.alias)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundColor(.purple)
-                                .frame(minWidth: 70, alignment: .leading)
-                            Text(commandDetail(cmd))
-                                .font(.caption).foregroundColor(.secondary)
-                                .lineLimit(1)
-                            Spacer()
+                        Button { perform(cmd) } label: {
+                            HStack(spacing: 8) {
+                                Text(cmd.displayName)
+                                    .font(.system(size: 12, weight: .medium))
+                                Text(cmd.alias.isEmpty ? L10n.text("Templates") : "/" + cmd.alias)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundColor(.purple)
+                                    .frame(minWidth: 70, alignment: .leading)
+                                Text(commandDetail(cmd))
+                                    .font(.caption).foregroundColor(.secondary)
+                                    .lineLimit(1)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .contentShape(Rectangle())
                         }
-                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .buttonStyle(.plain)
                         .background(i == selectedIdx ? Color.accentColor.opacity(0.25) : .clear)
-                        .contentShape(Rectangle())
-                        .onTapGesture { perform(cmd) }
+                        .accessibilityAddTraits(i == selectedIdx ? .isSelected : [])
                         .id(i)
                     }
                 }
@@ -502,7 +534,10 @@ struct PanelView: View {
             HStack(alignment: .bottom, spacing: 8) {
                 ZStack(alignment: .topLeading) {
                 PromptTextView(text: $prompt,
-                               commands: { buildSlashCommands() },
+                               commands: {
+                                   (NSApp.delegate as? AppDelegate)?.ensureNotesTemplatesLoaded()
+                                   return buildSlashCommands()
+                               },
                                onSuggestions: { list, reset in
                                    suggestions = list
                                    if let reset { selectedIdx = reset }
@@ -521,6 +556,7 @@ struct PanelView: View {
                                    }
                                },
                                onRun: {
+                                   guard !engine.busy else { return }
                                    suggestions = []
                                    engine.run(prompt: prompt)
                                },
@@ -541,30 +577,28 @@ struct PanelView: View {
                         Label(engine.busy ? L10n.text("Generating…") : L10n.text("Generate"), systemImage: "paperplane.fill")
                     }
                     .keyboardShortcut(.return, modifiers: .command)
+                    .accessibilityFocused($generateFocused)
                     .disabled(engine.busy ||
                               prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    if engine.busy {
-                        Button(L10n.text("Stop")) { engine.stop() }
-                            .controlSize(.small)
-                    } else {
+                    if !engine.busy {
                         Button {
                             addImage()
                         } label: {
                             Image(systemName: "photo")
                         }
                         .controlSize(.small)
+                        .accessibilityLabel(L10n.text("Attach Image"))
                         .help(L10n.text("Attach an image or drag it into the panel to include it in the request."))
                     }
                 }
             }
-            if !engine.images.isEmpty { imagesStrip }
         }
     }
 
     private var imagesStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
-                ForEach(engine.images) { img in
+                ForEach(Array(engine.images.enumerated()), id: \.element.id) { index, img in
                     ZStack(alignment: .topTrailing) {
                         Image(nsImage: img.image)
                             .resizable()
@@ -578,6 +612,7 @@ struct PanelView: View {
                                 .foregroundStyle(.white, .black)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel(L10n.format("Remove Image %lld", Int64(index + 1)))
                         .offset(x: 4, y: -4)
                     }
                 }
@@ -602,19 +637,26 @@ struct PanelView: View {
     // MARK: 快捷动作
 
     private var quickActionsRow: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(quickActions) { qa in
-                    Button(qa.title) {
-                        suggestions = []
-                        run(qa.instruction)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(engine.busy)
+        let visible = quickActions.filter { ["Summarize", "Translate"].contains($0.titleKey) }
+        return HStack(spacing: 6) {
+            ForEach(visible) { action in
+                Button(action.title) {
+                    suggestions = []
+                    run(action.instruction)
                 }
             }
+            Menu(L10n.text("More Writing Actions")) {
+                ForEach(quickActions.filter { action in !visible.contains(where: { $0.id == action.id }) }) { action in
+                    Button(action.title) {
+                        suggestions = []
+                        run(action.instruction)
+                    }
+                }
+            }
+            Spacer(minLength: 0)
         }
+        .controlSize(.small)
+        .disabled(engine.busy)
     }
 
     // MARK: 斜杠命令结果评审
@@ -644,7 +686,7 @@ struct PanelView: View {
                     pb.setString(engine.pendingResult, forType: .string)
                     engine.dismissReview()
                 } label: {
-                    Label(L10n.text("Copy"), systemImage: "doc.on.doc")
+                    Label(L10n.text("Copy Result"), systemImage: "doc.on.doc")
                         .labelStyle(.titleAndIcon)
                 }
                 .controlSize(.small)
@@ -690,8 +732,8 @@ struct PanelView: View {
                 Toggle(L10n.text("Follow Output"), isOn: $followOutput).toggleStyle(.checkbox).font(.caption2)
                 Picker(L10n.text("Display Mode"), selection: $showRawOutput) {
                     Text(L10n.text("Preview")).tag(false)
-                    Text(L10n.text("Raw")).tag(true)
-                }.pickerStyle(.segmented).labelsHidden().frame(width: 112)
+                    Text("Markdown").tag(true)
+                }.pickerStyle(.segmented).labelsHidden().fixedSize()
             }
             ScrollViewReader { proxy in
                 ScrollView {
@@ -717,7 +759,26 @@ struct PanelView: View {
             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.08)))
             .overlay(alignment: .topTrailing) { if engine.busy { ProgressView().controlSize(.small).padding(8) } }
             .frame(minHeight: 120, maxHeight: .infinity)
+            if engine.busy {
+                Button(L10n.text("Stop")) {
+                    engine.stop()
+                    generateFocused = true
+                }.controlSize(.small)
+            }
             if !engine.busy && (engine.canRetry || engine.canContinue) {
+                if let recovery = engine.recoveryMaterials {
+                    DisclosureGroup(L10n.format("Retry materials · %@", destination)) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(verbatim: recovery.prompt).textSelection(.enabled)
+                            Text(L10n.format("Context: %lld characters · Images: %lld · History: %lld messages",
+                                             Int64(recovery.context.count), Int64(recovery.imageCount), Int64(engine.outgoingHistoryCount)))
+                            if !recovery.context.isEmpty { Text(verbatim: recovery.context).lineLimit(3).textSelection(.enabled) }
+                            if engine.canContinue {
+                                Text(L10n.text("Continue Generating also sends the partial answer."))
+                            }
+                        }.font(.caption)
+                    }.font(.caption)
+                }
                 HStack {
                     if engine.canRetry { Button(L10n.text("Regenerate")) { engine.retryLastRequest() } }
                     if engine.canContinue { Button(L10n.text("Continue Generating")) { engine.continueLastResponse() } }
@@ -732,7 +793,7 @@ struct PanelView: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
                 if engine.pendingResult.isEmpty { resultWriteControls }
-                Button(L10n.text("Copy")) {
+                Button(L10n.text("Copy Result")) {
                     let pb = NSPasteboard.general
                     pb.clearContents()
                     pb.setString(engine.output, forType: .string)
@@ -744,17 +805,14 @@ struct PanelView: View {
                     Label(L10n.text("Save as New Note"), systemImage: "doc.badge.plus")
                 }
                 .disabled(!engine.canSaveOutput)
+                .help(L10n.text("Creates a separate note using Notes Automation."))
                 Spacer()
-                if !axTrusted {
-                    Button(L10n.text("Grant Accessibility Access")) { NotesBridge.shared.requestTrust() }
-                        .buttonStyle(.link)
-                        .foregroundColor(.orange)
-                }
                 Button {
                     NotificationCenter.default.post(name: .init("nc.openSettings"), object: nil)
                 } label: {
                     Image(systemName: "gearshape")
                 }
+                .accessibilityLabel(L10n.text("Settings"))
                 .buttonStyle(.link)
             }
             HStack {
@@ -777,14 +835,6 @@ struct PanelView: View {
     }
 
     // MARK: 斜杠命令执行
-
-    /// 生效配置标签："名称 · 模型"（无配置时为空）
-    fileprivate static func profileLabel() -> String {
-        guard let p = Config.activeProfile else { return "" }
-        let name = p.name.isEmpty ? L10n.text("Untitled") : p.name
-        let model = p.model.isEmpty ? L10n.text("No model configured") : p.model
-        return name + " · " + model
-    }
 
     private func run(_ instruction: WritingInstruction) {
         prompt = instruction.prompt(for: engine.noteContext)
@@ -833,14 +883,8 @@ struct PanelView: View {
             }
             engine.stop()
             let generation = engine.operationGeneration
-            TemplateRunner.runRich(tpl, selection: engine.noteContext,
-                               isOperationValid: { engine.operationGeneration == generation }) { text, html in
-                NotesBridge.shared.writeWhenNotesActive(in: target, text: text, html: html,
-                                                       isOperationValid: { engine.operationGeneration == generation }) { error in
-                    guard engine.operationGeneration == generation else { return }
-                    if let error { engine.lastError = error }
-                }
-            } onError: { msg in
+            TemplateRunner.runInNotes(tpl, selection: engine.noteContext, target: target,
+                                      isOperationValid: { engine.operationGeneration == generation }) { msg in
                 guard engine.operationGeneration == generation else { return }
                 engine.lastError = msg
             }
@@ -968,7 +1012,11 @@ struct SettingsView: View {
     @AppStorage("nc.urltitle.enabled") private var urlTitleEnabled = true
     @State private var launchAtLogin = false
     @State private var changingLaunchAtLogin = false
-    @State private var testingModel = false
+    @State private var testingProfileID: UUID?
+    @State private var connectionTestTask: Task<Void, Never>?
+    @State private var connectionTestGeneration = UUID()
+    @State private var verifiedProfiles: Set<UUID> = []
+    @State private var connectionFailures: [UUID: String] = [:]
     @State private var axAuthorized = false
     @State private var keyboardRunning = false
     @State private var notesAccessIssue: NotesAccessIssue?
@@ -1017,13 +1065,24 @@ struct SettingsView: View {
             refreshNotesTemplatesStatus()
             if let error = ProfileStore.lastError { statusText = error }
         }
-        .onChange(of: profiles) { _ in
+        .onChange(of: profiles) { updated in
+            let changed = Set(updated.filter { !((lastSavedProfiles ?? []).contains($0)) }.map(\.id))
+            verifiedProfiles.subtract(changed)
+            connectionFailures = connectionFailures.filter { !changed.contains($0.key) }
+            if let testingProfileID, changed.contains(testingProfileID) || !updated.contains(where: { $0.id == testingProfileID }) {
+                cancelConnectionTest()
+            }
             scheduleProfileSave()
         }
         .onChange(of: activeID) { id in
+            cancelConnectionTest()
+            verifiedProfiles.removeAll()
+            connectionFailures.removeAll()
             ProfileStore.activeID = id
             updateActiveStatus()
         }
+        .onChange(of: temperature) { _ in invalidateConnectionTests() }
+        .onChange(of: maxTokens) { _ in invalidateConnectionTests() }
         .onChange(of: templates) { TemplateStore.templates = $0 }
         .onChange(of: customAICommands) { CustomAICommandStore.commands = $0 }
         .onChange(of: rules) { KeywordStore.rules = $0 }
@@ -1281,9 +1340,7 @@ struct SettingsView: View {
 
     private var modelPage: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if profiles.isEmpty {
-                onboardingCard
-            }
+            onboardingCard
             card("checkmark.seal", L10n.text("Active Profile")) {
                 activeStatusRow
             }
@@ -1300,6 +1357,9 @@ struct SettingsView: View {
             }
             card("plus.circle", L10n.text("Quick Add"), note: L10n.text("Cloud presets, local servers, and manual setup")) {
                 quickAddRow
+                if discoverLocalModels {
+                    Button(L10n.text("Find Local Servers"), action: discoverLocalServices)
+                }
             }
         }
         .confirmationDialog(L10n.text("Delete this model profile?"), isPresented: pendingDeleteBinding, titleVisibility: .visible) {
@@ -1310,36 +1370,35 @@ struct SettingsView: View {
         } message: {
             Text(L10n.text("This permanently removes the base URL, model, and parameters, including unsaved changes."))
         }
-        .onAppear {
-            guard discoverLocalModels, localServices.isEmpty else { return }
-            LocalAIProbe.discover { name, port, ids in
-                if !localServices.contains(where: { $0.port == port }) {
-                    localServices.append((name, port, ids))
-                }
+
+    }
+
+    private var onboardingCard: some View {
+        card("sparkles", L10n.text("Getting Started")) {
+            if profiles.isEmpty {
+                Text(L10n.text("Add a profile, fill in its model settings, then test the connection."))
+            }
+            Text(L10n.text("Type a task in the AI panel to generate a draft, then copy it and paste it into your original app."))
+                .font(.callout)
+            DisclosureGroup(L10n.text("When are permissions needed?")) {
+                permissionPurposes
             }
         }
     }
 
-    private var onboardingCard: some View {
-        card("sparkles", L10n.text("Getting Started"), note: L10n.text("You can skip any step. Grant access for the features you use.")) {
-            VStack(alignment: .leading, spacing: 8) {
-                Label(L10n.text("1. Add a cloud preset or local server, or enter a base URL and model name."), systemImage: "1.circle")
-                Label(L10n.text("2. Enter your cloud API key or confirm your local server address. Profiles are saved on this Mac."), systemImage: "2.circle")
-                HStack {
-                    Label(L10n.text("3. Test generation with a short request to verify your endpoint, credentials, and parameters."), systemImage: "3.circle")
-                    Spacer()
-                    Button(testingModel ? L10n.text("Testing…") : L10n.text("Test Now")) { testActiveModel() }
-                        .controlSize(.small)
-                        .disabled(testingModel)
-                }
-                HStack {
-                    Label(L10n.text("4. Grant Accessibility and Automation access for Notes. Enable global selection tools to use them in other apps."), systemImage: "4.circle")
-                    Spacer()
-                    Button(L10n.text("View Permissions")) { page = .general }
-                        .controlSize(.small)
-                }
-                Text(L10n.text("Slash commands and the selection button require Accessibility access. Notes Automation access lets you write results back to Notes. The note library and Notes templates require Full Disk Access."))
-                    .font(.caption).foregroundColor(.secondary)
+    private var permissionPurposes: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(L10n.text("Accessibility enables the selection button, Double M, and Notes slash commands."))
+            Text(L10n.text("Notes Automation is used to create a note or verify the original note for supported template actions. Those template actions also need Accessibility."))
+            Text(L10n.text("Full Disk Access is used to browse the Notes library and read Notes templates."))
+            Text(L10n.text("Typing a task in the AI panel and copying its result work without these permissions."))
+        }.font(.caption).foregroundStyle(.secondary)
+    }
+
+    private func discoverLocalServices() {
+        LocalAIProbe.discover { name, port, ids in
+            if !localServices.contains(where: { $0.port == port }) {
+                localServices.append((name, port, ids))
             }
         }
     }
@@ -1429,6 +1488,8 @@ struct SettingsView: View {
                         .foregroundStyle(isActive ? activeColor : Color.secondary)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(L10n.text("Make Active"))
+                .accessibilityAddTraits(isActive ? .isSelected : [])
                 .help(L10n.text("Make Active"))
 
                 TextField(L10n.text("Profile Name"), text: binding.name)
@@ -1459,6 +1520,7 @@ struct SettingsView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(L10n.text(isExpanded ? "Collapse Editor" : "Expand Editor"))
                 .help(isExpanded ? L10n.text("Collapse Editor") : L10n.text("Expand Editor"))
                 Button {
                     deleteProfile(p.id)
@@ -1468,6 +1530,7 @@ struct SettingsView: View {
                         .foregroundColor(.secondary)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(L10n.text("Delete Profile"))
                 .help(L10n.text("Delete Profile"))
             }
 
@@ -1537,6 +1600,7 @@ struct SettingsView: View {
                     }
                 }
             }
+            connectionTestControls(p)
         }
         .padding(12)
         .background(RoundedRectangle(cornerRadius: 10)
@@ -1798,9 +1862,12 @@ struct SettingsView: View {
                             Text("/\(template.commandName)")
                                 .font(.system(size: 12, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(Color.accentColor)
-                            varBadges(TemplateEngine.specs(in: template.content))
+                            Text(templateAvailability(template)).font(.caption)
                         }
-                        Text(template.content).font(.caption).foregroundColor(.secondary).lineLimit(3)
+                        Text(template.effectSummary).font(.caption).foregroundStyle(.secondary)
+                        DisclosureGroup(L10n.text("Template Source")) {
+                            Text(verbatim: template.content).font(.caption).textSelection(.enabled)
+                        }
                     }.textSelection(.enabled)
                 }
                 HStack {
@@ -1858,6 +1925,7 @@ struct SettingsView: View {
                                 } label: {
                                     Image(systemName: "trash")
                                 }
+                                .accessibilityLabel(L10n.format("Delete Command %@", command.name))
                                 .buttonStyle(.borderless)
                                 .controlSize(.small)
                             }
@@ -1969,7 +2037,7 @@ struct SettingsView: View {
                 Text("/\(t.name)")
                     .font(.system(size: 12, weight: .semibold, design: .monospaced))
                     .foregroundStyle(Color.accentColor)
-                varBadges(TemplateEngine.specs(in: t.content))
+                Text(templateAvailability(t)).font(.caption)
                 Spacer()
                 Button(role: .destructive) {
                     templates.removeAll { $0.id == t.id }
@@ -1977,8 +2045,10 @@ struct SettingsView: View {
                     Image(systemName: "trash")
                 }
                 .buttonStyle(.borderless)
+                .accessibilityLabel(L10n.format("Delete Template %@", t.name))
                 .controlSize(.small)
             }
+            Text(t.effectSummary).font(.caption).foregroundStyle(.secondary)
             if let idx = templates.firstIndex(where: { $0.id == t.id }) {
                 TextField(L10n.text("Template Content"), text: $templates[idx].content, axis: .vertical)
                     .lineLimit(1...4)
@@ -1986,6 +2056,18 @@ struct SettingsView: View {
                     .font(.system(size: 12))
             }
         }
+    }
+
+    private func templateAvailability(_ template: TemplateNote) -> String {
+        let winner = TemplateStore.winner(for: template, notes: notesTemplates, local: templates)
+        let state: String
+        if winner?.id == template.id { state = L10n.text("In Use") }
+        else if winner?.isFromNotes == true {
+            state = L10n.text("Kept · Available when the matching Notes template is removed")
+        } else {
+            state = L10n.text("Kept · Another template uses this name")
+        }
+        return template.sourceLabel + " · " + state
     }
 
     private func varBadges(_ specs: [TemplateVarSpec]) -> some View {
@@ -2023,12 +2105,11 @@ struct SettingsView: View {
 
     private var expansionPage: some View {
         VStack(alignment: .leading, spacing: 12) {
-            card("globe", L10n.text("Chrome Web Fields")) { ChromeFieldSettingsView() }
             card("textformat.abc", L10n.text("Selection Writing Tools")) {
                 Toggle(L10n.text("Show writing tools when text is selected"), isOn: $selAIEnabled)
                     .toggleStyle(.switch)
                 if selAIEnabled {
-                    Text(L10n.text("Press M twice quickly to open the tools. Without a selection you can type an instruction. This shortcut waits until text composition is finished."))
+                    Text(L10n.text("Press M twice within 0.35 seconds. Double M works on supported keyboard layouts and Apple Chinese input methods with composition finished. Click the selection button or use macOS Services when the shortcut is unavailable."))
                         .font(.caption).foregroundStyle(.secondary)
                     Picker(L10n.text("Scope"), selection: $selectionScope) {
                         Text(L10n.text("Notes Only")).tag(SelectionScope.notes)
@@ -2077,6 +2158,7 @@ struct SettingsView: View {
                                 } label: {
                                     Image(systemName: "minus.circle")
                                 }
+                                .accessibilityLabel(L10n.format("Remove %@ from App List", app))
                                 .buttonStyle(.borderless)
                                 .controlSize(.small)
                             }
@@ -2101,6 +2183,7 @@ struct SettingsView: View {
                         .font(.caption2).foregroundColor(.secondary)
                 }
             }
+            card("globe", L10n.text("Chrome Web Fields")) { ChromeFieldSettingsView() }
             card("keyboard", L10n.text("Keyword Expansion")) {
                 Toggle(L10n.text("Enable keyword expansion"), isOn: $kwEnabled).toggleStyle(.switch)
                 if kwEnabled {
@@ -2119,6 +2202,7 @@ struct SettingsView: View {
                             } label: {
                                 Image(systemName: "minus.circle")
                             }
+                            .accessibilityLabel(L10n.format("Remove Expansion %@", r.trigger))
                             .buttonStyle(.borderless)
                         }
                     }
@@ -2282,10 +2366,7 @@ struct SettingsView: View {
                 if let issue = notesAccessIssue { NotesAccessNoticeView(issue: issue) }
                 Label(keyboardRunning ? L10n.text("Keyboard navigation and keyword expansion: Listening") : L10n.text("Keyboard navigation and keyword expansion: Inactive. You can still click commands."),
                       systemImage: keyboardRunning ? "checkmark.circle" : "info.circle").font(.caption).foregroundColor(.secondary)
-                Text(L10n.text("Keyboard navigation uses Accessibility access."))
-                    .font(.caption).foregroundColor(.secondary)
-                Text(L10n.text("The note library and Notes templates require Full Disk Access. macOS requests Automation access the first time you create a note or read a note's identity or browser title."))
-                    .font(.caption).foregroundColor(.secondary)
+                permissionPurposes
                 HStack {
                     Button(L10n.text("Open Accessibility Settings")) {
                         NotesBridge.shared.openAccessibilityPrefs()
@@ -2296,26 +2377,7 @@ struct SettingsView: View {
                 }.controlSize(.small)
             }
             card("antenna.radiowaves.left.and.right", L10n.text("Connection Diagnostics")) {
-                HStack {
-                    Button {
-                        testActiveModel()
-                    } label: {
-                        Label(testingModel ? L10n.text("Testing generation…") : L10n.text("Test Active Model"), systemImage: "bolt.horizontal")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(testingModel || profiles.isEmpty)
-                    Spacer()
-                    if let p = Config.activeProfile {
-                        Text("\(p.name.isEmpty ? L10n.text("Untitled") : p.name) · \(p.model.isEmpty ? L10n.text("No model name") : p.model)")
-                            .font(.caption).foregroundColor(.secondary)
-                    }
-                }
-                Text(L10n.text("A short generation request verifies your model, credentials, and parameters. Fetch Models checks the model list endpoint."))
-                    .font(.caption2).foregroundColor(.secondary)
-                if let st = kwStatus {
-                    Text(st.message).font(.caption).foregroundColor(.orange)
-                }
+                Button(L10n.text("Open Model Settings")) { page = .model }
             }
         }
     }
@@ -2358,18 +2420,80 @@ struct SettingsView: View {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") { NSWorkspace.shared.open(url) }
     }
 
-    private func testActiveModel() {
-        testingModel = true
-        statusText = L10n.text("Testing whether the active model can generate a response…")
-        Task { @MainActor in
-            defer { testingModel = false }
-            do {
-                let configuration = try AIRequestConfiguration.current()
-                _ = try await AIService.complete(instruction: "请只回复 OK。", context: "", configuration: configuration)
-                statusText = L10n.format("%@ generated a response with the current settings.", configuration.model)
-            } catch {
-                statusText = L10n.format("Generation test failed: %@", error.localizedDescription)
+    private func connectionSetupIssue(_ profile: ModelProfile) -> String? {
+        do {
+            let config = try AIRequestConfiguration.configured(for: profile)
+            let host = URL(string: config.baseURL)?.host
+            let requiresKey = presets.contains {
+                URL(string: $0.base)?.host == host && host != nil && !AIRequestConfiguration.isLoopback(host ?? "")
             }
+            if requiresKey && config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return L10n.text("Enter the API key for this provider.")
+            }
+            return nil
+        } catch { return error.localizedDescription }
+    }
+
+    private func connectionTestControls(_ profile: ModelProfile) -> some View {
+        let issue = connectionSetupIssue(profile)
+        let testing = testingProfileID == profile.id
+        let failure = connectionFailures[profile.id]
+        let status = testing ? L10n.text("Testing…")
+            : verifiedProfiles.contains(profile.id) ? L10n.text("Connection Verified")
+            : failure != nil ? L10n.text("Connection Failed · Edit Profile")
+            : lastSavedProfiles?.contains(profile) == true ? L10n.text("Saved · Unverified")
+            : L10n.text("Unverified")
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text(status).font(.caption.bold())
+                Spacer()
+                Button(L10n.text("Test Connection")) { testModel(profile) }
+                    .disabled(testingProfileID != nil || issue != nil)
+            }
+            Text(L10n.format("Test message: “%@”", AIService.connectionTestMessage))
+                .font(.caption).foregroundStyle(.secondary)
+            if let hint = failure ?? issue {
+                Text(hint).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func cancelConnectionTest() {
+        connectionTestGeneration = UUID()
+        connectionTestTask?.cancel()
+        connectionTestTask = nil
+        testingProfileID = nil
+    }
+
+    private func invalidateConnectionTests() {
+        cancelConnectionTest()
+        verifiedProfiles.removeAll()
+        connectionFailures.removeAll()
+    }
+
+    private func testModel(_ profile: ModelProfile) {
+        guard testingProfileID == nil, connectionSetupIssue(profile) == nil,
+              let configuration = try? AIRequestConfiguration.configured(for: profile) else { return }
+        let generation = UUID()
+        connectionTestGeneration = generation
+        testingProfileID = profile.id
+        connectionFailures[profile.id] = nil
+        verifiedProfiles.remove(profile.id)
+        connectionTestTask = Task { @MainActor in
+            let failure: String?
+            do {
+                try await AIService.testConnection(configuration)
+                failure = nil
+            } catch { failure = AIService.connectionFailure(error, configuration: configuration) }
+            guard connectionTestGeneration == generation, !Task.isCancelled, profiles.contains(profile) else { return }
+            if let failure {
+                connectionFailures[profile.id] = failure
+                expandedIDs.insert(profile.id)
+            } else {
+                verifiedProfiles.insert(profile.id)
+            }
+            testingProfileID = nil
+            connectionTestTask = nil
         }
     }
 

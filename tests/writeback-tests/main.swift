@@ -1229,6 +1229,45 @@ Task { @MainActor in
         panel.hide()
     }
 
+    do {
+        let late = CompletionGate()
+        var round = 0
+        let request = SelectionAIRequest(conversationCompletion: { _, _, _ in
+            round += 1
+            if round == 1 { return "initial" }
+            if round == 2 { return await late.wait() }
+            if round == 3 { throw URLError(.cannotConnectToHost) }
+            return "latest"
+        })
+        let panel = SelectionAIPanel(request: request)
+        request.select(.service("source"))
+        panel.run(selectionQuickActions[0])
+        await request.task?.value
+        panel.updateResult("edited 📝")
+        _ = panel.selectReviewMode(.changes)
+        panel.beginFollowUp()
+        panel.customInstruction = "shorter"
+        panel.runCustom()
+        await late.waitUntilStarted()
+        let oldTask = request.task
+        panel.stopGeneration()
+        check(panel.phase == .review && panel.reviewMode == .changes && panel.result == "edited 📝",
+              "stop restores the same hand-edited draft and view")
+        panel.beginFollowUp()
+        check(panel.customInstruction == "shorter", "the unsatisfied follow-up instruction remains available")
+        panel.runCustom()
+        await request.task?.value
+        check(panel.result == "edited 📝" && panel.reviewMode == .changes,
+              "follow-up failure preserves manually edited text and review mode")
+        panel.regenerate()
+        await request.task?.value
+        late.finish("obsolete")
+        await oldTask?.value
+        check(panel.result == "latest" && panel.reviewMode == .preview,
+              "late cancelled success cannot overwrite a newer retry")
+        panel.hide()
+    }
+
     // Chrome/Safari follow-up submission cancels if phase moves or result changes before commit.
     do {
         var submitted: [(ResultWriteAction, String, () -> Bool)] = []

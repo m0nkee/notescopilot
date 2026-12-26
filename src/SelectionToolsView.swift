@@ -20,6 +20,23 @@ final class SelectionKeyPanel: NSPanel {
 
     deinit { NotificationCenter.default.removeObserver(self) }
 
+    var reviewScrollPositions: [NSPoint] {
+        scrollViews(in: contentView).map { $0.contentView.bounds.origin }
+    }
+
+    func restoreReviewScroll(_ positions: [NSPoint]) {
+        for (scroll, point) in zip(scrollViews(in: contentView), positions) {
+            scroll.contentView.scroll(to: scroll.contentView.constrainBoundsRect(
+                NSRect(origin: point, size: scroll.contentView.bounds.size)).origin)
+            scroll.reflectScrolledClipView(scroll.contentView)
+        }
+    }
+
+    private func scrollViews(in view: NSView?) -> [NSScrollView] {
+        guard let view else { return [] }
+        return ([view as? NSScrollView].compactMap { $0 }) + view.subviews.flatMap { scrollViews(in: $0) }
+    }
+
     func focusInstruction() -> Bool {
         // Returning from review creates a fresh hosting view. Attach its
         // native field before routing a rapidly following I keystroke.
@@ -191,13 +208,14 @@ final class SelectionLauncherButton: NSButton {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override var needsPanelToBecomeKey: Bool { false }
 
-    init(target: AnyObject, action: Selector) {
+    init(target: AnyObject, action: Selector, showsDoubleM: Bool = true) {
         super.init(frame: NSRect(origin: .zero, size: Self.size))
         let label = Self.displayName
         title = label
         setAccessibilityLabel(label)
-        toolTip = L10n.format("Open %@ (M M)", label)
-        setAccessibilityHelp(L10n.format("Press M twice to open %@", label))
+        toolTip = showsDoubleM ? L10n.format("Open %@ (M M)", label) : label
+        setAccessibilityHelp(L10n.text(showsDoubleM ? "Press M twice within 0.35 seconds, or click."
+                                                        : "Click to open Writing Tools."))
         image = NSImage(systemSymbolName: "book", accessibilityDescription: nil)
         symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
         imagePosition = .imageLeading
@@ -209,10 +227,12 @@ final class SelectionLauncherButton: NSButton {
             .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize, weight: .semibold),
             .foregroundColor: NSColor.labelColor
         ])
-        caption.append(NSAttributedString(string: "   M M", attributes: [
-            .font: NSFont.monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium),
-            .foregroundColor: NSColor.labelColor
-        ]))
+        if showsDoubleM {
+            caption.append(NSAttributedString(string: "   M M", attributes: [
+                .font: NSFont.monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium),
+                .foregroundColor: NSColor.labelColor
+            ]))
+        }
         attributedTitle = caption
         self.target = target
         self.action = action
@@ -245,6 +265,7 @@ struct SelectionToolsView: View {
     @ObservedObject var model: SelectionAIPanel
     var idealWidth: CGFloat
     var measuring = false
+    @AccessibilityFocusState private var followUpFocused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -261,6 +282,9 @@ struct SelectionToolsView: View {
                     }
                     .padding(-4) // Leave room for native focus rings outside a control's bounds.
                 }
+            }
+            if model.phase == .working {
+                generationActions
             }
             if model.phase == .review {
                 ViewThatFits(in: .horizontal) {
@@ -281,6 +305,9 @@ struct SelectionToolsView: View {
                minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
         .environment(\.locale, localization.locale)
         .controlSize(.small)
+        .onAppear {
+            if model.returnedFromFollowUp && model.reviewMode != .edit { followUpFocused = true }
+        }
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.secondary.opacity(0.22)))
     }
@@ -290,14 +317,10 @@ struct SelectionToolsView: View {
             switch model.phase {
             case .menu: menu
             case .working:
-                if !model.isStandaloneSession { excerpt }
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(model.action.map { L10n.format("Running %@…", $0.displayName) }
-                         ?? L10n.text("Working…"))
-                    Spacer()
-                    Button(L10n.text("Cancel"), action: model.dismiss)
-                }
+                if model.hasPreviousDraft {
+                    Text(verbatim: model.result)
+                        .font(.callout).lineLimit(3).accessibilityLabel(L10n.text("Previous draft"))
+                } else if !model.isStandaloneSession { excerpt }
             case .review: review(compact: width < 400)
             case .unavailable:
                 feedback
@@ -306,6 +329,21 @@ struct SelectionToolsView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+
+    private var generationActions: some View {
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.small).accessibilityHidden(true)
+            Text(model.isRunningFollowUp ? L10n.text("Following up…")
+                 : model.action.map { L10n.format("Running %@…", $0.displayName) } ?? L10n.text("Working…"))
+                .font(.caption).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            if model.hasPreviousDraft {
+                Button(L10n.text(model.isRunningFollowUp ? "Stop Follow-up" : "Stop Generation"), action: model.stopGeneration)
+            } else {
+                Button(L10n.text("Cancel"), action: model.dismiss)
+            }
+        }
     }
 
     private var header: some View {
@@ -331,30 +369,30 @@ struct SelectionToolsView: View {
 
     private var menu: some View {
         Group {
-            if !model.isStandaloneSession {
-                excerpt
-                if !model.isChromeSession { explainContext }
-            }
-            if model.isChromeSession {
-                Text(L10n.text(model.isComposingFollowUp
-                    ? "Your follow-up and this conversation use the configured writing model."
-                    : model.isStandaloneSession
-                        ? "Drafting sends your instruction to the configured writing model."
-                        : "Running a writing action sends your selection to the configured writing model."))
-                    .font(.caption).foregroundStyle(.secondary)
-            }
             if model.isComposingFollowUp {
-                Text(verbatim: model.result).font(.callout).foregroundStyle(.secondary)
-                    .lineLimit(3).frame(maxWidth: .infinity, alignment: .leading)
+                Text(verbatim: model.result)
+                    .font(.callout).foregroundStyle(.secondary)
+                    .lineLimit(1).accessibilityLabel(L10n.text("Previous draft"))
+                instructionField
+                Text(L10n.format("Follow-up, draft and conversation → %@", model.modelDestination))
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                if model.isStandaloneSession {
+                    Text(L10n.format("Instruction → %@", model.modelDestination))
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    excerpt
+                    Text(L10n.format("Selected text → %@", model.modelDestination))
+                        .font(.caption).foregroundStyle(.secondary)
+                    if !model.isChromeSession {
+                        Text(L10n.text("The draft can be copied and pasted into your original app."))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                instructionField
             }
-            HStack(spacing: 6) {
-                if !model.isStandaloneSession { keyHint(SelectionKeyPanel.instructionKey) }
-                SelectionInstructionField(text: $model.customInstruction, standalone: model.isStandaloneSession,
-                                          followUp: model.isComposingFollowUp, submit: model.runCustom)
-                    .frame(maxWidth: .infinity)
-                Button(action: model.runCustom) { Image(systemName: "arrow.right") }
-                    .accessibilityLabel(L10n.text("Run Custom Instruction"))
-                    .disabled(model.customInstruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            if model.hasPreviousDraft {
+                Button(L10n.text("Return to Previous Draft"), action: model.returnToDraft)
             }
             if !model.isStandaloneSession {
                 Divider()
@@ -371,6 +409,7 @@ struct SelectionToolsView: View {
                             }
                         }
                     }
+                    if group == .read && !model.isChromeSession { explainContext }
                 }
             }
             if !model.formats.isEmpty {
@@ -390,29 +429,49 @@ struct SelectionToolsView: View {
         }
     }
 
+    private var instructionField: some View {
+        HStack(spacing: 6) {
+            if !model.isStandaloneSession { keyHint(SelectionKeyPanel.instructionKey) }
+            SelectionInstructionField(text: $model.customInstruction, standalone: model.isStandaloneSession,
+                                      followUp: model.isComposingFollowUp, submit: model.runCustom)
+                .frame(maxWidth: .infinity)
+            Button(action: model.runCustom) { Image(systemName: "arrow.right") }
+                .accessibilityLabel(L10n.text(model.isComposingFollowUp ? "Send Follow-up" : "Run Custom Instruction"))
+                .disabled(model.customInstruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+    }
+
     private var excerpt: some View {
         Text(verbatim: model.original).font(.callout).foregroundStyle(.secondary)
             .lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func option(_ label: String, _ key: WritableKeyPath<ExplainOptions, Bool>, enabled: Bool = true) -> some View {
-        Toggle(L10n.text(label), isOn: Binding(get: { model.explainOptions[keyPath: key] },
+        Toggle(L10n.text(label), isOn: Binding(get: { enabled && model.explainOptions[keyPath: key] },
                                               set: { model.setExplainOption(key, $0) })).disabled(!enabled)
     }
 
     private var explainContext: some View {
-        let preview = model.explainPreview
+        let preview = model.phase == .menu ? model.explainPreview : model.explainSent
+        let fields = [(preview.application != nil, "Source"), (preview.title != nil, "Title"),
+                      (preview.hasNearbyText, "Nearby text")].compactMap { enabled, label in
+            enabled ? L10n.text(label) : nil
+        }
         return VStack(alignment: .leading, spacing: 6) {
             Button(action: model.toggleExplainPreview) {
                 HStack(spacing: 4) {
                     Image(systemName: model.explainExpanded ? "chevron.down" : "chevron.right")
-                    Text(L10n.text(preview.fields.isEmpty ? "Context: selection only" : "Context: selection + reference"))
+                    Text(fields.isEmpty ? L10n.text("Explain Reference · Selection Only")
+                         : L10n.format("Explain Reference · %@", fields.joined(separator: " · ")))
                 }
             }
             .buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
-            .help(L10n.text("Preview what Explain will send"))
+            .accessibilityValue(L10n.text(model.explainExpanded ? "Expanded" : "Collapsed"))
+            .help(L10n.text(model.phase == .menu ? "Preview what Explain will send" : "Reference sent with Explain"))
             if model.explainExpanded {
                 if model.phase == .menu {
+                    Text(L10n.text("These options apply only to Explain."))
+                        .font(.caption).foregroundStyle(.secondary)
                     HStack {
                         option("Source", \.source, enabled: model.explainAvailable.application != nil)
                         option("Title", \.title, enabled: model.explainOptions.source && model.explainAvailable.title != nil)
@@ -420,6 +479,9 @@ struct SelectionToolsView: View {
                             option("Nearby text", \.nearby)
                         }
                     }
+                }
+                if model.phase == .review {
+                    Text(L10n.format("Sent to %@", model.sentDestination)).font(.caption)
                 }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 4) {
@@ -430,14 +492,14 @@ struct SelectionToolsView: View {
                         previewField("After selection", preview.after)
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }.frame(height: 110)
-                .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
-                    model.updateOpenExplainPreview()
-                }
                 if model.phase == .menu && model.canRememberExplain {
                     Button(L10n.text(model.explainSaved ? "Saved for this app" : "Remember Explain options for this app"),
                            action: model.rememberExplain).disabled(model.explainSaved)
                 }
             }
+        }
+        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
+            model.updateOpenExplainPreview()
         }
     }
 
@@ -453,7 +515,7 @@ struct SelectionToolsView: View {
         switch mode {
         case .preview: title = "Preview"
         case .edit: title = "Edit"
-        case .original: title = "Original"
+        case .original: title = compact ? "Original" : "Original Selection"
         case .changes:
             if model.reviewMode == .changes { title = compact ? "Hide Diff" : "Hide Changes" }
             else { title = compact ? "Diff" : "Show Changes" }
@@ -463,7 +525,9 @@ struct SelectionToolsView: View {
 
     private func review(compact: Bool) -> some View {
         Group {
-            if model.explaining && !model.isChromeSession { explainContext }
+            if model.explaining && !model.isChromeSession && model.hasSentExplain {
+                explainContext
+            }
             if model.isChromeSession {
                 Text(model.browserFieldReviewHint)
                     .font(.caption).foregroundStyle(.secondary)
@@ -473,7 +537,8 @@ struct SelectionToolsView: View {
                     get: { model.reviewMode }, set: { model.selectReviewMode($0) }
                 )) {
                     ForEach(model.reviewModes, id: \.self) { mode in
-                        Text(verbatim: modeLabel(mode, compact: compact)).tag(mode)
+                        Text(verbatim: modeLabel(mode, compact: compact))
+                            .accessibilityLabel(Text(verbatim: modeLabel(mode, compact: false))).tag(mode)
                     }
                 }
                 .labelsHidden().pickerStyle(.segmented)
@@ -487,28 +552,44 @@ struct SelectionToolsView: View {
                     .frame(minHeight: 44, idealHeight: 124, maxHeight: .infinity)
                     .background(.background.opacity(0.7), in: RoundedRectangle(cornerRadius: 5))
                 case .changes:
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 2) {
-                            ForEach(model.diffLines) { line in
-                                HStack(alignment: .top, spacing: 6) {
-                                    Text(verbatim: line.kind == .removed ? "-" : line.kind == .added ? "+" : " ")
-                                        .font(.system(.caption, design: .monospaced))
-                                        .frame(width: 12)
-                                    Text(verbatim: line.text)
-                                        .font(.system(.caption, design: .monospaced))
-                                        .textSelection(.enabled)
+                    if let lines = model.diffLines {
+                        Text(L10n.text("Line-by-line comparison")).font(.caption).foregroundStyle(.secondary)
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 2) {
+                                ForEach(lines) { line in
+                                    HStack(alignment: .top, spacing: 6) {
+                                        Text(verbatim: line.kind == .removed ? "-" : line.kind == .added ? "+" : " ")
+                                            .font(.system(.caption, design: .monospaced))
+                                            .frame(width: 12)
+                                        Text(verbatim: line.text)
+                                            .font(.system(.caption, design: .monospaced))
+                                            .textSelection(.enabled)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 6).padding(.vertical, 1)
+                                    .accessibilityElement(children: .ignore)
+                                    .accessibilityLabel(Text(verbatim: line.text))
+                                    .accessibilityValue(L10n.text(line.kind == .removed ? "Removed" : line.kind == .added ? "Added" : "Unchanged"))
+                                    .background(line.kind == .removed ? Color.red.opacity(0.12)
+                                                : line.kind == .added ? Color.green.opacity(0.12) : Color.clear)
                                 }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 6).padding(.vertical, 1)
-                                .background(line.kind == .removed ? Color.red.opacity(0.12)
-                                            : line.kind == .added ? Color.green.opacity(0.12) : Color.clear)
                             }
+                            .padding(6)
                         }
-                        .padding(6)
+                        .frame(minHeight: 44, idealHeight: 124, maxHeight: .infinity)
+                        .background(.background.opacity(0.7), in: RoundedRectangle(cornerRadius: 5))
+                    } else {
+                        Text(L10n.text("Draft too long for a line-by-line comparison (over 1,000 lines)."))
+                            .font(.callout)
+                        HStack {
+                            Button(L10n.text("Original Selection")) { model.selectReviewMode(.original) }
+                            Button(L10n.text("Preview")) { model.selectReviewMode(.preview) }
+                        }
                     }
-                    .frame(minHeight: 44, idealHeight: 124, maxHeight: .infinity)
-                    .background(.background.opacity(0.7), in: RoundedRectangle(cornerRadius: 5))
                 case .original:
+                    shortcutButton(L10n.text("Copy Original Selection"), key: SelectionReviewKey.copy.rawValue) {
+                        model.copy(original: true)
+                    }
                     ScrollView {
                         Text(verbatim: model.original)
                             .textSelection(.enabled)
@@ -545,35 +626,50 @@ struct SelectionToolsView: View {
                     NotificationCenter.default.post(name: .init("nc.openSettings"), object: nil)
                 }
             }
-            shortcutButton(L10n.text(model.isStandaloneSession ? "Edit Instruction" : "Back to Tools"),
-                           key: SelectionReviewKey.back.rawValue, symbol: compact ? "arrow.uturn.backward" : nil,
-                           action: model.chooseAnotherTool)
-            if model.action != nil {
-                shortcutButton(L10n.text(model.result.isEmpty ? "Retry" : "Regenerate"),
-                               key: SelectionReviewKey.generate.rawValue, symbol: compact ? "arrow.clockwise" : nil,
-                               action: model.regenerate)
+            if compact && !model.result.isEmpty {
+                Menu {
+                    Button(L10n.text(model.isStandaloneSession ? "Edit Instruction" : "Back to Tools"), action: model.chooseAnotherTool)
+                    if model.action != nil { Button(L10n.text("Regenerate"), action: model.regenerate) }
+                    if model.canInsert { Button(L10n.text(model.canAppendInChrome ? "Append" : "Insert"), action: model.insertResult) }
+                    if model.canWrite { Button(L10n.text("Replace")) { model.writeResult(append: false) } }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .fixedSize()
+                .accessibilityLabel(L10n.text("More Writing Actions"))
+                .help(L10n.text("More Writing Actions"))
+            } else {
+                shortcutButton(L10n.text(model.isStandaloneSession ? "Edit Instruction" : "Back to Tools"),
+                               key: SelectionReviewKey.back.rawValue, symbol: compact ? "arrow.uturn.backward" : nil,
+                               action: model.chooseAnotherTool)
+                if model.action != nil {
+                    shortcutButton(L10n.text(model.result.isEmpty ? "Retry" : "Regenerate"),
+                                   key: SelectionReviewKey.generate.rawValue, symbol: compact ? "arrow.clockwise" : nil,
+                                   action: model.regenerate)
+                }
             }
             if !model.result.isEmpty {
                 Spacer(minLength: 4)
                 if model.canFollowUp {
                     shortcutButton(L10n.text("Follow Up"), key: SelectionReviewKey.followUp.rawValue,
-                                   symbol: compact ? "bubble.left" : nil, action: model.beginFollowUp)
+                                   action: model.beginFollowUp)
+                    .accessibilityFocused($followUpFocused)
                 }
-                if model.canInsert {
+                if model.canInsert && !compact {
                     shortcutButton(L10n.text(model.canAppendInChrome ? "Append" : "Insert"),
                                    key: SelectionReviewKey.insert.rawValue, primary: !model.canWrite,
                                    symbol: compact ? "arrow.down.to.line" : nil, action: model.insertResult)
                         .help(model.insertHint)
                 }
-                if model.canWrite {
+                if model.canWrite && !compact {
                     shortcutButton(L10n.text("Replace"), key: SelectionReviewKey.replace.rawValue,
                                    primary: model.action?.group == .edit,
                                    symbol: compact ? "arrow.left.arrow.right" : nil) { model.writeResult(append: false) }
                 }
-                let copyTitle = model.reviewMode == .original ? "Copy Original" : "Copy Result"
-                shortcutButton(L10n.text(copyTitle), key: SelectionReviewKey.copy.rawValue,
-                               primary: !(model.canInsert || (model.canWrite && model.action?.group == .edit)),
-                               symbol: compact ? "doc.on.doc" : nil) { model.copyPreview() }
+                shortcutButton(L10n.text("Copy Result"), key: model.reviewMode == .original ? "" : SelectionReviewKey.copy.rawValue,
+                               primary: compact || !(model.canInsert || (model.canWrite && model.action?.group == .edit))) {
+                    model.copy(original: false)
+                }
             }
         }
     }
@@ -588,13 +684,13 @@ struct SelectionToolsView: View {
         let button = Button(action: action) {
             HStack(spacing: 4) {
                 if let symbol { Image(systemName: symbol) } else { Text(verbatim: title).lineLimit(1) }
-                keyHint(key)
+                if !key.isEmpty { keyHint(key) }
             }
         }
         .fixedSize(horizontal: true, vertical: false)
         .accessibilityLabel(Text(verbatim: title))
-        .accessibilityHint(Text(L10n.format("Shortcut %@", key.uppercased())))
-        .help(L10n.format("%@ (%@)", title, key.uppercased()))
+        .accessibilityHint(Text(key.isEmpty ? "" : L10n.format("Shortcut %@", key.uppercased())))
+        .help(key.isEmpty ? title : L10n.format("%@ (%@)", title, key.uppercased()))
         if primary { button.buttonStyle(.borderedProminent) } else { button }
     }
 

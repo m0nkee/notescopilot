@@ -78,7 +78,7 @@ do {
     let suite = "test-explain-options-" + UUID().uuidString, app = "test.bundle"
     let prefs = UserDefaults(suiteName: suite)!
     defer { prefs.removePersistentDomain(forName: suite) }
-    let initial = ExplainOptions(source: true, title: true, nearby: false)
+    let initial = ExplainOptions()
     let key = "nc.explain.options." + app
     check(ExplainOptions.saved(for: app, in: prefs) == initial && prefs.object(forKey: key) == nil,
           "without a saved preference Explain includes verified source and leaves nearby text off")
@@ -147,10 +147,18 @@ do {
 
 do {
     let lines = SelectionDiff.lines(original: "第一行\n第二行\n第三行", result: "第一行\n修改后的第二行\n第三行\n新增")
-    check(lines.map(\.kind) == [.same, .removed, .added, .same, .added], "选区评审差异保留上下文并标记增删")
-    check(lines.map(\.text) == ["第一行", "第二行", "修改后的第二行", "第三行", "新增"], "选区评审差异文本顺序稳定")
+    check(lines?.map(\.kind) == [.same, .removed, .added, .same, .added], "选区评审差异保留上下文并标记增删")
+    check(lines?.map(\.text) == ["第一行", "第二行", "修改后的第二行", "第三行", "新增"], "选区评审差异文本顺序稳定")
     let empty = SelectionDiff.lines(original: "", result: "新结果")
-    check(empty.map(\.kind) == [.added], "原文为空时差异全部标记为新增")
+    check(empty?.map(\.kind) == [.added], "原文为空时差异全部标记为新增")
+    let oversized = Array(repeating: "line", count: 1_001).joined(separator: "\n")
+    check(SelectionDiff.lines(original: oversized, result: "one") == nil
+          && SelectionDiff.lines(original: "one", result: oversized) == nil,
+          "either side over the limit yields no comparison")
+    let mixed = SelectionDiff.lines(original: "🙂\r\n\r\n1. 中文", result: "🙂\n\n1. 中文。")
+    check(mixed?.map(\.kind) == [.same, .same, .removed, .added] && mixed?[1].text == "",
+          "comparison recognizes CRLF, emoji, empty lines and a punctuation-only edit")
+
 }
 
 // ---- 1. 无选中：任何状态回 idle 并隐藏 ----

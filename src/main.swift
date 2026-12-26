@@ -135,7 +135,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         AXSlashWatcher.shared.startIfNeeded()
         SelectionWatcher.shared.startIfNeeded()
         TemplateSeeder.ensureSeeded()
-        retryNotesStore()
         Task { await AppUpdater.shared.checkIfNeeded() }
         updateTimer = Timer.scheduledTimer(withTimeInterval: 60 * 60, repeats: true) { _ in
             Task { @MainActor in await AppUpdater.shared.checkIfNeeded() }
@@ -487,7 +486,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func revealPanel(captureContext: Bool = true) {
         startRegularFeaturesIfNeeded()
         if captureContext && startBackgroundServices {
-            let target = NotesBridge.shared.readNotesSnapshot()
+            let notes = NotesBridge.shared
+            let target = notes.canIdentifyNoteWithoutPrompt ? notes.readNotesSnapshot() : nil
             let context = target.flatMap { NotesBridge.context(in: $0) }
             let fromThisApp = NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier
             if !fromThisApp, let app = NSWorkspace.shared.frontmostApplication {
@@ -565,11 +565,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                              backing: .buffered, defer: false)
             w.title = L10n.text("Note Library · NotesCopilot")
             w.isReleasedWhenClosed = false
+            w.contentMinSize = NSSize(width: 360, height: 320)
             w.contentView = NSHostingView(rootView: LibraryView())
             w.center()
             libraryWindow = w
         }
         if let window = libraryWindow { present(window) }
+    }
+
+    func ensureNotesTemplatesLoaded() {
+        guard notesStoreFailure == nil else { return }
+        retryNotesStore()
     }
 
     @objc func retryNotesStore() {

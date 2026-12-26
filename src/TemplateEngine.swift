@@ -54,6 +54,7 @@ struct TemplateExpansionPlan: Equatable {
     /// 原始正文范围；富文本展开后按这些范围调整原生样式，避免再次执行变量。
     var replacements: [TemplateTextReplacement] = []
 
+    var missingInputs = 0
     var hasInteractive: Bool { !asks.isEmpty || !ais.isEmpty }
 }
 
@@ -98,7 +99,7 @@ enum TemplateEngine {
     static func plan(_ content: String,
                      selection: String = "",
                      clipboard: String = "",
-                     now: Date = Date()) -> TemplateExpansionPlan {
+                     now: Date = Date(), keepMissingInputs: Bool = false) -> TemplateExpansionPlan {
         guard let re = try? NSRegularExpression(pattern: varPattern) else {
             return TemplateExpansionPlan(text: content, asks: [:], ais: [:])
         }
@@ -125,6 +126,7 @@ enum TemplateEngine {
         }
 
         var result = content
+        var missingInputs = 0
         var replacements: [TemplateTextReplacement] = []
         for (i, m) in matches.reversed().enumerated() {
             let mi = matches.count - 1 - i
@@ -143,10 +145,13 @@ enum TemplateEngine {
                 replacement = formatDate(now, format: spec.argument.isEmpty ? "yyyy-MM-dd" : spec.argument)
             case .time:
                 replacement = formatDate(now, format: spec.argument.isEmpty ? "HH:mm" : spec.argument)
-            case .selection:
-                replacement = selection
-            case .clipboard:
-                replacement = clipboard
+            case .selection, .clipboard:
+                let value = spec.kind == .selection ? selection : clipboard
+                if keepMissingInputs && value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    missingInputs += 1
+                    continue
+                }
+                replacement = value
             case .ask, .ai:
                 // 哨兵占位：等 ask 输入 / ai 生成后回填
                 let s = slotByMatch[mi] ?? 0
@@ -157,7 +162,8 @@ enum TemplateEngine {
                                                         slot: slotByMatch[mi],
                                                         fallback: "{{\(spec.kind.rawValue):\(spec.argument)}}"))
         }
-        return TemplateExpansionPlan(text: result, asks: asks, ais: ais, replacements: replacements.reversed())
+        return TemplateExpansionPlan(text: result, asks: asks, ais: ais, replacements: replacements.reversed(),
+                                     missingInputs: missingInputs)
     }
 
     /// m.location 前一个字符是否为转义反斜杠
@@ -315,6 +321,8 @@ private final class TemplateCancellationToken: @unchecked Sendable {
 enum TemplateRunner {
     typealias Ask = @MainActor (String) async -> String?
     typealias Completion = @MainActor (String, String) async throws -> String
+    enum MissingDecision { case cancel, keepPlaceholders, retry }
+    typealias ResolveMissing = @MainActor (Int, String?) -> MissingDecision
 
     struct Output {
         let text: String
@@ -340,11 +348,12 @@ enum TemplateRunner {
                     clipboard: String? = nil,
                     ask: Ask? = nil,
                     complete: Completion? = nil,
+                    resolveMissing: ResolveMissing? = nil,
                     isOperationValid: @escaping () -> Bool = { true },
                     insert: @escaping (String) -> Void,
                     onError: @escaping (String) -> Void) -> Task<Void, Never> {
         start(template, selection: selection, clipboard: clipboard, ask: ask, complete: complete,
-              isOperationValid: isOperationValid, insert: { text, _, _ in insert(text) }, onError: onError)
+              resolveMissing: resolveMissing, isOperationValid: isOperationValid, insert: { text, _, _ in insert(text) }, onError: onError)
     }
 
     @discardableResult
@@ -353,20 +362,25 @@ enum TemplateRunner {
                         clipboard: String? = nil,
                         ask: Ask? = nil,
                         complete: Completion? = nil,
+                        resolveMissing: ResolveMissing? = nil,
                         isOperationValid: @escaping () -> Bool = { true },
                         insert: @escaping (String, String?) -> Void,
                         onError: @escaping (String) -> Void) -> Task<Void, Never> {
         start(template, selection: selection, clipboard: clipboard, ask: ask, complete: complete,
-              isOperationValid: isOperationValid, insert: { text, html, _ in insert(text, html) }, onError: onError)
+              resolveMissing: resolveMissing, isOperationValid: isOperationValid, insert: { text, html, _ in insert(text, html) }, onError: onError)
     }
 
     private static func start(_ template: TemplateNote,
                               selection: String, clipboard: String?, ask: Ask?, complete: Completion?,
+                              resolveMissing: ResolveMissing?,
+                              validateDraft: @escaping () -> Bool = { true },
                               isOperationValid: @escaping () -> Bool,
                               insert: @escaping (String, String?, @escaping () -> Bool) async -> Void,
                               onError: @escaping (String) -> Void) -> Task<Void, Never> {
-        let clip = clipboard ?? NSPasteboard.general.string(forType: .string) ?? ""
-        let plan = TemplateEngine.plan(template.content, selection: selection, clipboard: clip)
+        let usesClipboard = TemplateEngine.specs(in: template.content).contains { $0.kind == .clipboard }
+        let clip = clipboard ?? (usesClipboard ? NSPasteboard.general.string(forType: .string) : nil) ?? ""
+        let plan = TemplateEngine.plan(template.content, selection: selection, clipboard: clip,
+                                       keepMissingInputs: resolveMissing != nil)
         // 在 Task/ask 开始前抓取，设置切换不会改变本次运行的任一 AI 请求。
         let complete = snapshotCompletion(for: plan, injected: complete)
         let id = UUID()
@@ -379,12 +393,28 @@ enum TemplateRunner {
                 do {
                     try Task.checkCancellation()
                     guard valid() else { return }
-                    let output = try await execute(plan, selection: selection, ask: ask, complete: complete)
-                    try Task.checkCancellation()
-                    guard valid() else { return }
-                    if let error = output.firstError { onError(error) }
-                    try Task.checkCancellation()
-                    guard valid() else { return }
+                    let answers = try await collectAnswers(plan, ask: ask)
+                    var ais: [Int: String] = [:]
+                    while true {
+                        guard valid(), validateDraft() else { return }
+                        let error = try await fillAI(plan, selection: selection, complete: complete, ais: &ais,
+                                                     isOperationValid: valid)
+                        guard valid() else { return }
+                        let missing = plan.missingInputs + plan.asks.count - answers.count + plan.ais.count - ais.count
+                        if missing == 0 { break }
+                        let decision = resolveMissing?(missing, error) ?? .cancel
+                        if let error { onError(error) }
+                        guard valid(), validateDraft() else { return }
+                        switch decision {
+                        case .cancel: return
+                        case .keepPlaceholders: break
+                        case .retry:
+                            if ais.count < plan.ais.count { continue }
+                            return
+                        }
+                        break
+                    }
+                    let output = makeOutput(plan, answers: answers, ais: ais)
                     let text: String
                     let html: String
                     if let source = template.sourceDocument, source.text == template.content, source.isComplete {
@@ -412,8 +442,14 @@ enum TemplateRunner {
                         selection: String,
                         ask: Ask? = nil,
                         complete: Completion? = nil) async throws -> Output {
-        try Task.checkCancellation()
-        let complete = snapshotCompletion(for: plan, injected: complete)
+        let answers = try await collectAnswers(plan, ask: ask)
+        var ais: [Int: String] = [:]
+        let error = try await fillAI(plan, selection: selection,
+                                     complete: snapshotCompletion(for: plan, injected: complete), ais: &ais)
+        return makeOutput(plan, answers: answers, ais: ais, firstError: error)
+    }
+
+    private static func collectAnswers(_ plan: TemplateExpansionPlan, ask: Ask?) async throws -> [Int: String] {
         var answers: [Int: String] = [:]
         for slot in plan.asks.keys.sorted() {
             try Task.checkCancellation()
@@ -423,18 +459,27 @@ enum TemplateRunner {
             else { answer = askUser(question: question) }
             try Task.checkCancellation()
             guard let answer else { throw CancellationError() }
-            answers[slot] = answer
+            if !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { answers[slot] = answer }
         }
 
-        var ais: [Int: String] = [:]
+        return answers
+    }
+
+    private static func fillAI(_ plan: TemplateExpansionPlan, selection: String, complete: Completion?,
+                               ais: inout [Int: String], isOperationValid: () -> Bool = { true }) async throws -> String? {
         var firstError: String?
         if let complete {
-            for slot in plan.ais.keys.sorted() {
+            for slot in plan.ais.keys.sorted() where ais[slot] == nil {
                 try Task.checkCancellation()
+                guard isOperationValid() else { throw CancellationError() }
                 let instruction = plan.ais[slot] ?? ""
                 do {
-                    ais[slot] = try await complete(instruction, selection)
+                    let reply = try await complete(instruction, selection)
                     try Task.checkCancellation()
+                    guard !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        throw APIError(status: -2, message: L10n.text("The model returned no text. Try again."))
+                    }
+                    ais[slot] = reply
                 } catch {
                     try Task.checkCancellation()
                     if error is CancellationError || (error as? URLError)?.code == .cancelled {
@@ -447,7 +492,12 @@ enum TemplateRunner {
             }
         }
         try Task.checkCancellation()
-        return Output(text: TemplateEngine.render(plan, answers: answers, ais: ais), firstError: firstError,
+        return firstError
+    }
+
+    private static func makeOutput(_ plan: TemplateExpansionPlan, answers: [Int: String],
+                                   ais: [Int: String], firstError: String? = nil) -> Output {
+        Output(text: TemplateEngine.render(plan, answers: answers, ais: ais), firstError: firstError,
                       replacements: TemplateEngine.resolvedReplacements(plan, answers: answers, ais: ais))
     }
 
@@ -477,6 +527,37 @@ enum TemplateRunner {
         return resp == .alertFirstButtonReturn ? field.stringValue : nil
     }
 
+    private static func confirmDataUse(_ template: TemplateNote) -> Bool {
+        let kinds = Set(TemplateEngine.specs(in: template.content).map(\.kind))
+        guard kinds.contains(.clipboard) || kinds.contains(.ai) else { return true }
+        let alert = NSAlert()
+        alert.messageText = L10n.format("Run template /%@?", template.commandName)
+        var details: [String] = []
+        if kinds.contains(.clipboard) { details.append(L10n.text("Reads the clipboard to fill this template.")) }
+        if kinds.contains(.ai) {
+            details.append(L10n.format("Sends the template’s AI instructions and current context to %@.",
+                                       AIRequestConfiguration.destination(for: Config.activeProfile)))
+        }
+        alert.informativeText = details.joined(separator: "\n")
+        alert.addButton(withTitle: L10n.text("Cancel"))
+        alert.addButton(withTitle: L10n.text("Continue"))
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
+    private static func reviewMissing(_ count: Int, error: String?) -> MissingDecision {
+        let alert = NSAlert()
+        alert.messageText = L10n.format("Unfilled template fields: %lld", Int64(count))
+        alert.informativeText = L10n.text("The draft is still unchanged. You can keep placeholders or cancel. Retry attempts only failed AI fields.")
+        alert.addButton(withTitle: L10n.text("Cancel"))
+        alert.addButton(withTitle: L10n.text("Keep Placeholders"))
+        if error != nil { alert.addButton(withTitle: L10n.text("Retry")) }
+        switch alert.runModal() {
+        case .alertSecondButtonReturn: return .keepPlaceholders
+        case .alertThirdButtonReturn: return .retry
+        default: return .cancel
+        }
+    }
+
     /// 全局斜杠通道：入口绑定原笔记与光标，异步完成时拒绝失效目标。
     @discardableResult
     static func runInNotes(_ template: TemplateNote,
@@ -485,6 +566,7 @@ enum TemplateRunner {
                            clipboard: String? = nil,
                            ask: Ask? = nil,
                            complete: Completion? = nil,
+                           resolveMissing: ResolveMissing? = nil,
                            target: NotesBridge.SelectionSnapshot? = nil,
                            replacementRange: CFRange? = nil,
                            isOperationValid: @escaping () -> Bool = { true },
@@ -494,7 +576,11 @@ enum TemplateRunner {
             report(L10n.text("Template insertion was canceled because the original cursor in Notes couldn't be found."))
             return nil
         }
+        let production = bridge === NotesBridge.shared && ask == nil && complete == nil && clipboard == nil
+        if production && !confirmDataUse(template) { return nil }
         return start(template, selection: selection, clipboard: clipboard, ask: ask, complete: complete,
+                     resolveMissing: resolveMissing ?? (production ? reviewMissing : nil),
+                     validateDraft: { !production || bridge.readNotesSnapshot().map(target.matches) == true },
                      isOperationValid: isOperationValid, insert: { text, html, valid in
             // 保持任务运行直到桥接结束；Task.cancel 会同步使 durable token 失效，
             // DispatchQueue 的回调只检查 token，不读取自己的 Task.isCancelled。

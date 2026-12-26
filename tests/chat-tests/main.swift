@@ -2,6 +2,12 @@
 // All HTTP is intercepted; all configuration reads use synthetic argument-domain values.
 import Foundation
 import AppKit
+
+private func connectionTestMessages(_ configuration: AIRequestConfiguration) throws -> [[String: String]]? {
+    let request = try AIService.connectionTestRequest(configuration)
+    let body = try JSONSerialization.jsonObject(with: request.httpBody!) as? [String: Any]
+    return body?["messages"] as? [[String: String]]
+}
 import Combine
 import Security
 import LocalAuthentication
@@ -172,7 +178,15 @@ private final class ChatTests {
         configure()
         ChatTestProtocol.reset()
         let engine = ChatEngine()
-        let attachment = ImageAttachment(image: NSImage(size: NSSize(width: 1, height: 1)),
+        let configuration = AIRequestConfiguration(baseURL: "http://127.0.0.1:49152/v1", apiKey: "synthetic",
+        model: "fake-model", systemPrompt: "private setting", temperature: nil, maxTokens: 128,
+        reasoningEffort: nil, profileIdentity: "fixture")
+    check((try? connectionTestMessages(configuration)) == [["role": "user", "content": AIService.connectionTestMessage]],
+          "connection test sends one publicly displayed synthetic message and no system prompt")
+    check(AIService.connectionFailure(URLError(.cannotConnectToHost), configuration: configuration)
+          != AIService.connectionFailure(APIError(status: 401, message: "synthetic"), configuration: configuration),
+          "unavailable local service and failed authentication have distinct recovery labels")
+    let attachment = ImageAttachment(image: NSImage(size: NSSize(width: 1, height: 1)),
                                          dataURL: "data:image/png;base64,c3RvcA==")
         engine.images = [attachment]
         engine.autoInsertNext = true
@@ -499,10 +513,15 @@ private final class ChatTests {
         ChatTestProtocol.reset()
         let engine = ChatEngine()
         engine.setContext("original context", source: "选中文本", noteID: "note-a")
+        let removed = ImageAttachment(image: NSImage(size: NSSize(width: 1, height: 1)),
+                                      dataURL: "data:image/png;base64,cmVtb3ZlZA==")
+        engine.images = [removed]
         engine.run(prompt: "retry me")
         await wait("retry original starts") { ChatTestProtocol.count == 1 }
         ChatTestProtocol.respond(0, body: "data: {\"error\":{\"message\":\"temporary error\"}}\n\n", includeDone: false)
         await wait("retry original ends") { !engine.busy }
+        engine.images = []
+        check(engine.recoveryMaterials?.imageCount == 0, "the retry summary excludes a removed attachment")
         engine.retryLastRequest()
         await wait("retry starts") { ChatTestProtocol.count == 2 }
         let request = ChatTestProtocol.capturedRequest(1)

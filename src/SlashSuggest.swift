@@ -473,6 +473,8 @@ extension SlashSuggestPanel: NSTableViewDataSource, NSTableViewDelegate {
         let v = tableView.makeView(withIdentifier: id, owner: nil) as? NSTableCellView
             ?? makeCell(id: id)
         v.textField?.stringValue = item.displayName
+        v.toolTip = item.detail
+        v.setAccessibilityLabel(item.displayName + " · " + item.detail)
         if let detail = v.viewWithTag(99) as? NSTextField { detail.stringValue = item.detail }
         if let alias = v.viewWithTag(98) as? NSTextField {
             // 中文名模板（alias 为空）显示 /模板名 不可盲打，改显示「模板」标记

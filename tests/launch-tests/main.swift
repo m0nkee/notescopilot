@@ -239,7 +239,7 @@ struct LaunchTests {
         check(reads == 0 && inputs.isEmpty && tools.phase == .launcher && !tools.panelIsKey,
               "a passive Notes button takes no focus, reads no document and sends no request")
         if let launcher = NSApp.windows.compactMap({ $0.isVisible ? $0.contentView as? SelectionLauncherButton : nil }).first {
-            check(launcher.attributedTitle.string.hasSuffix("M M") && launcher.accessibilityLabel() == "Copilot 写作阅读助手",
+            check(!launcher.attributedTitle.string.hasSuffix("M M") && launcher.accessibilityLabel() == "Copilot 写作阅读助手",
                   "the launcher labels its shortcut visually and exposes its action to Accessibility")
             try captureSelectionPreview("selection-launcher", view: launcher)
         } else {
@@ -278,8 +278,8 @@ struct LaunchTests {
         check(tools.phase == .review && tools.result == candidate && !tools.canWrite && writes == 0
               && reads == readsBeforeService, "global review neither reads Notes nor reaches the Notes writer")
         tools.chooseAnotherTool()
-        check(tools.phase == .menu && tools.original == selected && tools.result.isEmpty,
-              "choosing another action reuses the original service selection")
+        check(tools.phase == .menu && tools.original == selected && tools.result == candidate,
+              "choosing another action keeps the original selection and reviewed draft")
 
         current = snapshot
         for append in [false, true] {

@@ -118,10 +118,10 @@ do {
     let cmds = buildSlashCommands()
     let tpl = cmds.first { $0.name == "会议纪要" }
     check(tpl != nil, "模板进入斜杠命令表")
-    check((tpl?.detail).map { $0.contains("内置模板") && $0.contains("日期/输入/AI") } ?? false,
-          "内置模板 detail 含徽章摘要")
+    check((tpl?.detail).map { $0.contains("内置模板") && $0.contains("填入日期") && $0.contains("需要填写") && $0.contains("向模型发送") } ?? false,
+          "内置模板命令说明来源、输入和发送行为")
     let custom = cmds.first { $0.name == "签名" }
-    check((custom?.detail).map { $0.contains("插入模板") } ?? false, "自定义模板 detail 正常")
+    check((custom?.detail).map { $0.contains("本地模板") && $0.contains("插入文本") } ?? false, "自定义模板 detail 正常")
     let plain = cmds.first { $0.name == "新会话" }
     check(plain != nil, "原有命令不受模板影响")
 }

@@ -13,12 +13,13 @@ struct ChromeFieldSettingsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(L10n.text(statusText)).font(.callout)
-            if status.state == .noRelease {
-                Text(L10n.text("External dependency: Publish the extension on Chrome Web Store and embed its verified 32-character ID as NCChromeWebStoreExtensionID before enabling official Chrome connections."))
-                    .font(.caption).foregroundStyle(.orange)
+            if registration.hasConfiguredOrigin && status.state == .connected {
+                Text(L10n.text("In a page text field, press Control–Shift–E, then Control–Shift–U to open Writing Tools."))
+                    .font(.caption).foregroundStyle(.secondary)
             }
-            Text(L10n.text("The connection applies to this macOS user. Click the Chrome extension on a page, press Control–Shift–E in a text field, then press Control–Shift–U to open Writing Tools."))
-                .font(.caption).foregroundStyle(.secondary)
+            DisclosureGroup(L10n.text("Connection Details")) {
+                Text(registration.diagnosticSummary).font(.caption).textSelection(.enabled)
+            }
             HStack {
                 if let url = registration.storeURL {
                     Button(L10n.text("Open Chrome Web Store")) {
@@ -35,7 +36,9 @@ struct ChromeFieldSettingsView: View {
                         update { try registration.disconnect() }
                     }
                 }
-                Button(L10n.text("Refresh")) { update {} }
+                if registration.hasConfiguredOrigin {
+                    Button(L10n.text("Refresh")) { update {} }
+                }
             }
             if failed {
                 Text(L10n.text("Could not change the Chrome connection. Check the status and try again."))
@@ -60,7 +63,7 @@ struct ChromeFieldSettingsView: View {
 
     private var statusText: String {
         switch status.state {
-        case .noRelease: return "Chrome connection unavailable. A verified Chrome Web Store release is required."
+        case .noRelease: return "Chrome web fields are unavailable in this version. Selection tools follow your app scope."
         case .installApp: return "Copy NotesCopilot to a writable Applications folder and open that copy."
         case .off: return "Chrome connection is off. Install the extension from the Chrome Web Store, then enable the connection here."
         case .connected: return "Local connection is enabled. Check that the extension is installed and enabled in Chrome."

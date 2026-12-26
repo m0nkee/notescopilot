@@ -58,8 +58,8 @@ struct ExplainReference: Equatable {
 }
 
 struct ExplainOptions: Equatable {
-    var source = true
-    var title = true
+    var source = false
+    var title = false
     var nearby = false
 
     static func saved(for app: String?, in defaults: UserDefaults) -> Self {

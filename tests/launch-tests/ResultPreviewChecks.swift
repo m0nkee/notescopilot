@@ -49,16 +49,25 @@ extension LaunchTests {
             return nil
         })
         var response = markdown
+        var holdResponse = false
+        var pendingResponse: CheckedContinuation<String, Never>?
         var calls: [(prompt: String, context: String, history: [ChatMessageRecord])] = []
         let request = SelectionAIRequest(conversationCompletion: { prompt, context, history in
             calls.append((prompt, context, history))
+            if holdResponse {
+                return await withCheckedContinuation { pendingResponse = $0 }
+            }
             return response
         })
         let panel = SelectionAIPanel(request: request, notes: notes, formatTitles: { [] })
         var window: SelectionKeyPanel!
         panel.presentOffscreen = { window = $0; window.contentView?.layoutSubtreeIfNeeded() }
         let board = NSPasteboard.withUniqueName()
-        defer { panel.hide(); board.releaseGlobally() }
+        defer {
+            pendingResponse?.resume(returning: "cleaning up")
+            panel.hide()
+            board.releaseGlobally()
+        }
 
         func key(_ letter: String) -> Bool { window.performToolKey?(letter) == true }
         func previewText() -> [String] {
@@ -118,12 +127,17 @@ extension LaunchTests {
               && !panel.canWrite, "the labeled changes segment opens a read-only diff")
         check(chooseReviewMode("Hide Changes", key: "D", in: window) && panel.reviewMode == .preview,
               "activating the selected changes segment returns to preview")
-        check(key("d") && panel.reviewMode == .changes && panel.diffLines.contains(where: { $0.text == "## 手改标题" }),
+        check(key("d") && panel.reviewMode == .changes && panel.diffLines?.contains(where: { $0.text == "## 手改标题" }) == true,
               "D compares the original with the current manual edit")
         check(key("o") && panel.reviewMode == .original && !panel.canWrite, "O shows the original from changes")
         panel.copyPreview(to: board)
         check(board.string(forType: .string) == selection && key("o") && panel.reviewMode == .preview && panel.result == edited,
               "copying the original and switching back keeps the edited result")
+        panel.copy(original: false, to: board)
+        check(board.string(forType: .string) == edited, "explicit Copy Result always copies the entire edited draft")
+        check(key("b") && panel.phase == .menu && panel.result == edited, "B keeps the reviewed edit while choosing a tool")
+        window.dismiss?()
+        check(panel.phase == .review && panel.result == edited, "Escape returns to the same reviewed draft")
         check(key("f") && panel.isComposingFollowUp, "F opens a follow-up on the edited selection result")
         panel.customInstruction = "扩写成中文段落"
         response = plain
@@ -178,6 +192,41 @@ extension LaunchTests {
         panel.copyPreview(to: board)
         check(previewText().contains("会议速记") && board.string(forType: .string) == markdown
               && !key("a") && !key("r") && !key("i"), "a read-only Services result renders and copies without a write target")
+
+        let savedDomain = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+        defer { UserDefaults.standard.setVolatileDomain(savedDomain, forName: UserDefaults.argumentDomain) }
+        if ProcessInfo.processInfo.environment["NC_SELECTION_PREVIEWS"] != nil {
+            for language in [AppLanguage.english, .simplifiedChinese] {
+                var domain = savedDomain
+                domain[L10n.preferenceKey] = language.rawValue
+                UserDefaults.standard.setVolatileDomain(domain, forName: UserDefaults.argumentDomain)
+                for width in [320, 340, 400, 600] {
+                    window.setContentSize(NSSize(width: width, height: 180))
+                    settle()
+                    check(window.contentView?.bounds.size == NSSize(width: width, height: 180) && !window.isVisible,
+                          "offscreen review renders \(language.rawValue) at \(width) × 180 pt")
+                    try captureSelectionPreview("review-\(language.rawValue)-\(width)", view: window.contentView!)
+                }
+            }
+            UserDefaults.standard.setVolatileDomain(savedDomain, forName: UserDefaults.argumentDomain)
+            holdResponse = true
+            panel.beginFollowUp()
+            panel.customInstruction = "请缩短"
+            panel.runCustom()
+            window.setContentSize(NSSize(width: 320, height: 180))
+            window.contentView?.layoutSubtreeIfNeeded()
+            let stoppedTask = request.task
+            check(panel.phase == .working && panel.isRunningFollowUp && panel.hasPreviousDraft,
+                  "minimum-height follow-up keeps a previous-draft summary and a separate stop action")
+            try captureSelectionPreview("stoppable-follow-up-320", view: window.contentView!)
+            panel.stopGeneration()
+            pendingResponse?.resume(returning: "obsolete")
+            pendingResponse = nil
+            holdResponse = false
+            await stoppedTask?.value
+            check(panel.phase == .review && panel.result == markdown,
+                  "the narrow stop action restores the same draft")
+        }
 
         response = ""
         request.select(.service(selection))

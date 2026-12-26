@@ -29,6 +29,21 @@ struct TemplateNote: Codable, Identifiable, Equatable {
 
     var isBuiltin: Bool { builtin ?? false }
     var isFromNotes: Bool { sourceNotesID != nil }
+    var sourceLabel: String {
+        L10n.text(isFromNotes ? "Notes Template" : isBuiltin ? "Built-in Template" : "Local Template")
+    }
+
+    var effectSummary: String {
+        let kinds = Set(TemplateEngine.specs(in: content).map(\.kind))
+        let effects: [(TemplateVarSpec.Kind, String)] = [
+            (.ask, "Asks for input"), (.clipboard, "Reads clipboard"),
+            (.selection, "Uses current context"), (.ai, "Sends instructions and context to AI"),
+            (.date, "Fills date"), (.time, "Fills time")
+        ]
+        let labels = effects.compactMap { kinds.contains($0.0) ? L10n.text($0.1) : nil }
+        return labels.isEmpty ? L10n.text("Inserts text") : labels.joined(separator: " · ")
+    }
+
     var commandName: String {
         name.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: " ", with: "-")
     }
@@ -69,6 +84,11 @@ enum TemplateStore {
     static func commandKey(for name: String) -> String {
         name.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: " ", with: "-").lowercased()
+    }
+
+    static func winner(for template: TemplateNote, notes: [TemplateNote], local: [TemplateNote]) -> TemplateNote? {
+        let key = commandKey(for: template.name)
+        return (notes + local).first { commandKey(for: $0.name) == key }
     }
 
     /// Notes 中的同名命令优先，本地版本仍保留，源笔记移除后自动恢复。
@@ -391,21 +411,11 @@ func buildUncachedSlashCommands() -> [SlashCommand] {
     for t in TemplateStore.availableTemplates {
         let safe = t.commandName
         guard !safe.isEmpty else { continue }
-        let variables = TemplateEngine.specs(in: t.content)
-        let preview = String(t.content.replacingOccurrences(of: "\n", with: " ").prefix(24))
+        let detail = t.sourceLabel + " · " + t.effectSummary
         cmds.append(SlashCommand(name: safe, alias: safe.lowercased().alnum(),
-                                 detail: slashTemplateDetail(t, variables: variables, preview: preview),
-                                 action: .insertTemplate(t)))
+                                 detail: detail, action: .insertTemplate(t)))
     }
     return cmds
-}
-
-private func slashTemplateDetail(_ template: TemplateNote, variables: [TemplateVarSpec], preview: String) -> String {
-    let title = template.isFromNotes ? L10n.text("Notes Template")
-        : template.isBuiltin ? L10n.text("Built-in Template")
-        : L10n.text("Insert Template")
-    let summary = variables.isEmpty ? "" : " · " + variables.map(\.kind.badge).joined(separator: "/")
-    return title + summary + (template.isBuiltin ? "" : L10n.format(": %@", preview))
 }
 
 func buildSlashCommands() -> [SlashCommand] { SlashCommandCache.commands() }
@@ -1338,9 +1348,7 @@ final class AXSlashWatcher {
                                                 "Title", "Heading", "Subheading", "Body", "Checklist"])
         }
         if !trusted {
-            // 主动弹系统授权引导窗（带「打开系统设置」按钮），而不是静默等用户自己发现
-            NotesBridge.shared.requestTrust()
-            // 授权后自动激活：2 秒轮询检测，成功即打日志（poll 会自动开始工作）
+            // Observe grants made from the feature's explicit permission action.
             startTrustWatch()
         }
     }
@@ -1384,6 +1392,9 @@ final class AXSlashWatcher {
 
         // 通道 0：/ 建议下拉（ProNotes 同款：输入 / 即弹命令菜单，持续输入过滤、点选执行）
         if slashGlobal, let q = Self.activeSlashQuery(tail) {
+            #if NC_APP
+            (NSApp.delegate as? AppDelegate)?.ensureNotesTemplatesLoaded()
+            #endif
             let items = Self.suggestCandidates(for: q)
             SlashSuggestPanel.shared.update(items: items, query: q,
                                             cursorRect: NotesBridge.shared.cursorScreenRect())

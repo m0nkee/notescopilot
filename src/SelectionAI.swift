@@ -276,12 +276,13 @@ struct SelectionDiffLine: Identifiable, Equatable {
 }
 
 enum SelectionDiff {
-    static func lines(original: String, result: String, limit: Int = 1000) -> [SelectionDiffLine] {
-        let left = original.isEmpty ? [] : original.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        let right = result.isEmpty ? [] : result.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        guard left.count <= limit, right.count <= limit else {
-            return right.map { SelectionDiffLine(kind: .added, text: $0) }
+    static func lines(original: String, result: String, limit: Int = 1000) -> [SelectionDiffLine]? {
+        func split(_ text: String) -> [Substring] {
+            text.isEmpty ? [] : text.split(maxSplits: limit, omittingEmptySubsequences: false, whereSeparator: \.isNewline)
         }
+        let left = split(original)
+        let right = split(result)
+        guard left.count <= limit, right.count <= limit else { return nil }
         var table = [[Int]](repeating: [Int](repeating: 0, count: right.count + 1), count: left.count + 1)
         for i in stride(from: left.count - 1, through: 0, by: -1) {
             for j in stride(from: right.count - 1, through: 0, by: -1) {
@@ -293,18 +294,18 @@ enum SelectionDiff {
         var i = 0, j = 0
         while i < left.count && j < right.count {
             if left[i] == right[j] {
-                lines.append(SelectionDiffLine(kind: .same, text: left[i]))
+                lines.append(SelectionDiffLine(kind: .same, text: String(left[i])))
                 i += 1; j += 1
             } else if table[i + 1][j] >= table[i][j + 1] {
-                lines.append(SelectionDiffLine(kind: .removed, text: left[i]))
+                lines.append(SelectionDiffLine(kind: .removed, text: String(left[i])))
                 i += 1
             } else {
-                lines.append(SelectionDiffLine(kind: .added, text: right[j]))
+                lines.append(SelectionDiffLine(kind: .added, text: String(right[j])))
                 j += 1
             }
         }
-        while i < left.count { lines.append(SelectionDiffLine(kind: .removed, text: left[i])); i += 1 }
-        while j < right.count { lines.append(SelectionDiffLine(kind: .added, text: right[j])); j += 1 }
+        while i < left.count { lines.append(SelectionDiffLine(kind: .removed, text: String(left[i]))); i += 1 }
+        while j < right.count { lines.append(SelectionDiffLine(kind: .added, text: String(right[j]))); j += 1 }
         return lines
     }
 }
@@ -339,6 +340,7 @@ final class SelectionAIRequest {
     private(set) var busy = false
     private(set) var lastError: String?
     private(set) var needsConfiguration = false
+    private(set) var sentReference = ExplainReference()
     private(set) var task: Task<Void, Never>?
     var onChange: (() -> Void)?
 
@@ -359,16 +361,22 @@ final class SelectionAIRequest {
 
     func cancel() {
         writeOperationID = nil
-        requestID = nil
-        task?.cancel()
-        task = nil
+        stopGeneration()
         selection = nil
         submittedPrompt = nil
         answeredPrompt = nil
         resultText = ""
         generatedText = ""
+        sentReference = .init()
         lastError = nil
         needsConfiguration = false
+        busy = false
+    }
+
+    func stopGeneration() {
+        requestID = nil
+        task?.cancel()
+        task = nil
         busy = false
     }
 
@@ -427,12 +435,14 @@ final class SelectionAIRequest {
             do {
                 guard !Task.isCancelled, self?.requestID == id else { return }
                 let context = prompt.wrapsContext ? selection.text : ""
-                let text = try await operation(prompt.instruction, context, prompt.history, reference())
+                let fields = reference()
+                let text = try await operation(prompt.instruction, context, prompt.history, fields)
                 guard let self, !Task.isCancelled, self.requestID == id else { return }
                 guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     throw APIError(status: -2, message: L10n.text("The model returned no text. Try again."))
                 }
                 self.answeredPrompt = prompt
+                self.sentReference = fields
                 self.resultText = text
                 self.generatedText = text
                 self.busy = false
@@ -526,25 +536,38 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     @Published private(set) var staleSelection = false
     @Published private(set) var reviewMode: ReviewMode = .preview
     @Published private(set) var isComposingFollowUp = false
+    private(set) var isRunningFollowUp = false
+    private var followUpText = ""
+    private var toolInstruction = ""
+    private var reviewedMode: ReviewMode = .preview
+    private var reviewedAction: SelectionQuickAction?
+    private var reviewScrollPositions: [NSPoint] = []
+    private(set) var returnedFromFollowUp = false
+    private var requestedAction: SelectionQuickAction?
+    private var requestedDestination = ""
+    private var requestedFollowUp = false
+    var hasPreviousDraft: Bool { reviewedAction != nil && (!result.isEmpty || resultEdited) }
+    var modelDestination: String { AIRequestConfiguration.destination(for: Config.activeProfile) }
     private var explainCapture: ExplainCapture?
     @Published private(set) var explainAvailable = ExplainReference()
     @Published private(set) var explainOptions = ExplainOptions()
     @Published private(set) var explainExpanded = false
     @Published private(set) var explainSaved = false
+    @Published private(set) var explainSent = ExplainReference()
+    @Published private(set) var sentDestination = ""
+    private(set) var hasSentExplain = false
     var canRememberExplain: Bool { explainCapture?.bundleID != nil }
     var explainPreview: ExplainReference { explainAvailable.choosing(explainOptions) }
 
     func toggleExplainPreview() {
         if !explainExpanded { refreshExplain() }
         explainExpanded.toggle()
-        present(phase)
     }
 
     func setExplainOption(_ key: WritableKeyPath<ExplainOptions, Bool>, _ value: Bool) {
         explainOptions[keyPath: key] = value
         explainSaved = false
         refreshExplain()
-        present(phase)
     }
 
     func rememberExplain() {
@@ -559,7 +582,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func updateOpenExplainPreview() {
-        if explainExpanded && (phase == .menu || phase == .review) { refreshExplain() }
+        if phase == .menu && (explainExpanded || !explainPreview.fields.isEmpty) { refreshExplain() }
     }
 
     @Published var customInstruction = ""
@@ -650,10 +673,13 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         // End editing before the next key event, even if SwiftUI hasn't removed the editor yet.
         if reviewMode == .edit && mode != .edit { panel?.makeFirstResponder(nil) }
         reviewMode = (mode == .changes || mode == .original) && reviewMode == mode ? .preview : mode
-        if mode == .edit { panel?.focusResultEditor() }
+        if mode == .edit {
+            panel?.cancelEditing = { [weak self] in self?.selectReviewMode(.preview) }
+            panel?.focusResultEditor()
+        } else { panel?.cancelEditing = nil }
         return true
     }
-    var diffLines: [SelectionDiffLine] { SelectionDiff.lines(original: original, result: result) }
+    var diffLines: [SelectionDiffLine]? { SelectionDiff.lines(original: original, result: result) }
     var needsConfiguration: Bool { request.needsConfiguration }
     var hasNotesTarget: Bool { request.snapshot != nil }
     var hasReplacementTarget: Bool {
@@ -861,6 +887,11 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         explainOptions = .init()
         explainExpanded = false
         explainSaved = false
+        explainSent = .init()
+        sentDestination = ""
+        hasSentExplain = false
+        reviewScrollPositions = []
+        returnedFromFollowUp = false
         sessionID = UUID()
         request.cancel()
         anchor = nil
@@ -871,6 +902,14 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         resultVersion = UUID()
         formats = []
         action = nil
+        reviewedAction = nil
+        requestedAction = nil
+        requestedDestination = ""
+        requestedFollowUp = false
+        isRunningFollowUp = false
+        followUpText = ""
+        toolInstruction = ""
+        reviewedMode = .preview
         status = ""
         writing = false
         staleSelection = false
@@ -988,41 +1027,45 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func run(_ action: SelectionQuickAction) {
-        guard !writing, request.selection != nil else { return }
+        guard !writing, !request.busy, request.selection != nil else { return }
         guard isSourceAllowed else { hide(); return }
+        submit(action, instruction: action.instruction.prompt(for: original), followUp: isComposingFollowUp)
+    }
+
+    private func submit(_ action: SelectionQuickAction, instruction: String, followUp: Bool) {
+        if phase == .review { captureDraftView() }
+        returnedFromFollowUp = false
+        if followUp { followUpText = customInstruction }
+        else { toolInstruction = customInstruction }
+        isComposingFollowUp = false
+        isRunningFollowUp = followUp
         self.action = action
+        requestedAction = action
+        requestedDestination = modelDestination
+        requestedFollowUp = followUp
         status = ""
-        reviewMode = .preview
         explainExpanded = false
         present(.working)
-        request.run(instruction: action.instruction.prompt(for: original), followUp: isComposingFollowUp,
-                    reference: referenceForSubmission)
-        isComposingFollowUp = false
+        request.run(instruction: instruction, followUp: followUp, reference: referenceForSubmission)
     }
 
     var explaining: Bool { action?.titleKey == "Explain" && !isStandaloneSession }
 
     private func referenceForSubmission() -> ExplainReference {
-        guard explaining, explainOptions.source || explainOptions.nearby else { return .init() }
-        refreshExplain()
-        return explainPreview
+        if explaining { refreshExplain() }
+        return explaining ? explainPreview : .init()
     }
 
     func runCustom() {
         let instruction = customInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !instruction.isEmpty else { return }
-        if isComposingFollowUp, !isStandaloneSession {
-            guard action != nil, !writing else { return }
-            guard isSourceAllowed else { hide(); return }
-            status = ""
-            reviewMode = .preview
-            explainExpanded = false
-            present(.working)
-            request.run(instruction: instruction, followUp: true, reference: referenceForSubmission)
-            isComposingFollowUp = false
-            return
+        guard !instruction.isEmpty, !writing, !request.busy, request.selection != nil,
+              panel?.hasMarkedText != true else { return }
+        guard isSourceAllowed else { hide(); return }
+        if isComposingFollowUp, let reviewedAction {
+            submit(reviewedAction, instruction: instruction, followUp: true)
+        } else {
+            run(.init(name: "自定义", titleKey: "Custom Prompt", group: .edit, shortcut: nil, instruction: .text(instruction)))
         }
-        run(.init(name: "自定义", titleKey: "Custom Prompt", group: .edit, shortcut: nil, instruction: .text(instruction)))
     }
 
     func performToolKey(_ key: String) -> Bool {
@@ -1059,20 +1102,78 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func chooseAnotherTool() {
-        guard !writing, let selection = request.selection else { return }
-        request.select(selection)
+        guard phase == .review, !writing, request.selection != nil else { return }
+        captureDraftView()
+        returnedFromFollowUp = false
         explainExpanded = false
         refreshExplain()
-        action = nil
         status = ""
-        reviewMode = .preview
+        customInstruction = toolInstruction
         isComposingFollowUp = false
         present(.menu)
+    }
+
+    private func captureDraftView() {
+        reviewedMode = reviewMode
+        reviewScrollPositions = panel?.reviewScrollPositions ?? []
+    }
+
+    private func restoreDraftView() {
+        let session = sessionID
+        let mode = reviewMode
+        let positions = reviewScrollPositions
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.sessionID == session, self.phase == .review, self.reviewMode == mode else { return }
+            self.panel?.restoreReviewScroll(positions)
+        }
+    }
+
+    func returnToDraft() {
+        guard hasPreviousDraft else { return }
+        if isComposingFollowUp {
+            followUpText = customInstruction
+            returnedFromFollowUp = true
+        }
+        isComposingFollowUp = false
+        action = reviewedAction
+        reviewMode = reviewedMode
+        present(.review, focus: true)
+        restoreDraftView()
+    }
+
+    func stopGeneration() {
+        guard phase == .working, hasPreviousDraft else { return }
+        request.stopGeneration()
+        returnedFromFollowUp = isRunningFollowUp
+        isRunningFollowUp = false
+        status = L10n.text("Stopped. Your previous draft is still available.")
+        returnToDraft()
+        announceStatus()
+    }
+
+    private func escape() {
+        if phase == .working && hasPreviousDraft { stopGeneration() }
+        else if phase == .menu && hasPreviousDraft { returnToDraft() }
+        else if phase == .review && reviewMode == .edit { selectReviewMode(.preview) }
+        else { dismiss() }
     }
 
     private func requestDidChange() {
         guard !request.busy, request.selection != nil else { return }
         guard isSourceAllowed else { hide(); return }
+        if request.lastError == nil {
+            if isRunningFollowUp { followUpText = "" }
+            reviewedAction = action
+            hasSentExplain = explaining
+            explainSent = request.sentReference
+            sentDestination = requestedDestination
+            reviewMode = .preview
+        } else if hasPreviousDraft {
+            returnedFromFollowUp = isRunningFollowUp
+            action = reviewedAction
+            reviewMode = reviewedMode
+        }
+        isRunningFollowUp = false
         status = request.lastError.map {
             result.isEmpty ? $0 : L10n.format("The previous result is still available. %@", $0)
         } ?? (!result.isEmpty && !showsWriteControls
@@ -1096,6 +1197,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
             if staleSelection || targetStale { markStale() }
         }
         present(.review)
+        if request.lastError != nil && hasPreviousDraft { restoreDraftView() }
     }
 
     func updateResult(_ text: String) {
@@ -1110,26 +1212,28 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
 
     func beginFollowUp() {
         guard canFollowUp else { return }
-        customInstruction = ""
+        customInstruction = followUpText
+        captureDraftView()
+        returnedFromFollowUp = false
         status = ""
-        reviewMode = .preview
         isComposingFollowUp = true
         present(.menu, focus: true)
     }
 
     func cancelFollowUp() {
         guard phase == .menu, isComposingFollowUp, !writing else { return }
-        customInstruction = ""
-        isComposingFollowUp = false
-        status = ""
-        present(.review, focus: true)
+        returnToDraft()
     }
 
     func regenerate() {
-        guard phase == .review, !writing, action != nil else { return }
+        guard phase == .review, !writing, let requestedAction else { return }
         guard isSourceAllowed else { hide(); return }
+        captureDraftView()
+        returnedFromFollowUp = false
+        action = requestedAction
+        requestedDestination = modelDestination
+        isRunningFollowUp = requestedFollowUp
         status = ""
-        reviewMode = .preview
         explainExpanded = false
         present(.working)
         request.regenerate(reference: referenceForSubmission)
@@ -1243,15 +1347,26 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func copyPreview(to pb: NSPasteboard = .general) {
-        let text = reviewMode == .original ? original : result
+        copy(original: reviewMode == .original, to: pb)
+    }
+
+    func copy(original copyingOriginal: Bool, to pb: NSPasteboard = .general) {
+        let text = copyingOriginal ? original : result
         guard phase == .review, !writing, !text.isEmpty else { return }
         pb.clearContents()
         if pb.setString(text, forType: .string) {
-            status = reviewMode == .original ? L10n.text("Original copied") : L10n.text("Result copied")
+            status = copyingOriginal ? L10n.text("Original selection copied") : L10n.text("Result copied")
         } else {
             status = L10n.text("Couldn’t copy. Try again.")
         }
-        present(.review)
+        announceStatus()
+    }
+
+    private func announceStatus() {
+        guard let panel, panel.isVisible else { return }
+        NSAccessibility.post(element: panel, notification: .announcementRequested, userInfo: [
+            .announcement: status, .priority: NSAccessibilityPriorityLevel.medium.rawValue
+        ])
     }
 
     func writeResult(append: Bool) {
@@ -1302,7 +1417,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         case .input(let host):
             guard NSWorkspace.shared.frontmostApplication?.processIdentifier == host.application.processIdentifier else { return false }
         }
-        dismiss()
+        escape()
         return true
     }
 
@@ -1324,7 +1439,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
             window.isReleasedWhenClosed = false
             window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
             window.delegate = self
-            window.dismiss = { [weak self] in self?.dismiss() }
+            window.dismiss = { [weak self] in self?.escape() }
             window.performToolKey = { [weak self] key in self?.performToolKey(key) == true }
             window.performResultKey = { [weak self] intent in self?.performResultKey(intent) == true }
             panel = window
@@ -1364,9 +1479,11 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
             window.focusResultEditor()
         }
         window.cancelEditing = nil
-        if phase == .review { window.cancelEditing = { [weak self] in self?.selectReviewMode(.preview) } }
-        else if phase == .menu && isComposingFollowUp { window.cancelEditing = { [weak self] in self?.cancelFollowUp() } }
-        else if phase == .menu && isStandaloneSession { window.cancelEditing = { [weak self] in self?.dismiss() } }
+        if phase == .review && reviewMode == .edit {
+            window.cancelEditing = { [weak self] in self?.selectReviewMode(.preview) }
+        } else if phase == .menu || phase == .working {
+            window.cancelEditing = { [weak self] in self?.escape() }
+        }
     }
 
     private func layout(_ window: SelectionKeyPanel) {
@@ -1387,7 +1504,8 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
             let width = min(phase == .review ? 600 : 340, window.maxSize.width)
             content = toolContent(idealWidth: width, preserving: keepLiveFrame ? previous.size : userSize)
         } else {
-            content = SelectionLauncherButton(target: self, action: #selector(openTools))
+            let showsDoubleM = KeywordListener.shared.isRunning && HostShortcutInputSource.current != .unsupported
+            content = SelectionLauncherButton(target: self, action: #selector(openTools), showsDoubleM: showsDoubleM)
         }
         let size = NSSize(width: max(content.frame.width, window.minSize.width),
                           height: max(content.frame.height, window.minSize.height))
