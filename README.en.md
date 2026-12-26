@@ -71,7 +71,7 @@ When upgrading from v2.12.0 or earlier, download the DMG using the existing upda
 | Feature | What it does |
 | --- | --- |
 | **AI panel** · `⇧⌘Space` | Chat about the current note, a selection, or an attachment. Stream answers, switch between rendered Markdown and source, read code blocks, tables, and checklists, copy the result, or save it as a new note. Each model has settings for temperature, output limit, and reasoning effort. The panel restores the most recent chat and keeps partial output if you stop generation. Changing the note source or model profile starts a new chat. |
-| **Slash commands and text expansion** | Type `/` in Notes, filter by `/ai`, `/markdown`, `/templates`, or `/tools`, then use the arrow keys and Return to run a command. Save frequently used text as keyword expansions. |
+| **Slash commands and text expansion** | Type `/` in Notes, filter by `/ai`, `/markdown`, `/templates`, or `/tools`, then use the arrow keys and Return to run a command. If a template and command share a name, choose one in the menu. A direct AI command uses its instruction and the verified source text. Pending materials and conversation history stay in the main panel. |
 | **Templates** | Insert reusable content from the **Templates** folder in Apple Notes or from local templates. Include dates, selected text, input prompts, and AI variables. Notes templates refresh when edited and take precedence over local templates with the same name. |
 | **Note Library** | Search notes locally, filter by folder or tag, see highlighted matches, preview Markdown, and export notes. |
 | **Links with page titles** | Paste a URL in Notes and type a space to turn it into a link labeled with the page title. |
