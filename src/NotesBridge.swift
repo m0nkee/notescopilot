@@ -511,6 +511,20 @@ final class NotesBridge {
         return snap.matches(current)
     }
 
+    /// Take the pre-key state from the same already verified Notes editor.
+    /// This runs inside the existing keyboard tap, so avoid Apple events here.
+    func slashInput(before anchor: SelectionSnapshot) -> SelectionSnapshot? {
+        guard !IsSecureEventInputEnabled(), let (app, field) = focusedNotesContext(),
+              CFEqual(field, anchor.element), let window = anchor.window,
+              AXText.element(field, kAXWindowAttribute).map({ CFEqual($0, window) }) == true,
+              AXText.element(app, kAXFocusedWindowAttribute).map({ CFEqual($0, window) }) == true,
+              !AXText.isComposing(field), let range = AXText.range(of: field), range.length == 0,
+              let document = AXText.attribute(field, kAXValueAttribute) as? String,
+              range.location >= 0, range.location <= document.utf16.count else { return nil }
+        return SelectionSnapshot(element: field, range: range, text: "", bounds: anchor.bounds,
+                                 noteID: anchor.noteID, documentText: document, window: window)
+    }
+
     func readNotesSnapshot() -> SelectionSnapshot? {
         readTextSnapshot(allowInactiveNotes: true)
     }

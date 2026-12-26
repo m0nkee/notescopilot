@@ -870,6 +870,7 @@ final class KeywordListener {
         ) { [weak self] _ in
             guard let self else { return }
             self.resultInteraction &+= 1
+            MainActor.assumeIsolated { AXSlashWatcher.shared.invalidateSlashInput() }
             if let pending = self.hostShortcutApp,
                NSWorkspace.shared.frontmostApplication?.processIdentifier != pending.processIdentifier {
                 self.replayHostShortcut()
@@ -886,6 +887,7 @@ final class KeywordListener {
             if currentID != self.lastObservedInputID {
                 self.lastObservedInputID = currentID
                 self.resultInteraction &+= 1
+                MainActor.assumeIsolated { AXSlashWatcher.shared.invalidateSlashInput() }
             }
             guard self.hostShortcutApp != nil,
                   self.hostShortcutInputID != currentID else { return }
@@ -1050,6 +1052,11 @@ final class KeywordListener {
     /// 正文命令统一交给 AX，键盘 tap 处理显式快捷键、菜单和关键词。
     fileprivate func handle(_ event: CGEvent, proxy: CGEventTapProxy? = nil) -> Unmanaged<CGEvent>? {
         #if NC_APP
+        switch event.type {
+        case .keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            MainActor.assumeIsolated { AXSlashWatcher.shared.invalidateSlashInput() }
+        default: break
+        }
         if event.type == .null {
             guard event.getIntegerValueField(.eventSourceUserData) == Self.timeoutTag else {
                 return Unmanaged.passUnretained(event)
@@ -1097,6 +1104,7 @@ final class KeywordListener {
             slashBuf = ""
             return nil
         }
+        MainActor.assumeIsolated { AXSlashWatcher.shared.observeForwardedSlashKey(event) }
         #endif
         appendKeywordInput(from: event)
         return Unmanaged.passUnretained(event)
@@ -1154,9 +1162,10 @@ final class KeywordListener {
 @MainActor
 static func performGlobalSlash(_ cmd: SlashCommand, deleteCount: Int,
                                target: NotesBridge.SelectionSnapshot? = nil, expectedToken: String? = nil,
-                               isExplicitSelection: Bool = false) {
-    guard let target = target ?? NotesBridge.shared.readTextSnapshot(),
-          NotesBridge.shared.isCurrent(target),
+                               isExplicitSelection: Bool = false, notes: NotesBridge = .shared,
+                               onCleaned: ((SlashCommand, NotesBridge.SelectionSnapshot) -> Void)? = nil) {
+    guard let target = target ?? notes.readTextSnapshot(),
+          notes.isCurrent(target),
           let range = NotesBridge.suffixRange(in: target, characterCount: deleteCount) else { return }
     let token = (target.documentText as NSString).substring(with: NSRange(location: range.location, length: range.length))
     let normalized = token.replacingOccurrences(of: "／", with: "/")
@@ -1229,14 +1238,15 @@ static func performGlobalSlash(_ cmd: SlashCommand, deleteCount: Int,
         (NSApp.delegate as? AppDelegate)?.engine.stop()
         #endif
     }
-    NotesBridge.shared.removeSuffix(in: target, characterCount: deleteCount) { current, error in
+    notes.removeSuffix(in: target, characterCount: deleteCount) { current, error in
         MainActor.assumeIsolated {
             defer { NotesCommandExecution.shared.release() }
-            guard let current, error == nil, NotesBridge.shared.isCurrent(current) else {
+            guard let current, error == nil, notes.isCurrent(current) else {
                 NCLog.log("斜杠执行取消：\(error ?? "原目标已变化")")
                 return
             }
-            executeGlobalSlash(cmd, target: current)
+            if let onCleaned { onCleaned(cmd, current) }
+            else { executeGlobalSlash(cmd, target: current) }
         }
     }
 }
@@ -1346,7 +1356,7 @@ final class NotesCommandExecution {
 // MARK: - AX 通道斜杠命令（不依赖「输入监控」权限）
 // 复刻 ProNotes 的证据链：cancelPollTextArea + KeywordListener latency ——
 // ProNotes 本身就是轮询 AX 文本区实现的。本通道每 120ms 读一次 Notes 焦点元素
-// 光标前的文本，看到 "/命令 "（或全角 ／）即触发，删除与执行走 AX（仅需辅助功能权限）。
+// 自动执行只允许已验证编辑器在一次真实按键后新增的终止符。无按键证据时保留命令并显示菜单。
 
 @MainActor
 final class AXSlashWatcher {
@@ -1402,83 +1412,156 @@ final class AXSlashWatcher {
 
     private var lastAXOK: Date?
 
-    private var pollDiagAt: Date?
-    private var commandTypedDuringScan: (target: NotesBridge.SelectionSnapshot, token: String)?
+    private struct SlashInput {
+        let element: AXUIElement
+        let window: AXUIElement
+        let noteID: String
+        let expectedCursor: Int
+        let documentFingerprint: Int
+        let token: String
+        let commandID: UUID
+        let deadline: TimeInterval
+
+        func matches(_ target: NotesBridge.SelectionSnapshot) -> Bool {
+            target.noteID == noteID && CFEqual(target.element, element) &&
+                target.window.map { CFEqual($0, window) } == true && target.range.length == 0 &&
+                target.range.location == expectedCursor && Self.fingerprint(target.documentText) == documentFingerprint
+        }
+
+        static func fingerprint(_ document: String) -> Int {
+            var hash = Hasher()
+            for codeUnit in document.utf16 { hash.combine(codeUnit) }
+            return hash.finalize()
+        }
+    }
+
+    private var forwardedSlashInput: SlashInput?
+
+    func invalidateSlashInput() { forwardedSlashInput = nil }
+
+    #if NC_APP
+    func observeForwardedSlashKey(_ event: CGEvent) {
+        guard slashGlobal, !IsSecureEventInputEnabled(),
+              event.flags.intersection([.maskCommand, .maskAlternate, .maskControl, .maskShift, .maskSecondaryFn]).isEmpty,
+              event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
+              let app = NSWorkspace.shared.frontmostApplication, NotesBridge.isFrontmostNotes() else { return }
+        let targetPID = event.getIntegerValueField(.eventTargetUnixProcessID)
+        guard targetPID == 0 || targetPID == Int64(app.processIdentifier) else { return }
+        let delimiter: Character
+        switch event.getIntegerValueField(.keyboardEventKeycode) {
+        case 49: delimiter = " "
+        case 36, 76: delimiter = "\n"
+        case 48: delimiter = "\t"
+        default: return
+        }
+        guard (NSApp.delegate as? AppDelegate)?.isCheckingNotesTemplateCommands != true,
+              let anchor = SlashSuggestPanel.shared.verifiedInputAnchor,
+              !SlashSuggestPanel.isIMEComposing,
+              let before = NotesBridge.shared.slashInput(before: anchor) else { return }
+        recordForwardedDelimiter(delimiter, in: before, now: ProcessInfo.processInfo.systemUptime)
+    }
+    #endif
+
+    /// Only a forwarded delimiter can arm an automatic command. The expected
+    /// post-key text is fingerprinted locally and never saved or logged.
+    func recordForwardedDelimiter(_ delimiter: Character, in before: NotesBridge.SelectionSnapshot, now: TimeInterval) {
+        invalidateSlashInput()
+        guard [" ", "\n", "\t"].contains(delimiter), let window = before.window,
+              before.range.length == 0, !before.noteID.isEmpty,
+              let prefix = Self.textBeforeCursor(in: before) else { return }
+        let tail = String(prefix.suffix(8192)) + String(delimiter)
+        guard let hit = Self.matchAXSlashTail(tail) else { return }
+        let expected = (before.documentText as NSString).replacingCharacters(
+            in: NSRange(location: before.range.location, length: 0), with: String(delimiter))
+        let token = String(tail.suffix(hit.deleteCount))
+        forwardedSlashInput = SlashInput(element: before.element, window: window, noteID: before.noteID,
+                                         expectedCursor: before.range.location + 1,
+                                         documentFingerprint: SlashInput.fingerprint(expected), token: token,
+                                         commandID: hit.cmd.id, deadline: now + 0.5)
+    }
+
+    /// Used by the AX poller. A terminated token without proof of that exact
+    /// edit can only be run by an explicit choice from the menu.
+    func pollSlash(_ tail: String, scanning: Bool, now: TimeInterval,
+                   readTarget: () -> NotesBridge.SelectionSnapshot?,
+                   showMenu: (String?, Bool) -> Void,
+                   dispatch: (SlashCommand, Int, NotesBridge.SelectionSnapshot, String) -> Void) -> Bool {
+        if scanning || forwardedSlashInput.map({ $0.deadline < now }) == true { invalidateSlashInput() }
+        if let terminated = Self.terminatedSlashToken(tail) {
+            let token = String(tail.suffix(terminated.deleteCount))
+            if let pending = forwardedSlashInput {
+                invalidateSlashInput()
+                if pending.token == token, let hit = Self.matchAXSlashTail(tail), pending.commandID == hit.cmd.id,
+                   let current = readTarget(), pending.matches(current) {
+                    dispatch(hit.cmd, hit.deleteCount, current, token)
+                    return true
+                }
+            }
+            showMenu(token, true)
+        } else {
+            if let pending = forwardedSlashInput, !tail.hasSuffix(pending.token.dropLast()) { invalidateSlashInput() }
+            showMenu(Self.activeSlashQuery(tail), false)
+        }
+        return false
+    }
+
     private func poll() {
         UrlTitleLinker.cancelIfTargetChanged()
         // AX 始终独立工作；斜杠、Markdown、URL 各自读取实时开关。
         guard NotesBridge.isFrontmostNotes() else {
+            invalidateSlashInput()
             SlashSuggestPanel.shared.hide()
             return
         }
-        guard !cooldown, !NotesCommandExecution.shared.isBusy else { return }
-        guard !SlashSuggestPanel.isIMEComposing else { return }
+        guard !cooldown, !NotesCommandExecution.shared.isBusy, !SlashSuggestPanel.isIMEComposing else {
+            invalidateSlashInput()
+            return
+        }
         if NotesCommandExecution.shared.hasSuppressedCommands, let target = NotesBridge.shared.readTextSnapshot() {
             NotesCommandExecution.shared.observe(target)
         }
         guard let tail = NotesBridge.shared.textBeforeCursor(maxLength: 8192) else {
+            invalidateSlashInput()
             SlashSuggestPanel.shared.hide()
             return
         }
 
-        // 通道 0：/ 建议下拉（ProNotes 同款：输入 / 即弹命令菜单，持续输入过滤、点选执行）
-        #if NC_APP
-        let delegate = NSApp.delegate as? AppDelegate
-        if slashGlobal, let terminated = Self.terminatedSlashToken(tail) {
-            delegate?.ensureNotesTemplatesLoaded()
-            if delegate?.isCheckingNotesTemplateCommands == true, NotesBridge.shared.canIdentifyNoteWithoutPrompt,
-               let target = NotesBridge.shared.readTextSnapshot() {
-                commandTypedDuringScan = (target, String(tail.suffix(terminated.deleteCount)))
-            }
-        }
-        #endif
-        if slashGlobal, let q = Self.activeSlashQuery(tail) {
+        if slashGlobal {
             #if NC_APP
-            delegate?.ensureNotesTemplatesLoaded()
-            #endif
-            SlashSuggestPanel.shared.update(query: q, cursorRect: NotesBridge.shared.cursorScreenRect())
-            pollDiagAt = nil
-        } else if slashGlobal, let deferred = commandTypedDuringScan, NotesBridge.shared.isCurrent(deferred.target) {
-            SlashSuggestPanel.shared.update(query: deferred.token, cursorRect: NotesBridge.shared.cursorScreenRect(),
-                                            requiresConfirmation: true)
-        } else if SlashSuggestPanel.shared.isVisible {
-            SlashSuggestPanel.shared.hide()
-        }
-
-        // 低频诊断（≤1次/5s）：前台且 tail 尾是空格但三个通道均未命中——记录尾部码点，定位静默失败
-        if let last = tail.last, last == " ",
-           pollDiagAt.map({ Date().timeIntervalSince($0) > 5 }) ?? true {
-            pollDiagAt = Date()
-            let codes = tail.suffix(8).unicodeScalars.map { String(format: "U+%04X", $0.value) }.joined(separator: " ")
-            NCLog.log("poll 诊断：tail 尾 8 码点 [\(codes)]")
-        }
-
-        // 通道 1：斜杠命令（含用户模板命令）
-        // 唯一识别通道；与菜单点击通过 NotesCommandExecution 仲裁写入。
-        if slashGlobal, let hit = Self.matchAXSlashTail(tail) {
-            #if NC_APP
-            delegate?.ensureNotesTemplatesLoaded()
-            guard delegate?.isCheckingNotesTemplateCommands != true else { return }
-            #endif
-            guard let target = NotesBridge.shared.readTextSnapshot() else { return }
-            guard commandTypedDuringScan?.target.matches(target) != true else { return }
-            commandTypedDuringScan = nil
-            cooldown = true
-            pollDiagAt = nil
-            NCLog.log("AX 通道命中斜杠：\(String(tail.suffix(24))) → \(hit.cmd.name)")
-            KeywordListener.performGlobalSlash(hit.cmd, deleteCount: hit.deleteCount, target: target,
-                                               expectedToken: String(tail.suffix(hit.deleteCount)))
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-                self?.cooldown = false
+            let delegate = NSApp.delegate as? AppDelegate
+            if Self.activeSlashQuery(tail) != nil || Self.terminatedSlashToken(tail) != nil {
+                delegate?.ensureNotesTemplatesLoaded()
             }
-            return
+            let scanning = delegate?.isCheckingNotesTemplateCommands == true
+            #else
+            let scanning = false
+            #endif
+            let executed = pollSlash(tail, scanning: scanning, now: ProcessInfo.processInfo.systemUptime,
+                                     readTarget: {
+                guard NotesBridge.shared.canIdentifyNoteWithoutPrompt else { return nil }
+                return NotesBridge.shared.readTextSnapshot()
+            }, showMenu: { query, requiresConfirmation in
+                if let query {
+                    SlashSuggestPanel.shared.update(query: query, cursorRect: NotesBridge.shared.cursorScreenRect(),
+                                                    requiresConfirmation: requiresConfirmation)
+                } else if SlashSuggestPanel.shared.isVisible {
+                    SlashSuggestPanel.shared.hide()
+                }
+            }, dispatch: { command, count, target, token in
+                cooldown = true
+                KeywordListener.performGlobalSlash(command, deleteCount: count, target: target, expectedToken: token)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in self?.cooldown = false }
+            })
+            if executed { return }
+        } else {
+            invalidateSlashInput()
+            if SlashSuggestPanel.shared.isVisible { SlashSuggestPanel.shared.hide() }
         }
 
         // 通道 2：行首 Markdown 扩展（# / ## / [] / > / ``` / - / * / 1. + 空格）
         if let hit = Self.matchAXMarkdownTail(tail) {
             cooldown = true
             SlashSuggestPanel.shared.hide()
-            pollDiagAt = nil
             NCLog.log("AX 通道命中 Markdown：\(hit.style.rawValue)，删 \(hit.delete) 字符")
             if let target = NotesBridge.shared.readTextSnapshot(), target.range.length == 0,
                let before = Self.textBeforeCursor(in: target),
@@ -1502,7 +1585,6 @@ final class AXSlashWatcher {
         // 通道 3：URL + 空格 → 自动取标题转超链（SSO 页/失败回退 URL 文字）
         if UrlTitleLinker.hit(tail) {
             cooldown = true
-            pollDiagAt = nil
             NCLog.log("AX 通道命中 URL：原文保留，待标题返回后校验目标并替换")
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
                 self?.cooldown = false   // 标题抓取可能耗时数秒，冷却放宽

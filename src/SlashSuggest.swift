@@ -92,6 +92,8 @@ final class SlashSuggestPanel: NSObject, NSWindowDelegate {
         return panel?.isVisible ?? false
     }
 
+    var verifiedInputAnchor: NotesBridge.SelectionSnapshot? { isVisible ? target : nil }
+
     #if NC_APP_TEST
     struct FixtureHost {
         let snapshot: () -> NotesBridge.SelectionSnapshot?

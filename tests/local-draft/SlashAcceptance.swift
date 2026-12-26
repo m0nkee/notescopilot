@@ -222,7 +222,128 @@ enum SlashAcceptance {
                         note.hasSuffix("exact-rescan-marker") && bodies().count == beforeExact,
                         "new keyboard selections did not use the refreshed exact template")
         } else { throw Failure("the refreshed explicit selection dispatched a non-template") }
+        try await verifyPolling(engine: engine, output: output, bodies: bodies)
         print("SLASH: native Notes table keyboard and mouse, full-catalogue collisions, stale input, scan, main-panel editor and isolated requests passed")
+    }
+
+    private static func verifyPolling(engine: ChatEngine, output: URL, bodies: () -> [String]) async throws {
+        let poller = AXSlashWatcher()
+        let menu = SlashSuggestPanel()
+        defer { menu.hide() }
+        let editor = AXUIElementCreateApplication(getpid())
+        let window = AXUIElementCreateApplication(getpid() + 1)
+        let token = "/summarize "
+        var time: TimeInterval = 10
+        var scanning = false
+        var writes: [String] = []
+        var reportedMenu: (String?, Bool) = (nil, false)
+        func snapshot(_ text: String, at cursor: Int? = nil, note: String = "poll-fixture-note",
+                      window suppliedWindow: AXUIElement? = nil) -> NotesBridge.SelectionSnapshot {
+            .init(element: editor, range: .init(location: cursor ?? text.utf16.count, length: 0), text: "",
+                  bounds: .zero, noteID: note, documentText: text, window: suppliedWindow ?? window)
+        }
+        var current = snapshot("")
+        let notes = NotesBridge(snapshotReader: { current }, replacementWriter: { target, range, text, _ in
+            let document = (target.documentText as NSString).replacingCharacters(
+                in: NSRange(location: range.location, length: range.length), with: text)
+            writes.append((target.documentText as NSString).substring(
+                with: NSRange(location: range.location, length: range.length)))
+            current = snapshot(document, at: range.location + text.utf16.count, note: target.noteID, window: target.window)
+            return nil
+        })
+        func execute(_ command: SlashCommand, target: NotesBridge.SelectionSnapshot, token: String, explicit: Bool) {
+            KeywordListener.performGlobalSlash(command, deleteCount: token.count, target: target,
+                                               expectedToken: token, isExplicitSelection: explicit, notes: notes) { command, target in
+                if case .run(let instruction) = command.action { engine.runNotesCommand(instruction, target: target) }
+            }
+        }
+        menu.fixtureHost = .init(snapshot: { current }, scanning: { scanning }, dispatch: { command, target, token in
+            execute(command, target: target, token: token, explicit: true)
+        })
+        @discardableResult func poll() -> Bool {
+            time += 0.05
+            let tail = AXSlashWatcher.textBeforeCursor(in: current) ?? ""
+            return poller.pollSlash(tail, scanning: scanning, now: time, readTarget: { notes.readTextSnapshot() },
+                                    showMenu: { query, needsChoice in
+                reportedMenu = (query, needsChoice)
+                if let query { menu.update(query: query, cursorRect: nil, requiresConfirmation: needsChoice) }
+                else { menu.hide() }
+            }, dispatch: { command, _, target, token in execute(command, target: target, token: token, explicit: false) })
+        }
+        func arm(_ before: NotesBridge.SelectionSnapshot) {
+            poller.recordForwardedDelimiter(" ", in: before, now: time)
+        }
+        func insertSpace(after before: NotesBridge.SelectionSnapshot) -> NotesBridge.SelectionSnapshot {
+            let document = (before.documentText as NSString).replacingCharacters(
+                in: NSRange(location: before.range.location, length: 0), with: " ")
+            return snapshot(document, at: before.range.location + 1, note: before.noteID, window: before.window)
+        }
+        let baseline = bodies().count
+        let duringScan = snapshot("Previous paragraph\nscan-marker /summarize")
+        scanning = true
+        arm(duringScan)
+        current = insertSpace(after: duringScan)
+        try require(!poll() && menu.routeKeyIfVisible(36), "scanner allowed a registered terminator to dispatch")
+        scanning = false
+        try require(!poll() && reportedMenu.0 == token && reportedMenu.1, "scanner completion promoted old text to an automatic command")
+        if let view = menu.fixtureContent { try save(view, to: output.appendingPathComponent("slash-returned-command-needs-choice.png")) }
+        try require(menu.routeKeyIfVisible(53), "Escape did not close the unconfirmed old token")
+        current = snapshot("Previous paragraph\nscan-marker " + token, at: 4)
+        try require(!poll(), "cursor movement dispatched")
+        current = snapshot("Changed paragraph\nscan-marker " + token)
+        try require(!poll() && !menu.isVisible, "returning to the dismissed token in an edited note sent or reopened it")
+        current = snapshot("Changed paragraph\nother-text " + token)
+        try require(!poll(), "a same-paragraph edit turned the old delimiter into new input")
+        current = snapshot("Reopened note " + token, note: "new-note-id")
+        try require(!poll(), "opening a different document dispatched an old token")
+
+        let twoTokens = "first /summarize\nsecond " + token
+        let firstCaret = (twoTokens as NSString).range(of: "/summarize").upperBound
+        let first = snapshot(twoTokens, at: firstCaret)
+        arm(first)
+        let insertedAtFirst = insertSpace(after: first)
+        current = snapshot(insertedAtFirst.documentText)
+        try require(!poll(), "an event at the first of two tokens dispatched the second token")
+        current = insertedAtFirst
+        try require(!poll(), "revisiting the first token recycled its consumed key evidence")
+
+        let switchBefore = snapshot("focus-marker /summarize")
+        arm(switchBefore)
+        poller.invalidateSlashInput()
+        menu.hide()
+        current = insertSpace(after: switchBefore)
+        try require(!poll(), "focus loss and return dispatched a stale key")
+        arm(switchBefore)
+        current = snapshot("focus-marker " + token, window: AXUIElementCreateApplication(getpid() + 2))
+        try require(!poll(), "a key from an old window dispatched in a different window")
+        arm(switchBefore)
+        current = snapshot("retyped-text " + token)
+        try require(!poll(), "a different resulting document passed the single-insertion check")
+        arm(switchBefore)
+        current = insertSpace(after: switchBefore)
+        time += 1
+        try require(!poll(), "old key evidence did not expire")
+        try require(writes.isEmpty && bodies().count == baseline, "the negative polling cases deleted text or sent a request")
+
+        let fresh = snapshot("fresh-notes-key-marker /summarize")
+        current = fresh
+        try require(!poll(), "an unfinished token dispatched before a delimiter")
+        arm(fresh)
+        _ = poll() // An AX poll may run before Notes has applied the key.
+        current = insertSpace(after: fresh)
+        try require(poll() && writes == [token], "a freshly typed, verified space did not remove exactly its own command")
+        for _ in 0..<80 where bodies().count == baseline { try await Task.sleep(for: .milliseconds(15)) }
+        try require(bodies().count == baseline + 1 && bodies().last?.contains("fresh-notes-key-marker") == true,
+                    "the fresh delimiter did not send the verified note context")
+        let manual = snapshot("explicit-notes-menu-marker " + token, note: "poll-explicit-note")
+        current = manual
+        try require(!poll() && menu.routeKeyIfVisible(36), "a preexisting command must wait for an explicit choice")
+        try require(menu.routeKeyIfVisible(125) && menu.routeKeyIfVisible(36), "manual menu choice did not reach the dispatcher")
+        for _ in 0..<80 where bodies().count < baseline + 2 { try await Task.sleep(for: .milliseconds(15)) }
+        try require(writes == [token, token] && bodies().count == baseline + 2 &&
+                    bodies().last?.contains("explicit-notes-menu-marker") == true,
+                    "the explicit command did not use the same verified cleanup and send path")
+        print("SLASH AX POLL: no cleanup or HTTP for scan, cursor return, same-paragraph edit, two identical tokens, focus, reopened note, or expired evidence; fresh and explicit input worked")
     }
 }
 
