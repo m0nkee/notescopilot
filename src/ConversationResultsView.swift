@@ -99,6 +99,8 @@ struct ConversationDocument: View, Equatable {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(10)
+        // Use the same vertical size when SwiftUI measures the document and when it draws it.
+        .fixedSize(horizontal: false, vertical: true)
         .environment(\.locale, locale)
     }
 
@@ -125,11 +127,16 @@ struct ConversationDocument: View, Equatable {
     }
 
     @ViewBuilder private func response(_ text: String) -> some View {
+        // Keep trailing blank lines in the draft and copy payload, outside of the scroll layout.
+        let end = text.lastIndex { !$0.isWhitespace }.map { last in
+            text[last...].firstIndex(where: \.isNewline) ?? text.endIndex
+        } ?? text.startIndex
+        let preview = String(text[..<end])
         if raw {
-            Text(verbatim: text).font(.system(size: 12, design: .monospaced))
+            Text(verbatim: preview).font(.system(size: 12, design: .monospaced))
                 .textSelection(.enabled)
         } else {
-            MarkdownPreview(text: text)
+            MarkdownPreview(text: preview, inConversation: true)
         }
     }
 }

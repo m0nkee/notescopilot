@@ -8,7 +8,7 @@ import Carbon.HIToolbox
 // MARK: - 应用主体（菜单栏常驻 + 浮动面板 + 全局快捷键 ⇧⌘Space）
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let startBackgroundServices: Bool
     init(startBackgroundServices: Bool = true) {
         self.startBackgroundServices = startBackgroundServices
@@ -18,6 +18,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private var statusItem: NSStatusItem!
     private var menuTarget: NSRunningApplication?
     private var panel: NSPanel!
+    #if NC_APP_TEST
+    var presentMainPanelOffscreen: ((NSWindow) -> Void)?
+
+    func buildMainPanelForTests() -> NSWindow {
+        buildPanel()
+        return panel
+    }
+    #endif
     private var settingsWindow: NSWindow?
     private var libraryWindow: NSWindow?
     /// LiberatorLite：NoteStore 直读（懒加载，无权限时为 nil）
@@ -474,7 +482,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         p.contentMinSize = NSSize(width: 520, height: 640)
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         p.contentViewController = NSHostingController(rootView: PanelView(engine: engine))
-        p.delegate = self
         p.acceptsKeyboard = true
         p.performResultKey = { [weak self] action in self?.engine.performResultKey(action) == true }
         p.performToolKey = { [weak self] key in
@@ -489,13 +496,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         revealPanel()
     }
 
-    func windowWillClose(_ notification: Notification) {
-        if notification.object as? NSWindow === panel { engine.clearDisplayConversation() }
+    @objc func togglePanel() {
+        togglePanel(isOpen: panel.isVisible && !panel.isMiniaturized)
     }
 
-    @objc func togglePanel() {
-        if panel.isVisible && !panel.isMiniaturized {
-            engine.clearDisplayConversation()
+    func togglePanel(isOpen: Bool) {
+        if isOpen {
             panel.orderOut(nil)
             if NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier {
                 FrontmostTracker.shared.lastForeignApp?.activate()
@@ -521,6 +527,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 engine.setContext(context?.text ?? "", source: context?.source ?? "", noteID: target?.noteID)
             }
         }
+        #if NC_APP_TEST
+        if let presentMainPanelOffscreen { presentMainPanelOffscreen(panel); return }
+        #endif
         present(panel)
         recordStartupState("呼出面板")
     }

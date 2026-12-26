@@ -20,6 +20,12 @@ final class SelectionKeyPanel: NSPanel {
     private weak var resultUndoManager: UndoManager?
     var hasMarkedText: Bool { (firstResponder as? NSTextView)?.hasMarkedText() == true }
 
+    var hasSelectedConversationText: Bool {
+        guard let editor = firstResponder as? NSTextView, editor.selectedRange().length > 0 else { return false }
+        guard let owner = editor.isFieldEditor ? editor.delegate as? NSView : editor else { return false }
+        return sequence(first: owner, next: \.superview).contains { $0 is ConversationDocumentScroll }
+    }
+
     deinit { NotificationCenter.default.removeObserver(self) }
 
     var reviewScrollPositions: [NSPoint] {
@@ -106,8 +112,12 @@ final class SelectionKeyPanel: NSPanel {
         let modifiers = event.modifierFlags.intersection(ResultWriteAction.relevantModifiers)
         let key = event.charactersIgnoringModifiers?.lowercased()
         let action = ResultWriteAction.shortcut(key, modifiers: modifiers, repeatKey: false, hasMarkedText: false)
-        let commandMayWrite = modifiers.isEmpty && editor?.isEditable != true &&
-            (key == "a" || key.flatMap(ResultWriteAction.init(rawValue:)) != nil)
+        let writeKey = key == "a" || key.flatMap(ResultWriteAction.init(rawValue:)) != nil
+        let commandMayWrite = modifiers.isEmpty && editor?.isEditable != true && writeKey
+        if hasSelectedConversationText && (action != nil || (modifiers.isEmpty && (writeKey || key == "c"))) {
+            super.sendEvent(event)
+            return
+        }
         if action != nil || commandMayWrite {
             let application = AXUIElementCreateApplication(ProcessInfo.processInfo.processIdentifier)
             guard AXText.permitsWriting(input: .current, hasNoMarkedText: true,

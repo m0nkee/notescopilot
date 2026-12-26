@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import SwiftUI
 
 enum MarkdownBlock: Equatable {
@@ -207,6 +207,7 @@ enum MarkdownDocument {
 
 struct MarkdownPreview: View {
     let text: String
+    var inConversation = false
     var body: some View {
         let blocks = MarkdownDocument.blocks(text)
         VStack(alignment: .leading, spacing: 12) {
@@ -252,6 +253,14 @@ struct MarkdownPreview: View {
 
     private func inline(_ text: String) -> Text { Text(Self.inlineText(text)) }
 
+    @ViewBuilder private func horizontal<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        if inConversation {
+            MarkdownHorizontalScroll(content: content().textSelection(.enabled).fixedSize())
+        } else {
+            ScrollView(.horizontal, content: content)
+        }
+    }
+
     @ViewBuilder private func blockView(_ block: MarkdownBlock) -> some View {
         switch block {
         case .heading(let level, let text):
@@ -260,7 +269,7 @@ struct MarkdownPreview: View {
         case .code(let language, let text):
             VStack(alignment: .leading, spacing: 6) {
                 if !language.isEmpty { Text(language).font(.caption2).foregroundColor(.secondary) }
-                ScrollView(.horizontal) { Text(verbatim: text).font(.system(size: 12, design: .monospaced)).fixedSize(horizontal: true, vertical: false) }
+                horizontal { Text(verbatim: text).font(.system(size: 12, design: .monospaced)).fixedSize(horizontal: true, vertical: false) }
             }.padding(10).background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7))
         case .list(let ordered, let items):
             VStack(alignment: .leading, spacing: 6) {
@@ -278,7 +287,7 @@ struct MarkdownPreview: View {
             }.fixedSize(horizontal: false, vertical: true)
         case .divider: Divider()
         case .table(let headers, let rows):
-            ScrollView(.horizontal) {
+            horizontal {
                 Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 8) {
                     GridRow { ForEach(Array(headers.enumerated()), id: \.offset) { _, text in inline(text).bold() } }
                     Divider().gridCellUnsizedAxes(.horizontal)
@@ -287,6 +296,60 @@ struct MarkdownPreview: View {
                     }
                 }.font(.system(size: 12)).padding(10)
             }.background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 7))
+        }
+    }
+}
+
+/// Use AppKit's horizontal scroller while forwarding vertical gestures to the transcript.
+private struct MarkdownHorizontalScroll<Content: View>: NSViewRepresentable {
+    let content: Content
+
+    func makeCoordinator() -> NSHostingController<Content> { NSHostingController(rootView: content) }
+
+    func makeNSView(context: Context) -> MarkdownBlockScroll {
+        let scroll = MarkdownBlockScroll()
+        scroll.hasHorizontalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        scroll.verticalScrollElasticity = .none
+        context.coordinator.sizingOptions = []
+        scroll.documentView = context.coordinator.view
+        return scroll
+    }
+
+    func updateNSView(_ scroll: MarkdownBlockScroll, context: Context) {
+        context.coordinator.rootView = content
+        let size = context.coordinator.sizeThatFits(in: NSSize(width: CGFloat.greatestFiniteMagnitude,
+                                                                height: CGFloat.greatestFiniteMagnitude))
+        scroll.documentView?.setFrameSize(NSSize(width: ceil(size.width), height: ceil(size.height)))
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView scroll: MarkdownBlockScroll, context: Context) -> CGSize? {
+        guard let size = scroll.documentView?.frame.size else { return nil }
+        let width = proposal.width ?? size.width
+        let scrollerHeight = scroll.scrollerStyle == .legacy && size.width > width
+            ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy) : 0
+        return CGSize(width: width, height: size.height + scrollerHeight)
+    }
+}
+
+private final class MarkdownBlockScroll: NSScrollView {
+    private var horizontalGesture: Bool?
+
+    override func scrollWheel(with event: NSEvent) {
+        guard let parent = enclosingScrollView else { super.scrollWheel(with: event); return }
+        if (event.phase.isEmpty && event.momentumPhase.isEmpty) ||
+            event.phase.contains(.mayBegin) || event.phase.contains(.began) {
+            horizontalGesture = nil
+        }
+        let x = abs(event.scrollingDeltaX), y = abs(event.scrollingDeltaY)
+        if horizontalGesture == nil && (x > 0 || y > 0) {
+            horizontalGesture = x > y || event.modifierFlags.contains(.shift)
+        }
+        if horizontalGesture == true {
+            super.scrollWheel(with: event)
+        } else {
+            parent.scrollWheel(with: event)
         }
     }
 }

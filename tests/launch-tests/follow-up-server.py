@@ -35,6 +35,20 @@ class Handler(BaseHTTPRequestHandler):
             sections.append(f"**{line}.** 从松林步道看向白色灯塔。The path curves along the coast, past the harbor and the pines.")
         sections.append(f"{title} · 结尾 / End")
         result = "\n\n".join(sections)
+        if prompt == "给我一个保存新鲜罗勒的方法":
+            result = "把罗勒的茎插进一杯水里，放在室温下，每天换水。"
+        elif prompt == "能放冰箱吗？":
+            result = "新鲜罗勒怕冷。想留得更久，可以切碎后加一点橄榄油冷冻。"
+        elif prompt.startswith("窄窗验证"):
+            paragraphs = [f"{line:02d} 香草清单。The coastal market opens just after sunrise." for line in range(1, 31)]
+            if prompt == "窄窗验证纯文本":
+                result = "\n\n".join(["初答标记", *paragraphs, "FINAL PLAIN LINE"]) + "\n" * 12
+            elif prompt == "窄窗验证代码表格":
+                code = "```text\nCODE-OVERFLOW-" + "0123456789" * 36 + "\n" + "\n".join(["code line"] * 8) + "\n```"
+                table = "| 列名 | " + "长列" * 25 + " |\n| --- | --- |\n| 可见 | 表格右侧 |"
+                result = "\n\n".join(["## 第二轮", *paragraphs[:9], code, table, *paragraphs[9:], "末段标记"])
+            else:
+                result = "\n\n".join(["## 第三轮", *paragraphs, "```text\nFINAL CODE LINE\n```"])
 
         try:
             if "故障" in prompt and attempt == 1:

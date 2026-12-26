@@ -537,7 +537,7 @@ final class ChatEngine: ObservableObject {
         return completedTurnIsCurrent ? completedDisplayTurns.dropLast() : completedDisplayTurns[...]
     }
 
-    func clearDisplayConversation() {
+    private func clearDisplayConversation() {
         displayQuestion = nil
         completedTurnIsCurrent = false
         completedDisplayTurns = []
