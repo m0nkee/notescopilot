@@ -9,7 +9,7 @@
 
 A native writing tool for Apple Notes and other Mac apps. Connect your own cloud or local model.
 
-[Download v2.16.3 for Apple silicon](https://github.com/m0nkee/notescopilot/releases/download/v2.16.3/NotesCopilot-2.16.3-arm64.dmg) · [Release notes](https://github.com/m0nkee/notescopilot/releases/tag/v2.16.3) · [SHA-256](https://github.com/m0nkee/notescopilot/releases/download/v2.16.3/NotesCopilot-2.16.3-arm64.dmg.sha256) · [简体中文](README.md)
+[Download v2.19.0 for Apple silicon](https://github.com/m0nkee/notescopilot/releases/download/v2.19.0/NotesCopilot-2.19.0-arm64.dmg) · [Release notes](https://github.com/m0nkee/notescopilot/releases/tag/v2.19.0) · [SHA-256](https://github.com/m0nkee/notescopilot/releases/download/v2.19.0/NotesCopilot-2.19.0-arm64.dmg.sha256) · [简体中文](README.md)
 
 </div>
 
@@ -31,6 +31,12 @@ A native writing tool for Apple Notes and other Mac apps. Connect your own cloud
 </picture>
 
 **v2.16.0 adds Markdown previews and a resizable tool window.** Drag an edge or corner to resize the panel. Results and follow-ups keep your chosen size. Scroll above the action buttons to read a long result. [Narrow-window and writeback checks (Chinese)](docs/validation/tool-results-2.16.0.md)
+
+### Skills & Memory (2.19)
+
+Select text, open Writing Tools, and click `+` beside the instruction field. Choose Draft a Reply, an enabled plain-text custom command, or enter your own instructions. Use **Settings → General & Diagnostics → Manage Local Memory** to save, search, edit, copy or delete encrypted snippets. Each draft starts with zero snippets selected. Choose up to two and expand **Materials** to verify what the request will include.
+
+Choose an installed offline model in Ollama (11434) or LM Studio (1234) without an API key. Choose **Generate Locally** to generate once, then review, edit or copy the draft. Memory management and copying work when the service is unavailable. Ordinary writing continues to use its existing model settings.
 
 ### Explain a selection in context (2.14)
 

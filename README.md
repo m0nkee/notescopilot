@@ -9,7 +9,7 @@
 
 Apple 备忘录与其他 Mac 应用里的原生写作工具，可连接自己的云端或本地模型。
 
-[下载 v2.16.3 · Apple Silicon](https://github.com/m0nkee/notescopilot/releases/download/v2.16.3/NotesCopilot-2.16.3-arm64.dmg) · [发布说明](https://github.com/m0nkee/notescopilot/releases/tag/v2.16.3) · [SHA-256](https://github.com/m0nkee/notescopilot/releases/download/v2.16.3/NotesCopilot-2.16.3-arm64.dmg.sha256) · [English](README.en.md)
+[下载 v2.19.0 · Apple Silicon](https://github.com/m0nkee/notescopilot/releases/download/v2.19.0/NotesCopilot-2.19.0-arm64.dmg) · [发布说明](https://github.com/m0nkee/notescopilot/releases/tag/v2.19.0) · [SHA-256](https://github.com/m0nkee/notescopilot/releases/download/v2.19.0/NotesCopilot-2.19.0-arm64.dmg.sha256) · [English](README.en.md)
 
 </div>
 
@@ -31,6 +31,12 @@ Apple 备忘录与其他 Mac 应用里的原生写作工具，可连接自己的
 </picture>
 
 **v2.16.0 支持预览 Markdown 和调整工具窗口大小。** 拖动面板边缘或角即可调整宽高。结果和追问沿用本次会话的尺寸，长结果可在按钮上方滚动阅读。[窄窗预览与写回实测](docs/validation/tool-results-2.16.0.md)
+
+### 技能与本机记忆（2.19）
+
+选中文字，双按 `M` 或点浮钮，再点指令框旁的 `＋`。选择「拟回复」、已启用的纯文字自定义命令，或填写本次要求。在「设置 → 通用与诊断 → 管理本机记忆」可保存、搜索、编辑、复制或删除加密短句。每次默认不选短句，最多手选两条。展开「本次材料」可核对将发出的内容。
+
+生成前请选择已安装且可离线运行的本机模型。此入口支持无需 API Key 的 Ollama（11434）和 LM Studio（1234）。点击「本机生成」后可停止、审稿、修改和复制。服务不可用时仍可管理和复制短句。普通写作沿用原模型设置。
 
 ### 解释时带上上下文（2.14）
 

@@ -14,7 +14,10 @@ struct LocalMemorySettingsButton: View {
             LocalMemoryManager { showing = false }
         }
         .onChange(of: draftEnabled) { enabled in
-            if !enabled { SelectionAIPanel.shared.suspendLocalDraft() }
+            if !enabled {
+                DistributedNotificationCenter.default().postNotificationName(LocalDraftSession.featureDisabled,
+                    object: nil, userInfo: nil, deliverImmediately: true)
+            }
         }
     }
 }
@@ -41,6 +44,7 @@ private struct LocalMemoryManager: View {
 struct LocalDraftWorkspaceView: View {
     @ObservedObject var session: LocalDraftSession
     var close: () -> Void
+    var canOpenModelSettings = true
     @State private var details = false
     @State private var reviewDetails = false
 
@@ -78,6 +82,8 @@ struct LocalDraftWorkspaceView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .controlSize(.small)
+        .onChange(of: details) { if $0 { session.refreshContext() } }
+        .onChange(of: reviewDetails) { if $0 { session.refreshContext() } }
     }
 
     private var materials: some View {
@@ -105,8 +111,13 @@ struct LocalDraftWorkspaceView: View {
             if session.targets.isEmpty {
                 Text(L10n.text("No supported local model is configured. You can still manage and copy snippets."))
                     .font(.caption).foregroundStyle(.secondary)
-                Button(L10n.text("View Model Settings")) {
-                    NotificationCenter.default.post(name: LocalDraftSession.openModelSettings, object: nil)
+                if canOpenModelSettings {
+                    Button(L10n.text("View Model Settings")) {
+                        NotificationCenter.default.post(name: LocalDraftSession.openModelSettings, object: nil)
+                    }
+                } else {
+                    Text(L10n.text("Open NotesCopilot → Settings → Model to configure a local model."))
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             } else {
                 Picker(L10n.text("Local Model"), selection: Binding(get: { session.target?.id }, set: session.chooseTarget)) {
@@ -194,7 +205,7 @@ struct LocalDraftWorkspaceView: View {
                 }
                 ForEach(session.visibleRecords) { record in recordRow(record) }
                 if session.isManager && !snapshot.items.isEmpty {
-                    Button(L10n.text("Clear All Snippets…")) { session.confirmation = .clear(snapshot.items.count) }
+                    Button(L10n.text("Clear All Snippets…"), action: session.requestClearMemory)
                         .disabled(session.memoryBusy)
                 }
                 if !snapshot.items.isEmpty {
@@ -362,7 +373,7 @@ struct LocalDraftWorkspaceView: View {
         case .delete(let record):
             question = L10n.format("Delete this snippet? %@", record.text)
             action = L10n.text("Delete")
-        case .clear(let count):
+        case .clear(let count, _):
             question = L10n.format("Permanently remove all %lld snippets from Local Memory?", Int64(count))
             action = L10n.text("Clear All Snippets")
         }

@@ -18,7 +18,7 @@ final class LocalDraftSession: ObservableObject {
     }
 
     enum Confirmation: Equatable {
-        case replaceDraft, discardDraft, delete(LocalMemoryRecord), clear(Int)
+        case replaceDraft, discardDraft, delete(LocalMemoryRecord), clear(count: Int, revision: UUID)
     }
 
     struct Editor {
@@ -29,6 +29,7 @@ final class LocalDraftSession: ObservableObject {
 
     static let featureKey = "nc.localDraft.enabled"
     static let openModelSettings = Notification.Name("nc.openLocalDraftModelSettings")
+    static let featureDisabled = Notification.Name("nc.localDraft.featureDisabled")
     private static let memoryChanged = Notification.Name("nc.localMemoryCommitted")
 
     let isManager: Bool
@@ -99,8 +100,7 @@ final class LocalDraftSession: ObservableObject {
                    screen.publisher(for: .init("com.apple.screenIsLocked")))
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.suspend()
-                privacyLock?()
+                if let privacyLock { privacyLock() } else { self?.suspend() }
             }.store(in: &subscriptions)
         system.publisher(for: NSWorkspace.sessionDidBecomeActiveNotification)
             .merge(with: system.publisher(for: NSWorkspace.didWakeNotification),
@@ -141,6 +141,11 @@ final class LocalDraftSession: ObservableObject {
                 self.memoryError = error.localizedDescription
             }
         }
+    }
+
+    func refreshContext() {
+        refreshOptions()
+        reloadMemory()
     }
 
     private func install(_ latest: LocalMemorySnapshot) {
@@ -285,7 +290,7 @@ final class LocalDraftSession: ObservableObject {
     }
 
     func requestDraft() {
-        guard !running, !memoryBusy, editor == nil, confirmation == nil, !hiddenForPrivacy else { return }
+        guard !running, !selectionChanged, !memoryBusy, editor == nil, confirmation == nil, !hiddenForPrivacy else { return }
         if dirty { confirmation = .replaceDraft } else { beginRequest() }
     }
 
@@ -371,6 +376,11 @@ final class LocalDraftSession: ObservableObject {
         else { dispose(); close() }
     }
 
+    func requestClearMemory() {
+        guard let snapshot, let revision = snapshot.revision, !snapshot.items.isEmpty else { return }
+        confirmation = .clear(count: snapshot.items.count, revision: revision)
+    }
+
     func acceptConfirmation(close: () -> Void) {
         let action = confirmation
         confirmation = nil
@@ -380,9 +390,12 @@ final class LocalDraftSession: ObservableObject {
         case .delete(let record):
             guard let snapshot, snapshot.items.contains(record) else { invalidate(); return }
             commit(.delete(record.id), expected: snapshot.revision, affected: [record.id])
-        case .clear(let count):
-            guard let snapshot, snapshot.items.count == count else { invalidate(); return }
-            commit(.clear, expected: snapshot.revision, affected: Set(snapshot.items.map(\.id)))
+        case .clear(_, let revision):
+            guard let snapshot, snapshot.revision == revision else {
+                memoryError = LocalMemoryError.conflict.localizedDescription
+                return
+            }
+            commit(.clear, expected: revision, affected: Set(snapshot.items.map(\.id)))
         case nil: break
         }
     }

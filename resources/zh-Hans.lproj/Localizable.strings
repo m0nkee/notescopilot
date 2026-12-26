@@ -952,3 +952,8 @@
 "This request has no API key." = "此请求不带 API 密钥。";
 "The API key is sent in the Authorization header." = "请求通过 Authorization 标头发送 API 密钥。";
 "Click the Chrome extension to allow this page. In a text field on that page, press Control–Shift–E, then Control–Shift–U to open Writing Tools." = "先点击 Chrome 扩展以授权当前页面。然后在该页文本框按 Control–Shift–E，再按 Control–Shift–U 打开写作工具。";
+"Retained Draft" = "保留的手改稿";
+"Show Retained Drafts" = "查看保留的手改稿";
+"The writing session ended. You can edit or copy your draft here." = "写作会话已结束。你仍可在这里编辑或复制手改稿。";
+"Couldn’t open the local draft window. Try again." = "无法打开本机草稿窗口。请重试。";
+"Open NotesCopilot → Settings → Model to configure a local model." = "请前往 NotesCopilot → 设置 → 模型，配置本机模型。";

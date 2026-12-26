@@ -43,6 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var hotkeyStatus: OSStatus?
     private var updateTimer: Timer?
     private var updateMenuItem: NSMenuItem?
+    private var recoveryMenuItem: NSMenuItem?
     private var localizationObserver: AnyCancellable?
     private var regularFeaturesStarted = false
     private var safariFieldBridge: SafariFieldBridge?
@@ -295,6 +296,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add(L10n.text("Check Permissions and Log"), #selector(selfCheck), target: self)
         menu.addItem(.separator())
         add(L10n.text("Open Panel (⇧⌘Space)"), #selector(showPanel), target: self)
+        add(L10n.text("Show Retained Drafts"), #selector(showRetainedDrafts), target: self)
+        recoveryMenuItem = menu.items.last
+        recoveryMenuItem?.isHidden = true
         add(L10n.text("Note Library…"), #selector(showLibrary), "l", target: self)
         add(L10n.text("Settings…"), #selector(showSettings), ",", target: self)
         add(L10n.text("Check for Updates…"), #selector(checkForUpdates), target: self)
@@ -333,6 +337,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         guard menu == statusItem.menu, let first = menu.items.first else { return }
         refreshUpdateMenu()
+        recoveryMenuItem?.isHidden = !LocalDraftRecovery.shared.hasDrafts
         let cgRunning = KeywordListener.shared.isRunning
         let axRunning = AXSlashWatcher.shared.isRunning
         let slashOn = UserDefaults.standard.object(forKey: "nc.slash.global") == nil
@@ -533,6 +538,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         presentSettings()
     }
 
+    @objc private func showRetainedDrafts() {
+        LocalDraftRecovery.shared.show()
+    }
+
     private func presentSettings(at page: SettingsPage? = nil) {
         startRegularFeaturesIfNeeded()
         // The floating AI panel would otherwise cover the normal settings window.
@@ -680,6 +689,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 #if NC_APP && !NC_APP_TEST
 if let result = ChromeFieldRegistration().runNativeHost() { exit(result) }
 #if NC_CHROME_FIELD_DEVELOPMENT
+if let result = MainActor.assumeIsolated({ BrowserLocalDraftWindow.runIfRequested() }) { exit(result) }
 if let result = ChromeFieldNativeHost.runIfRequested() { exit(result) }
 #else
 if CommandLine.arguments.dropFirst().first == "--chrome-field-host" { exit(2) }

@@ -11,6 +11,8 @@ final class ChromeFieldDesktopSession {
         let restore: () async -> Bool
         let completion: SelectionAIRequest.Completion?
         let inspectPanel: (SelectionAIPanel, String) -> Void
+        var applicationEvents: NotificationCenter?
+        var waitForExpiry: ((Duration) async throws -> Void)?
     }
 
     private enum Phase { case offer, reviewing, preparing, returning, restoring, committed, finished }
@@ -28,7 +30,7 @@ final class ChromeFieldDesktopSession {
     private var observer: NSObjectProtocol?
     private var submitIsCurrent: (() -> Bool)?
 
-    private init(_ open: ChromeFieldDesktopMessage,
+    init(_ open: ChromeFieldDesktopMessage,
                  chrome: NSRunningApplication?, harness: Harness?, safari: Bool,
                  ownsLease: @escaping () -> Bool, transmit: @escaping (ChromeFieldDesktopMessage) -> Bool,
                  didFinish: @escaping () -> Void) {
@@ -41,6 +43,10 @@ final class ChromeFieldDesktopSession {
         self.ownsLease = ownsLease
         let request = harness?.completion.map { SelectionAIRequest(complete: $0) } ?? SelectionAIRequest()
         panel = SelectionAIPanel(request: request)
+        panel.canOpenLocalDraftModelSettings = safari
+        #if NC_CHROME_FIELD_DEVELOPMENT
+        if !safari, harness == nil { panel.forwardBrowserLocalDraft = BrowserLocalDraftWindow.open }
+        #endif
         harness?.inspectPanel(panel, open.id)
     }
 
@@ -77,16 +83,21 @@ final class ChromeFieldDesktopSession {
 
     func begin() {
         guard send("desktop-offer") else { return }
+        let wait = harness?.waitForExpiry ?? { duration in try await Task.sleep(for: duration) }
         timer = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(90))
+            do { try await wait(.seconds(90)) } catch { return }
             if !Task.isCancelled { self?.finish() }
         }
     }
 
     private func start(channel: ChromeFieldChannel) {
         begin()
+        readChannel { try channel.receive() }
+    }
+
+    func readChannel(_ receive: @escaping @Sendable () throws -> Data?) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            while let packet = try? channel.receive(),
+            while let packet = try? receive(),
                   let message = try? JSONDecoder().decode(ChromeFieldDesktopMessage.self, from: packet) {
                 DispatchQueue.main.async { [weak self] in self?.receive(message) }
             }
@@ -110,8 +121,8 @@ final class ChromeFieldDesktopSession {
                   let text = open.text, let selected = open.selected, open.workflow == .writing,
                   sourcePermitted else { finish(); return }
             phase = .reviewing
-            if harness == nil {
-                observer = NSWorkspace.shared.notificationCenter.addObserver(
+            if let events = applicationEvents {
+                observer = events.addObserver(
                     forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
                 ) { [weak self] notification in
                     let pid = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
@@ -119,7 +130,10 @@ final class ChromeFieldDesktopSession {
                 }
             }
             panel.openChromeField(text, selected: selected, safari: safari,
-                canUseSource: { [weak self] in self?.sourcePermitted == true && self?.ownsLease() == true },
+                canUseSource: { [weak self] in
+                    guard let self, self.phase != .finished else { return false }
+                    return self.sourcePermitted && self.ownsLease()
+                },
                 submit: { [weak self] mode, text, isCurrent in
                     self?.prepare(mode, text: text, isCurrent: isCurrent) == true
                 }, sourceLost: { [weak self] in self?.finish() },
@@ -146,6 +160,10 @@ final class ChromeFieldDesktopSession {
         if pid == ownPID && phase != .committed { return }
         if (phase == .restoring || phase == .committed), let chrome, pid == chrome.processIdentifier { return }
         finish()
+    }
+
+    private var applicationEvents: NotificationCenter? {
+        harness == nil ? NSWorkspace.shared.notificationCenter : harness?.applicationEvents
     }
 
     private var sourcePermitted: Bool {
@@ -212,9 +230,9 @@ final class ChromeFieldDesktopSession {
     func finish(notify: Bool = true, keepEditedReview: Bool = true) {
         guard phase != .finished else { return }
         phase = .finished
-        if let observer { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
-        timer?.cancel()
+        if let observer { applicationEvents?.removeObserver(observer) }
         submitIsCurrent = nil
+        timer?.cancel()
         let holdingReview = keepEditedReview && sourcePermitted &&
             panel.keepEditedBrowserReview(onClose: safari ? nil : didFinish)
         if !holdingReview { panel.hide() }

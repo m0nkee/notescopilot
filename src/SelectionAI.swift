@@ -514,10 +514,16 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     @Published private(set) var localDraft: LocalDraftSession?
     private var closeWritingToolsWithLocalDraft = false
     private(set) var returnedFromLocalDraft = false
+    private var localDraftDisabledObserver: NSObjectProtocol?
+    private var endIndependentDraft: (() -> Void)?
+    var forwardBrowserLocalDraft: ((String) -> Bool)?
+    var canOpenLocalDraftModelSettings = true
     #if NC_APP_TEST
     /// Let the native fixture inspect the mounted panel without activating a host or taking the keyboard.
     var presentOffscreen: ((SelectionKeyPanel) -> Void)?
     var makeLocalDraftForTests: ((String) -> LocalDraftSession)?
+    var keepLocalDraftForTests: ((String, Bool) -> Void)?
+    var keepOrdinaryDraftForTests: ((String) -> Void)?
     func localDraftKeyForTests(_ event: NSEvent) -> Bool { handleLocalDraftKey(event) }
     #endif
     private var userSize: NSSize?
@@ -740,6 +746,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     private func prepareLauncher(at anchor: TextSelectionAnchor, onNewDrag: @escaping () -> Void = {}) {
+        preserveEditedLocalDraft()
         resetSession()
         self.anchor = anchor
         placement = Self.screenRect(for: anchor.bounds)
@@ -909,10 +916,18 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         showMenu(for: selected ? .chrome(text) : .instruction)
     }
 
+    private func removeLocalDraftDisabledObserver() {
+        if let localDraftDisabledObserver {
+            DistributedNotificationCenter.default().removeObserver(localDraftDisabledObserver)
+            self.localDraftDisabledObserver = nil
+        }
+    }
+
     private func resetSession() {
         isDetachedBrowserReview = false
         let detachedReviewClosed = self.detachedReviewClosed
         self.detachedReviewClosed = nil
+        removeLocalDraftDisabledObserver()
         localDraft?.dispose()
         localDraft = nil
         closeWritingToolsWithLocalDraft = false
@@ -1059,6 +1074,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     func hide() {
         dismissedSource = nil
         let restore = panelIsKey && !isChromeSession ? returnApplication : nil
+        preserveEditedLocalDraft()
         resetSession()
         panel?.orderOut(nil)
         panel?.contentView = nil
@@ -1077,6 +1093,30 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     func openLocalDraft() {
         guard canEnterLocalDraft, isSourceAllowed, !hasMarkedText else { return }
         returnedFromLocalDraft = false
+        if let forwardBrowserLocalDraft {
+            if forwardBrowserLocalDraft(original) {
+                if resultEdited { chromeTarget?.sourceLost() }
+                else { dismiss() }
+            } else { status = L10n.text("Couldn’t open the local draft window. Try again.") }
+            return
+        }
+        installLocalDraft()
+        present(.menu)
+        panel?.makeFirstResponder(nil)
+    }
+
+    func openIndependentLocalDraft(_ text: String, finish: @escaping () -> Void) {
+        request.select(.service(text))
+        placement = Self.screenRect(for: nil)
+        endIndependentDraft = finish
+        canOpenLocalDraftModelSettings = false
+        installLocalDraft()
+        present(.menu, focus: true)
+    }
+
+    var hasEditedLocalDraft: Bool { localDraft?.dirty == true }
+
+    private func installLocalDraft() {
         let session: LocalDraftSession
         #if NC_APP_TEST
         if let makeLocalDraftForTests {
@@ -1088,19 +1128,55 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         session = makeLocalDraftSession()
         #endif
         localDraft = session
-        present(.menu)
-        panel?.makeFirstResponder(nil)
+        localDraftDisabledObserver = DistributedNotificationCenter.default().addObserver(
+            forName: LocalDraftSession.featureDisabled, object: nil, queue: .main
+        ) { [weak self] _ in MainActor.assumeIsolated { self?.suspendLocalDraft() } }
     }
 
     private func makeLocalDraftSession() -> LocalDraftSession {
-        LocalDraftSession(original: original, privacyLock: { [weak self] in self?.suspendLocalDraft() })
+        LocalDraftSession(original: original, privacyLock: { [weak self] in self?.suspendLocalDraft(concealed: true) })
     }
 
-    func suspendLocalDraft() {
+    func suspendLocalDraft(concealed: Bool = false) {
         guard localDraft != nil else { return }
-        resetSession()
-        panel?.orderOut(nil)
-        panel?.contentView = nil
+        if concealed {
+            if resultEdited, ResultWriteAction.hasOutput(result) { preserveOrdinaryReviewConcealed() }
+            preserveEditedLocalDraft(concealed: true)
+            let chromeCancel = chromeTarget?.cancel
+            hide()
+            chromeCancel?()
+            endIndependentDraft?()
+        } else if let chromeTarget {
+            chromeTarget.sourceLost()
+        } else if endIndependentDraft != nil || localDraft?.selectionChanged == true {
+            hide()
+            endIndependentDraft?()
+        } else {
+            preserveEditedLocalDraft()
+            completeLocalDraftClose()
+        }
+    }
+
+    private func preserveOrdinaryReviewConcealed() {
+        #if NC_APP_TEST
+        if let keepOrdinaryDraftForTests { keepOrdinaryDraftForTests(result); return }
+        #endif
+        LocalDraftRecovery.shared.keep(result, concealed: true)
+    }
+
+    private func preserveEditedLocalDraft(concealed: Bool = false) {
+        guard let localDraft else { return }
+        if localDraft.isReviewing, localDraft.review == .edit, let editor = panel?.firstResponder as? NSTextView,
+           editor === panel?.resultEditor, !editor.hasMarkedText() {
+            localDraft.editDraft(editor.string)
+        }
+        guard localDraft.dirty, let text = localDraft.draft else { return }
+        localDraft.dispose()
+        #if NC_APP_TEST
+        if let keepLocalDraftForTests { keepLocalDraftForTests(text, concealed); return }
+        #endif
+        LocalDraftRecovery.shared.keep(text, concealed: concealed, onDiscard: endIndependentDraft)
+        endIndependentDraft = nil
     }
 
     func closeLocalDraft() {
@@ -1111,10 +1187,15 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     func completeLocalDraftClose() {
         guard let localDraft else { return }
         let closeTools = closeWritingToolsWithLocalDraft || localDraft.selectionChanged
+        removeLocalDraftDisabledObserver()
         localDraft.dispose()
         self.localDraft = nil
         closeWritingToolsWithLocalDraft = false
-        if closeTools { dismiss() }
+        if let finish = endIndependentDraft {
+            endIndependentDraft = nil
+            hide()
+            finish()
+        } else if closeTools { dismiss() }
         else if hasPreviousDraft { returnToDraft() }
         else {
             returnedFromLocalDraft = true
@@ -1154,7 +1235,8 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     /// only the review draft in memory, with no source, pending response or write route.
     @discardableResult
     func keepEditedBrowserReview(onClose: (() -> Void)? = nil) -> Bool {
-        guard localDraft == nil, isChromeSession, resultEdited, ResultWriteAction.hasOutput(result) else { return false }
+        guard isChromeSession, resultEdited, ResultWriteAction.hasOutput(result) else { return false }
+        preserveEditedLocalDraft()
         let text = result
         let mode = reviewMode
         let size = panel?.frame.size
@@ -1760,6 +1842,10 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
 
     func windowDidResignKey(_ notification: Notification) {
         if !writing, localDraft == nil { chromeTarget?.sourceLost() }
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        localDraft?.refreshContext()
     }
 
     func windowDidEndLiveResize(_ notification: Notification) {
