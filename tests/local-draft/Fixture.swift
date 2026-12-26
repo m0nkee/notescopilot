@@ -1,0 +1,447 @@
+import AppKit
+import CryptoKit
+import Foundation
+import SwiftUI
+
+private struct Failure: LocalizedError {
+    var errorDescription: String?
+    init(_ message: String) { errorDescription = message }
+}
+
+private func check(_ flag: Bool, _ description: String) throws {
+    if !flag { throw Failure(description) }
+}
+
+@MainActor
+private func eventually(_ description: String, condition: () -> Bool) async throws {
+    for _ in 0..<300 {
+        if condition() { return }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    throw Failure("Did not reach expected state: \(description)")
+}
+
+private final class FixtureKey: @unchecked Sendable {
+    private let lock = NSLock()
+    private let material = SymmetricKey(size: .bits256)
+    private var calls = [Bool]()
+    private var available = true
+
+    func use(_ create: Bool) throws -> SymmetricKey {
+        lock.lock()
+        defer { lock.unlock() }
+        calls.append(create)
+        if !available { throw LocalMemoryError.keyUnavailable }
+        return material
+    }
+
+    func setAvailable(_ available: Bool) {
+        lock.lock()
+        self.available = available
+        lock.unlock()
+    }
+
+    var accesses: [Bool] {
+        lock.lock()
+        defer { lock.unlock() }
+        return calls
+    }
+}
+
+private final class Options {
+    let a = LocalDraftTarget(id: UUID(), baseURL: "http://127.0.0.1:11434/v1", model: "offline-test-a", hasKey: false)!
+    let b = LocalDraftTarget(id: UUID(), baseURL: "http://localhost:1234/v1/", model: "offline-test-b", hasKey: false)!
+    let custom = LocalDraftSkill(id: .custom(UUID()), label: "Dates", instruction: "提取所有待确认日期，区分发货和到货。")
+    let dynamic = LocalDraftSkill(id: .custom(UUID()), label: "Variable", instruction: "请读取 {{clipboard}} 后作答。")
+    var customEnabled = true
+
+    var targets: [LocalDraftTarget] { [a, b] }
+    var skills: [LocalDraftSkill] { customEnabled ? [.reply, custom, dynamic] : [.reply, dynamic] }
+}
+
+@MainActor
+private final class LateReplies {
+    var jobs: [(LocalDraftPlan, CheckedContinuation<String, Error>)] = []
+    func generate(_ plan: LocalDraftPlan) async throws -> String {
+        try await withCheckedThrowingContinuation { jobs.append((plan, $0)) }
+    }
+    func reply(_ index: Int, _ result: Result<String, Error>) { jobs[index].1.resume(with: result) }
+}
+
+@MainActor
+@main
+struct Fixture {
+    private static let source = "We can ship 300 units by Jan 12 if artwork is approved by Jan 5. Freight is not included."
+
+    static func main() async {
+        do { try await run() } catch {
+            fputs("Local draft fixture: \(error)\n", stderr)
+            exit(1)
+        }
+    }
+
+    private static func run() async throws {
+        let arguments = CommandLine.arguments
+        let work = URL(fileURLWithPath: arguments[1])
+        let output = URL(fileURLWithPath: arguments[2])
+        let port = UInt16(arguments[3])!
+        let reference = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: arguments[4]))) as! [String: Any]
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.prohibited)
+
+        let key = FixtureKey()
+        let directory = work.appendingPathComponent("Memory")
+        let store = LocalMemoryStore(directory: directory, key: { try key.use($0) })
+        try await storage(store: store, key: key, directory: directory, work: work)
+        let records = reference["recordsInDisplayOrder"] as! [[String: String]]
+        var current = try await store.snapshot()
+        for entry in records.reversed() { current = try await store.commit(.add(entry["text"]!), expected: current.revision) }
+        let mapping = Dictionary(uniqueKeysWithValues: zip(records.map { $0["id"]! }, current.items))
+        try await contract(reference: reference, store: store, mapping: mapping, port: port, work: work)
+        try await state(store: store, mapping: mapping, port: port, output: output, work: work)
+        print("Native fixture passed T01–T10 synthetic coverage. Physical foreground and real inference are separate.")
+    }
+
+    private static func storage(store: LocalMemoryStore, key: FixtureKey, directory: URL, work: URL) async throws {
+        let sealed = directory.appendingPathComponent("v1.sealed")
+        let empty = try await store.snapshot()
+        try check(empty == .empty && key.accesses.isEmpty && !FileManager.default.fileExists(atPath: directory.path), "A23 lazy empty library")
+        func reject(_ change: LocalMemoryChange, expected: UUID?, _ error: LocalMemoryError) async throws {
+            do { _ = try await store.commit(change, expected: expected); throw Failure("Accepted a rejected snippet") }
+            catch let actual as LocalMemoryError { try check(actual == error, "Wrong storage error \(actual)") }
+        }
+        try await reject(.add(" \n "), expected: nil, .blank)
+        try check(key.accesses.isEmpty, "Invalid first save generated a key")
+        let limit = String(repeating: "记", count: 160)
+        let first = try await store.commit(.add(limit), expected: nil)
+        try check(key.accesses == [true], "First save did not create exactly one key")
+        try await reject(.add(limit + "记"), expected: first.revision, .tooLong)
+        try await reject(.add(String(repeating: "👨‍👧‍👧", count: 70)), expected: first.revision, .tooLong)
+        try await reject(.add("  " + limit), expected: first.revision, .duplicate)
+        let winner = try await store.commit(.edit(first.items[0].id, "ＡBC Café"), expected: first.revision)
+        try check(winner.items[0].matches("abc cafe\u{301}"), "NFKC search folding")
+        let independent = LocalMemoryStore(directory: directory, key: { try key.use($0) })
+        do {
+            _ = try await independent.commit(.edit(first.items[0].id, "second window"), expected: first.revision)
+            throw Failure("A24 second writer overwrote the winning revision")
+        } catch LocalMemoryError.conflict {}
+        var full = winner
+        for index in 1..<100 { full = try await store.commit(.add("synthetic-\(index)"), expected: full.revision) }
+        try await reject(.add("overflow"), expected: full.revision, .full)
+        let bytes = try Data(contentsOf: sealed)
+        let mode = try FileManager.default.attributesOfItem(atPath: sealed.path)[.posixPermissions] as? NSNumber
+        try check(mode?.intValue == 0o600 && bytes.range(of: Data("synthetic-99".utf8)) == nil, "plaintext or permissions on disk")
+        key.setAvailable(false)
+        do { _ = try await independent.snapshot(); throw Failure("Read without a key") }
+        catch LocalMemoryError.keyUnavailable {}
+        try await reject(.clear, expected: full.revision, .keyUnavailable)
+        let afterFailure = try Data(contentsOf: sealed)
+        try check(afterFailure == bytes, "A22 key failure modified ciphertext")
+        key.setAvailable(true)
+        var corrupted = bytes
+        corrupted[corrupted.count - 1] ^= 1
+        try corrupted.write(to: sealed)
+        do { _ = try await independent.snapshot(); throw Failure("Read corrupted ciphertext") }
+        catch LocalMemoryError.corrupt {}
+        var future = bytes
+        future[5] = 99
+        try future.write(to: sealed)
+        do { _ = try await independent.snapshot(); throw Failure("Accepted unknown future format") }
+        catch LocalMemoryError.futureVersion {}
+        try bytes.write(to: sealed)
+        let recovered = try await independent.snapshot()
+        try check(recovered == full, "Restart did not read the winning revision")
+        let cleared = try await store.commit(.clear, expected: full.revision)
+        try check(cleared.items.isEmpty && cleared.revision != nil, "Clear did not commit")
+        let linkedDirectory = work.appendingPathComponent("linked")
+        try FileManager.default.createSymbolicLink(at: linkedDirectory, withDestinationURL: directory)
+        do {
+            let linkedStore = LocalMemoryStore(directory: linkedDirectory, key: { try key.use($0) })
+            _ = try await linkedStore.snapshot()
+            throw Failure("Followed a symlinked vault")
+        } catch LocalMemoryError.readFailed {}
+        print("T01 T02 T03 / A21 A22 A23 A24: lazy open, encryption, limits, concurrent revision, damaged and future format")
+    }
+
+    private static func contract(reference: [String: Any], store: LocalMemoryStore,
+                                 mapping: [String: LocalMemoryRecord], port: UInt16, work: URL) async throws {
+        let cases = reference["cases"] as! [[String: Any]]
+        let defaults = reference["defaultInput"] as! [String: Any]
+        let generators = reference["generators"] as! [String: [String: Any]]
+        func generated(_ name: String?) -> String? {
+            guard let name, let spec = generators[name] else { return nil }
+            return String(repeating: spec["unit"] as! String, count: spec["repeat"] as! Int)
+        }
+        let capture = work.appendingPathComponent("capture.jsonl")
+        let mode = work.appendingPathComponent("mode")
+        func requests() throws -> [[String: Any]] {
+            guard FileManager.default.fileExists(atPath: capture.path) else { return [] }
+            return try String(contentsOf: capture, encoding: .utf8).split(separator: "\n").map {
+                try JSONSerialization.jsonObject(with: Data($0.utf8)) as! [String: Any]
+            }
+        }
+        for test in cases.prefix(16) {
+            let id = test["id"] as! String
+            let input = defaults.merging(test["input"] as! [String: Any]) { _, override in override }
+            let expect = test["expect"] as! [String: Any]
+            let count = expect["postCount"] as! Int
+            let options = Options()
+            let selection = generated(input["selectionFrom"] as? String) ?? input["selection"] as! String
+            let instruction = generated(input["instructionFrom"] as? String) ?? input["instruction"] as! String
+            let profile = input["profile"] as! String
+            let response = id == "A15" ? "redirect" : id == "A16" ? "delay" : "success"
+            try response.write(to: mode, atomically: true, encoding: .utf8)
+            let session = LocalDraftSession(original: selection, store: store, skills: { options.skills },
+                                            targets: { profile == "localA" || profile == "localB" ? options.targets : [] }, generate: {
+                try await LocalDraftClient.generate($0, fixturePort: port, deadline: id == "A16" ? 0.35 : 5)
+            })
+            try await eventually(id + " load") { session.snapshot != nil }
+            try check(session.checked.isEmpty && session.skill == nil && session.target == nil, id + " default choices")
+            switch input["skill"] as? String {
+            case "reply": session.chooseSkill(.replyV1)
+            case "custom": session.chooseSkill(options.custom.id)
+            case "dynamic": session.chooseSkill(options.dynamic.id)
+            default: break
+            }
+            if profile == "localA" || profile == "localB" {
+                session.chooseTarget(profile == "localB" ? options.b.id : options.a.id)
+                session.confirmOffline(true)
+            }
+            session.updateInstruction(instruction)
+            for key in input["checked"] as! [String] { session.toggle(mapping[key]!.id) }
+            let events = test["events"] as! [String]
+            let before = try requests().count
+            for event in events {
+                switch event {
+                case "generate": session.requestDraft()
+                case "search:远川":
+                    session.query = "远川"
+                    try check(session.visibleRecords.count == 3, id + " checked items hidden")
+                case "tryCheck:C": session.toggle(mapping["C"]!.id)
+                case "disable:custom": options.customEnabled = false
+                case let add where add.hasPrefix("addRecord:"):
+                    session.beginEdit()
+                    session.editor?.text = String(add.dropFirst("addRecord:".count))
+                    session.saveEditor()
+                    try await eventually("A05 explicit save") { session.editor == nil }
+                case "copyRecord:A":
+                    let pasteboard = NSPasteboard.withUniqueName()
+                    defer { pasteboard.releaseGlobally() }
+                    session.copy(mapping["A"]!.text, message: "copied", to: pasteboard)
+                    try check(pasteboard.string(forType: .string) == mapping["A"]!.text, "A13 copy with no service")
+                default: break
+                }
+            }
+            try await eventually(id) { !session.running }
+            let seen = Array(try requests().dropFirst(before))
+            try check(seen.count == count, id + " expected \(count) POST, saw \(seen.count). \(session.status ?? "")")
+            if let entry = seen.first {
+                let body = entry["body"] as! String
+                let request = try JSONSerialization.jsonObject(with: Data(body.utf8)) as! [String: Any]
+                let messages = request["messages"] as! [[String: String]]
+                let materials = try JSONSerialization.jsonObject(with: Data(messages[1]["content"]!.utf8)) as! [String: Any]
+                let expected = (expect["promptIDsByPost"] as! [[String]])[0].map { mapping[$0]!.text }
+                try check(entry["method"] as? String == "POST" && entry["path"] as? String == "/v1/chat/completions" && request.keys.count == 3 &&
+                          (request["stream"] as? Bool) == false && request["model"] as? String ==
+                          (profile == "localB" ? options.b.model : options.a.model), id + " request envelope")
+                try check(materials["memory"] as? [String] == (expected.isEmpty ? nil : expected), id + " memory order")
+                try check(materials["selection"] as? String == selection, id + " selection truncation")
+                try check(materials["instruction"] as? String == (instruction.isEmpty ? nil : instruction), id + " instruction")
+                for value in reference["neverInclude"] as! [String] { try check(!body.contains(value), id + " included forbidden material") }
+                if id == "A02" {
+                    let example = reference["exampleRequest"] as! [String: Any]
+                    let expectedBody = example["body"] as! [String: Any]
+                    let expectedMessages = expectedBody["messages"] as! [[String: String]]
+                    let expectedMaterials = try JSONSerialization.jsonObject(with: Data(expectedMessages[1]["content"]!.utf8)) as! NSDictionary
+                    try check(messages[0] == expectedMessages[0] && expectedMaterials == materials as NSDictionary, "A02 example body")
+                }
+            }
+            if id == "A15" || id == "A16" { try check(session.draft == nil && session.status != nil, id + " accepted failed response") }
+            session.dispose()
+        }
+        for base in ["https://model.invalid/v1", "http://127.0.0.1:8800/v1", "http://127.0.0.1:11434/%76%31",
+                     "http://user@127.0.0.1:11434/v1", "http://127.0.0.1:11434/v1?x", "http://localhost.:11434/v1"] {
+            try check(LocalDraftTarget(id: UUID(), baseURL: base, model: "fixture", hasKey: false) == nil, "Allowed target \(base)")
+        }
+        let base = "http://localhost:11434/v1"
+        try check(LocalDraftTarget(id: UUID(), baseURL: base, model: "fixture", hasKey: true) == nil, "Included keyed profile")
+        try check(LocalDraftTarget(id: UUID(), baseURL: base, model: "fixture:cloud", hasKey: false) == nil, "Included Ollama cloud model")
+        let plan = try LocalDraftPlan(selection: source, skill: .reply, instruction: "", records: [], target: Options().a)
+        for (value, error): (String, LocalDraftError) in [
+            ("disconnect", .serviceOffline), ("auth", .authentication), ("missing", .modelUnavailable),
+            ("empty", .invalidResponse), ("truncate", .invalidResponse), ("tools", .invalidResponse),
+            ("long-text", .responseLimit), ("large", .responseLimit)
+        ] {
+            let before = try requests().count
+            try value.write(to: mode, atomically: true, encoding: .utf8)
+            do {
+                _ = try await LocalDraftClient.generate(plan, fixturePort: port)
+                throw Failure("Accepted response: \(value)")
+            } catch let received as LocalDraftError {
+                try check(received == error, "Wrong response error for \(value): \(received)")
+            }
+            let after = try requests().count
+            try check(after == before + 1, "Unexpected retry after \(value)")
+        }
+        print("T04 T05 T06 T09 T10 / A01–A16: acceptance payload, branching, timeout, redirect, TLS-free loopback and output limits")
+    }
+
+    private static func state(store: LocalMemoryStore, mapping: [String: LocalMemoryRecord], port: UInt16,
+                              output: URL, work: URL) async throws {
+        let late = LateReplies()
+        let options = Options()
+        let session = LocalDraftSession(original: source, store: store, skills: { options.skills },
+                                        targets: { options.targets }, generate: late.generate)
+        try await eventually("load") { session.snapshot != nil }
+        session.chooseSkill(.replyV1)
+        session.chooseTarget(options.a.id)
+        session.confirmOffline(true)
+        session.toggle(mapping["A"]!.id)
+        session.requestDraft()
+        try await eventually("A17 first") { late.jobs.count == 1 }
+        session.stop()
+        session.clearChecks()
+        session.toggle(mapping["B"]!.id)
+        session.requestDraft()
+        try await eventually("A17 second") { late.jobs.count == 2 }
+        late.reply(1, .success("second reply"))
+        try await eventually("A17 displayed second") { session.draft == "second reply" }
+        late.reply(0, .success("obsolete reply"))
+        try await Task.sleep(for: .milliseconds(30))
+        try check(session.draft == "second reply", "A17 late reply replaced draft")
+        session.editDraft("手改稿一字不丢")
+        session.changeReview(false)
+        session.requestDraft()
+        try check(session.confirmation == .replaceDraft && !session.running, "A19 edited draft lacked confirmation")
+        session.acceptConfirmation(close: {})
+        try await eventually("A19 pending") { late.jobs.count == 3 }
+        late.reply(2, .failure(LocalDraftError.invalidResponse))
+        try await eventually("A19 failed") { !session.running }
+        try check(session.draft == "手改稿一字不丢", "A19 failed request replaced manual draft")
+        session.clearChecks()
+        session.toggle(mapping["A"]!.id)
+        session.requestDraft()
+        session.acceptConfirmation(close: {})
+        try await eventually("A18 pending") { late.jobs.count == 4 }
+        let manager = LocalDraftSession(store: store)
+        try await eventually("A18 manager open") { manager.snapshot != nil }
+        manager.confirmation = .delete(mapping["A"]!)
+        manager.acceptConfirmation(close: {})
+        try await eventually("A18 deletion cancelled request") { !session.running && !session.checked.contains(mapping["A"]!.id) }
+        late.reply(3, .success("deleted context"))
+        try await Task.sleep(for: .milliseconds(30))
+        try check(session.draft == "手改稿一字不丢", "A18 late response reintroduced deleted record")
+        let clipboard = NSPasteboard.withUniqueName()
+        defer { clipboard.releaseGlobally() }
+        session.copy(session.draft!, message: "copied", to: clipboard)
+        try check(clipboard.string(forType: .string) == "手改稿一字不丢", "T09 manual copy")
+        session.copy(session.reviewPlan!.materials.selection, message: "copied", to: clipboard)
+        try check(clipboard.string(forType: .string) == source, "T09 original copy")
+        session.invalidateSelection()
+        session.closeRequested(close: { fatalError("Discarded edited draft without confirmation") })
+        try check(session.confirmation == .discardDraft, "T07 unconfirmed switch discarded edits")
+        session.acceptConfirmation(close: {})
+        try check(session.draft == nil && session.original == nil && session.checked.isEmpty, "T07 after close")
+        let reopened = LocalDraftSession(original: source, store: store)
+        try await eventually("A18 reopened") { reopened.snapshot != nil }
+        try check(reopened.draft == nil && reopened.snapshot?.items.contains(mapping["A"]!) == false, "A18 reopen")
+        let mode = work.appendingPathComponent("mode")
+        try "delay".write(to: mode, atomically: true, encoding: .utf8)
+        let capture = work.appendingPathComponent("capture.jsonl")
+        let before = try Data(contentsOf: capture).count
+        let plan = try LocalDraftPlan(selection: source, skill: .reply, instruction: "", records: [], target: options.a)
+        let cancelled = Task { try await LocalDraftClient.generate(plan, fixturePort: port) }
+        try await eventually("transport received POST before cancellation") {
+            ((try? Data(contentsOf: capture).count) ?? 0) > before
+        }
+        cancelled.cancel()
+        do { _ = try await cancelled.value; throw Failure("Transport ignored cancel") }
+        catch is CancellationError {}
+        try await render(store: store, options: options, output: output)
+        print("T07 T08 T09 / A17–A20: late-result rejection, edit protection, simulated marked text, layout and clipboard")
+    }
+
+    private static func render(store: LocalMemoryStore, options: Options, output: URL) async throws {
+        var ordinary: (String, String, Int)?
+        let selection = SelectionAIPanel(request: SelectionAIRequest(conversationCompletion: { instruction, source, history in
+            ordinary = (instruction, source, history.count)
+            return "ordinary fixture response"
+        }))
+        let session = LocalDraftSession(original: source, store: store, skills: { options.skills },
+                                        targets: { options.targets }, generate: { _ in
+            "Thank you for the quote. Could you confirm the unit price and estimated arrival date?"
+        })
+        selection.makeLocalDraftForTests = { _ in session }
+        var panel: SelectionKeyPanel?
+        selection.presentOffscreen = { panel = $0 }
+        selection.openChromeField(source, selected: true, canUseSource: { true }, submit: { _, _, _ in false }, cancel: { })
+        guard let panel else { throw Failure("Missing native panel") }
+        defer { selection.hide(); panel.close() }
+        try snapshot(selection, size: panel.contentRect(forFrameRect: panel.frame).size, "01-writing-tools", output)
+        selection.openLocalDraft()
+        try await eventually("render local materials") { session.snapshot != nil }
+        try snapshot(selection, size: NSSize(width: 440, height: 500), "02-default-no-selection", output)
+        session.chooseSkill(.replyV1)
+        session.chooseTarget(options.a.id)
+        session.confirmOffline(true)
+        for record in session.visibleRecords.prefix(2) { session.toggle(record.id) }
+        let narrow = NSSize(width: 320, height: 550)
+        try snapshot(selection, size: narrow, "03-narrow-dark-materials", output, dark: true)
+        panel.contentView?.layoutSubtreeIfNeeded()
+        if let field = panel.localDraftInstruction {
+            _ = panel.makeFirstResponder(field)
+        }
+        guard let editor = panel.firstResponder as? NSTextView else { throw Failure("Missing native request editor") }
+        editor.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0),
+                             replacementRange: NSRange(location: NSNotFound, length: 0))
+        try check(panel.hasMarkedText, "Missing simulated IME composition")
+        for (code, symbol, flags): (UInt16, String, NSEvent.ModifierFlags) in [
+            (36, "\r", .command), (53, "\u{1b}", []), (48, "\t", []), (0, "a", [])
+        ] {
+            let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+                                         timestamp: 0, windowNumber: panel.windowNumber, context: nil,
+                                         characters: symbol, charactersIgnoringModifiers: symbol, isARepeat: false, keyCode: code)!
+            try check(!selection.localDraftKeyForTests(event) && !session.running, "A20 composition consumed \(code)")
+        }
+        editor.unmarkText()
+        session.updateInstruction("")
+        session.requestDraft()
+        try await eventually("render review") { session.isReviewing }
+        session.review = .edit
+        try snapshot(selection, size: narrow, "04-narrow-dark-review", output, dark: true)
+        session.editDraft("Edited offline fixture draft.")
+        session.changeReview(false)
+        session.requestDraft()
+        try snapshot(selection, size: narrow, "05-protect-edited-draft", output, dark: true)
+        let prior = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+        UserDefaults.standard.setVolatileDomain([L10n.preferenceKey: "zh-Hans"], forName: UserDefaults.argumentDomain)
+        try snapshot(selection, size: narrow, "06-chinese-light-confirmation", output)
+        UserDefaults.standard.setVolatileDomain(prior, forName: UserDefaults.argumentDomain)
+        selection.closeLocalDraft()
+        session.acceptConfirmation(close: selection.completeLocalDraftClose)
+        selection.customInstruction = "Ordinary writing fixture"
+        selection.runCustom()
+        try await eventually("ordinary fixture") { ordinary != nil }
+        try check(ordinary?.0 == "Ordinary writing fixture" && ordinary?.1 == source && ordinary?.2 == 0,
+                  "T01 normal writing path inherited local materials or history")
+    }
+
+    private static func snapshot(_ model: SelectionAIPanel, size: NSSize, _ name: String,
+                                 _ output: URL, dark: Bool = false) throws {
+        let frame = NSRect(origin: .zero, size: size)
+        let window = NSPanel(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        let view = NSHostingView(rootView: SelectionToolsView(model: model, idealWidth: size.width))
+        view.sizingOptions = []
+        view.frame = frame
+        window.contentView = view
+        defer { window.close() }
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.08))
+        view.layoutSubtreeIfNeeded()
+        guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { throw Failure("No bitmap") }
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        guard let png = bitmap.representation(using: .png, properties: [:]) else { throw Failure("No PNG") }
+        try png.write(to: output.appendingPathComponent(name + ".png"))
+    }
+}

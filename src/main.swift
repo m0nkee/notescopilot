@@ -52,6 +52,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             forName: .init("nc.openSettings"), object: nil, queue: .main
         ) { [weak self] _ in MainActor.assumeIsolated { self?.showSettings() } }
 
+        NotificationCenter.default.addObserver(
+            forName: LocalDraftSession.openModelSettings, object: nil, queue: .main
+        ) { [weak self] _ in MainActor.assumeIsolated { self?.presentSettings(at: .model) } }
+
         // 外部触发（调试/自动化取证）：notifyutil -p nc.openSettings 或分布式通知
         DistributedNotificationCenter.default().addObserver(
             forName: .init("nc.openSettings"), object: nil, queue: .main

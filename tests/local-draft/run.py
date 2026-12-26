@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Build and exercise the native feature with synthetic isolated loopback fixtures."""
+import contextlib
+import http.server
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def run(output, fixture):
+    output.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="local-draft-") as temporary:
+        work = Path(temporary)
+        home = work / "home"
+        home.mkdir()
+        capture = work / "capture.jsonl"
+        alternate = work / "secondary.jsonl"
+        mode = work / "mode"
+        wait = threading.Event()
+
+        class Server(http.server.ThreadingHTTPServer):
+            daemon_threads = False
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def handle_request(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                entry = {"method": self.command, "path": self.path, "headers": dict(self.headers), "body": body.decode()}
+                secondary = self.server is not primary
+                with (alternate if secondary else capture).open("a") as log:
+                    log.write(json.dumps(entry) + "\n")
+                response = "success" if secondary or not mode.exists() else mode.read_text()
+                status = 200
+                headers = {}
+                finish = "stop"
+                message = {"role": "assistant", "content": "Could you confirm the price, freight and ship date for the requested quantity?"}
+                if response == "redirect":
+                    status = 307
+                    headers["Location"] = f"http://127.0.0.1:{other.server_port}/follow"
+                if response == "disconnect":
+                    self.close_connection = True
+                    return
+                if response == "delay":
+                    wait.wait(2)
+                if response == "auth":
+                    status = 401
+                    headers["WWW-Authenticate"] = 'Basic realm="fixture"'
+                if response == "missing":
+                    status = 404
+                if response == "empty":
+                    message["content"] = ""
+                if response == "truncate":
+                    finish = "length"
+                if response == "tools":
+                    message["tool_calls"] = [{"function": {"name": "write_notes"}}]
+                if response == "long-text":
+                    message["content"] = "x" * 16385
+                if response == "large":
+                    message["content"] = "x" * 262145
+                payload = json.dumps({"choices": [{"message": message, "finish_reason": finish}]}).encode()
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.send_header("Connection", "close")
+                    for key, value in headers.items():
+                        self.send_header(key, value)
+                    self.end_headers()
+                    self.wfile.write(payload)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                self.close_connection = True
+
+            do_GET = handle_request
+            do_HEAD = handle_request
+            do_POST = handle_request
+
+        with contextlib.ExitStack() as cleanup:
+            other = cleanup.enter_context(Server(("127.0.0.1", 0), Handler))
+            primary = cleanup.enter_context(Server(("127.0.0.1", 0), Handler))
+            for server in [other, primary]:
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                cleanup.callback(thread.join)
+                cleanup.callback(server.shutdown)
+            cleanup.callback(wait.set)
+            bundle = work / "LocalDraftFixture.app" / "Contents"
+            binary = bundle / "MacOS" / "fixture"
+            binary.parent.mkdir(parents=True)
+            (bundle / "Info.plist").write_text("""<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>CFBundleIdentifier</key>
+<string>local.notescopilot.local-draft-fixture</string><key>CFBundleExecutable</key>
+<string>fixture</string><key>CFBundlePackageType</key><string>APPL</string>
+<key>LSBackgroundOnly</key><true/></dict></plist>""")
+            shutil.copytree(ROOT / "resources", bundle / "Resources")
+            shutil.copytree(ROOT / "src", work / "src")
+            shutil.copy2(ROOT / "tools/AppDelegateStub.swift", work)
+            shutil.copy2(ROOT / "tests/local-draft/Fixture.swift", work)
+            sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
+            sources = [str(p) for p in sorted((work / "src").glob("*.swift")) if p.name != "main.swift"]
+            subprocess.run(["swiftc", "-parse-as-library", "-D", "NC_LOCAL_DRAFT_TEST", "-D", "NC_APP_TEST",
+                            "-sdk", sdk, "-target", "arm64-apple-macos13", "-module-cache-path", str(work / "modules"),
+                            "-o", str(binary), *sources, str(work / "AppDelegateStub.swift"), str(work / "Fixture.swift")], check=True)
+            sandbox = work / "isolation.sb"
+            sandbox.write_text("\n".join([
+                "(version 1)", "(allow default)", "(deny network*)",
+                f'(allow network-outbound (remote ip "localhost:{primary.server_port}"))',
+                f'(allow network-outbound (remote ip "localhost:{other.server_port}"))',
+                "(deny appleevent-send)",
+                '(deny mach-lookup (global-name "com.apple.cfprefsd.agent"))',
+                '(deny mach-lookup (global-name "com.apple.cfprefsd.daemon"))',
+                f"(deny file-read-data (require-all (subpath {json.dumps(str(Path.home()))}) "
+                f"(require-not (subpath {json.dumps(str(ROOT))}))))",
+                f"(deny file-write* (require-all (subpath {json.dumps(str(Path.home()))}) "
+                f"(require-not (subpath {json.dumps(str(output))}))))",
+            ]) + "\n")
+            # Stage the read-only acceptance data inside the fixture sandbox.
+            staged = work / "acceptance.json"
+            shutil.copyfile(fixture, staged)
+            env = dict(os.environ, CFFIXED_USER_HOME=str(home), TMPDIR=str(work) + "/",
+                       HTTP_PROXY=f"http://127.0.0.1:{other.server_port}",
+                       HTTPS_PROXY=f"http://127.0.0.1:{other.server_port}", NO_PROXY="")
+            try:
+                subprocess.run(["/usr/bin/sandbox-exec", "-f", str(sandbox), str(binary),
+                                str(work), str(output), str(primary.server_port), str(staged)], env=env, check=True, timeout=45)
+            finally:
+                if capture.exists():
+                    shutil.copyfile(capture, output / "synthetic-requests.jsonl")
+                if alternate.exists():
+                    shutil.copyfile(alternate, output / "unexpected-requests.jsonl")
+            assert not alternate.exists(), "redirect or proxy received an unexpected request"
+
+
+if __name__ == "__main__":
+    run(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve())

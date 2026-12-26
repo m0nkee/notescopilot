@@ -983,6 +983,7 @@ struct SettingsView: View {
         }
         .frame(minWidth: 900, minHeight: 620)
         .environment(\.locale, localization.locale)
+        .onReceive(NotificationCenter.default.publisher(for: LocalDraftSession.openModelSettings)) { _ in page = .model }
         .onReceive(NotificationCenter.default.publisher(for: Self.showUpdatesNotification)) { _ in
             page = .general
         }
@@ -2152,6 +2153,7 @@ struct SettingsView: View {
 
     private var generalPage: some View {
         VStack(alignment: .leading, spacing: 12) {
+            card("list.bullet.rectangle", L10n.text("Local Memory")) { LocalMemorySettingsButton() }
             card("globe", L10n.text("Interface Language")) {
                 Picker(L10n.text("Interface Language"), selection: Binding(
                     get: { localization.language }, set: { localization.select($0) }
