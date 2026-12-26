@@ -1147,6 +1147,9 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         else if localDraft.editor != nil { localDraft.editor = nil }
         else if localDraft.isReviewing { localDraft.changeReview(false) }
         else { closeLocalDraft() }
+        return true
+    }
+
     /// The browser may revoke its field binding while the user is editing. Keep
     /// only the review draft in memory, with no source, pending response or write route.
     @discardableResult
