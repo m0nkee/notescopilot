@@ -61,6 +61,22 @@ enum LocalMemoryMatching {
     // Preserve punctuation between digits. Changing it can change a value.
     private static let clausePunctuation = try! NSRegularExpression(pattern: #"\s*(?:(?<!\d)[,:;、]|[,:;、](?!\d))\s*"#)
     private static let currencySpacing = try! NSRegularExpression(pattern: #"\s+(?=[$€£¥])|(?<=[$€£¥])\s+(?=[0-9])"#)
+    private static let registerID = try! NSRegularExpression(pattern:
+        #"(?:编号|型号|[单票批购]号)\s*[:,]?\s*([a-zA-Z]{1,12}-?[0-9]+[a-zA-Z0-9]*)(?![a-zA-Z0-9./@-])"#)
+    private static let literalCase = try! NSRegularExpression(pattern: #"区分大小写|大小写敏感|原样|逐字|\bcase[- ]sensitive\b"#,
+                                                            options: .caseInsensitive)
+    private static let subjectHeading = #"^([\p{Han}]{2,14})\s*[:|]\s*"#
+    private static let proseHeadingPipe = try! NSRegularExpression(pattern:
+        #"^([\p{Han}]{2,14})\s*\|\s*(?=\p{Han}{2,}[^|]*[,;，；]\s*\p{Han})"#)
+    private static let numberedObject = #"([a-zA-Z]{1,12}-[0-9]+[a-zA-Z0-9]*\s*的(?:(?![甲乙丙丁由])\p{Han}){1,12})"#
+    private static let party = #"([甲乙丙丁]方)"#
+    private static let action = #"((?:(?![甲乙丙丁由])\p{Han}){2,6})"#
+    private static let voiceForms: [(NSRegularExpression, String)] = [
+        (try! NSRegularExpression(pattern: subjectHeading + party + action + #"\s*"# + numberedObject + #"([。.！!]?)$"#),
+         "$1:$4由$2$3$5"),
+        (try! NSRegularExpression(pattern: subjectHeading + numberedObject + "由?" + party + action + #"([。.！!]?)$"#),
+         "$1:$2由$3$4$5")
+    ]
 
     /// Derived only from the currently open snapshot and shared by browsing and recall.
     struct Library {
@@ -314,38 +330,57 @@ enum LocalMemoryMatching {
         if let exact = items.first(where: { $0.id != id && $0.text == proposal }) {
             return Duplicate(record: exact, proposal: proposal, exact: true)
         }
-        let prose = LocalMemorySignals.normalizingHeadingPipes(proposal)
-        guard prose.rangeOfCharacter(from: codePunctuation) == nil else { return nil }
-        let proposed = NearPhrase(prose)
-        let proposedRelations = LocalMemoryRelations(LocalMemoryMatching.foldedText(prose))
+        guard let proposed = NearPhrase(proposal) else { return nil }
+        let proposedRelations = LocalMemoryRelations(foldedText(proposed.prose))
+        let presentation = proposed.protectedPresentation
         var best: (record: LocalMemoryRecord, score: Double)?
         for item in items where item.id != id {
-            let savedProse = LocalMemorySignals.normalizingHeadingPipes(item.text)
-            guard savedProse.rangeOfCharacter(from: codePunctuation) == nil else { continue }
-            let saved = NearPhrase(savedProse)
+            guard let saved = NearPhrase(item.text) else { continue }
+            // Only whole-text equality can admit a protected rewrite. If any
+            // detail changes, the ordinary signal and relation checks apply.
+            if (proposed.signature != saved.signature || !proposed.permitsLexicalComparison || !saved.permitsLexicalComparison),
+               presentation == saved.protectedPresentation {
+                best = (item, 1)
+                break
+            }
             guard let score = proposed.similarity(to: saved),
                   score > (best?.score ?? 0),
-                  proposed.signals.permitsComparison(saved.signals, text: prose, against: savedProse) else { continue }
+                  proposed.signals.permitsComparison(saved.signals, text: proposed.prose, against: saved.prose) else { continue }
             if proposed.signature != saved.signature,
-               !proposedRelations.permitsComparison(LocalMemoryRelations(LocalMemoryMatching.foldedText(savedProse))) { continue }
+               !proposedRelations.permitsComparison(LocalMemoryRelations(foldedText(saved.prose))) { continue }
             best = (item, score)
+            if score == 1 { break }
         }
         return best.map { Duplicate(record: $0.record, proposal: proposal, exact: false) }
     }
 
     private struct NearPhrase {
+        let prose: String
+        let roleWording: String?
+        let permitsLexicalComparison: Bool
+        let presentationProse: String
         let signals: LocalMemorySignals
-        let signature: String?
+        let signature: String
         let chunks: [[String]]
         let sequence: [String]
         let pairs: Set<[String]>
         let words: Set<String>
 
-        init(_ text: String) {
+        init?(_ raw: String) {
+            let text = LocalMemorySignals.normalizingHeadingPipes(raw)
+            let width = widthFolded(text)
+            let headed = width.contains("|") ? LocalMemorySignals.replacing(proseHeadingPipe, in: width, with: "$1:") : width
+            let roleWording = Self.normalizingVoice(headed)
+            self.roleWording = roleWording
+            presentationProse = roleWording ?? headed
+            permitsLexicalComparison = width.rangeOfCharacter(from: codePunctuation) == nil
+            // Newly recognized headings can only enter the whole-text check.
+            guard presentationProse.rangeOfCharacter(from: codePunctuation) == nil else { return nil }
+            prose = text
             let folded = LocalMemoryMatching.foldedText(text)
             let cleaned = LocalMemorySignals.replacing(genericChinese, in: folded, with: " ")
             signals = LocalMemorySignals(folded, projectText: cleaned, isGenericWord: genericWords.contains)
-            signature = LocalMemoryMatching.variant(text)
+            signature = LocalMemoryMatching.variant(width)
             let body = LocalMemorySignals.replacing(nearGlue, in: signals.focusText, with: " ")
             var chunks: [[String]] = []
             var pairs: Set<[String]> = []
@@ -370,8 +405,33 @@ enum LocalMemoryMatching {
             self.words = words
         }
 
+        private static func normalizingVoice(_ text: String) -> String? {
+            guard text.contains("方"), text.contains(":") || text.contains("|") else { return nil }
+            for (pattern, template) in voiceForms where !LocalMemorySignals.matches(pattern, in: text).isEmpty {
+                return LocalMemorySignals.replacing(pattern, in: text, with: template)
+            }
+            return nil
+        }
+
+        var protectedPresentation: String {
+            var surface = permitsLexicalComparison && roleWording == nil ? signature : variant(presentationProse)
+            // The positive label matters: generic code and unlabeled IDs
+            // still retain literal case in the ordinary checks.
+            if surface.contains("号"), LocalMemorySignals.matches(literalCase, in: surface).isEmpty {
+                for match in LocalMemorySignals.matches(registerID, in: surface).reversed() {
+                    if let span = Range(match.range(at: 1), in: surface) {
+                        surface.replaceSubrange(span, with: surface[span].lowercased())
+                    }
+                }
+            }
+            return LocalMemoryRelations.normalizingAmountExclusion(surface)
+        }
+
         func similarity(to other: Self) -> Double? {
-            if let signature, signature == other.signature { return 1 }
+            guard permitsLexicalComparison, other.permitsLexicalComparison else { return nil }
+            if signature == other.signature { return 1 }
+            // An explicitly paired party and action must survive the rewrite.
+            guard roleWording == nil && other.roleWording == nil else { return nil }
             // Moving words around a prohibition can change what it applies to.
             guard !signals.negative, !other.signals.negative,
                   !signals.reversingAction, !other.signals.reversingAction else { return nil }
@@ -412,9 +472,12 @@ enum LocalMemoryMatching {
     }
 
     /// Preserve word order and numeric meaning while normalizing presentation.
-    private static func variant(_ text: String) -> String? {
-        var phrase = text.folding(options: .widthInsensitive, locale: Locale(identifier: "en_US_POSIX"))
-        phrase = LocalMemoryRelations.canonicalScalars(phrase)
+    private static func widthFolded(_ text: String) -> String {
+        text.folding(options: .widthInsensitive, locale: Locale(identifier: "en_US_POSIX"))
+    }
+
+    private static func variant(_ text: String) -> String {
+        var phrase = LocalMemoryRelations.canonicalScalars(text)
         phrase = LocalMemorySignals.replacing(clausePunctuation, in: phrase, with: ",")
         phrase = LocalMemorySignals.replacing(currencySpacing, in: phrase, with: "")
         if let courtesy = ["请帮忙", "请", "麻烦"].first(where: { phrase.hasPrefix($0) }) {

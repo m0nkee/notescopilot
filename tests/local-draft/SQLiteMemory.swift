@@ -51,8 +51,37 @@ struct SQLiteMemoryFixture {
         relationalMatching()
         typedMatching()
         labeledMatching()
+        equivalentWording()
         matching()
         print("SQLite memory: fresh install, row CRUD, integrity, locking, migration and interruption recovery passed")
+    }
+
+    private static func equivalentWording() {
+        func expect(_ saved: String, _ proposal: String, near: Bool) {
+            for (existing, revised) in [(saved, proposal), (proposal, saved)] {
+                let result = LocalMemoryMatching.duplicate(of: revised, in: [LocalMemoryRecord(text: existing)], excluding: nil)
+                precondition(near ? result?.exact == false : result == nil, "Unexpected comparison for \(revised)")
+            }
+        }
+
+        let receipt = "秋岭账务｜MC-31 的回执由丙方签发。"
+        expect(receipt, "秋岭账务：丙方签发 MC-31 的回执。", near: true)
+        expect(receipt, "秋岭账务：丁方签发 MC-31 的回执。", near: false)
+        expect(receipt, "秋岭账务：丙方收取 MC-31 的回执。", near: false)
+        expect(receipt, "松屿账务：丙方签发 MC-31 的回执。", near: false)
+
+        let labeled = "鲭湾维修：用工单号 QR-21 核实费用，不看照片时间。"
+        expect(labeled, "鲭湾维修：用工单号 ｑｒ－２１ 核实费用，不看照片时间！", near: true)
+        expect(labeled, "鲭湾维修：用工单号 qr-22 核实费用，不看照片时间！", near: false)
+        expect("工单号 QR-21 区分大小写。", "工单号 qr-21 区分大小写！", near: false)
+        expect("将 `QR-21` 传给工具。", "将 `qr-21` 传给工具！", near: false)
+
+        let receiptFee = "南汀门店：结算 ¥3,250 不含包装费；包装费另行支付。"
+        expect(receiptFee, "南汀门店：结算 ￥３，２５０，包装费另行支付（不含包装费）。", near: true)
+        expect(receiptFee, "南汀门店：结算 ¥3,260，包装费另行支付（不含包装费）。", near: false)
+        expect(receiptFee, "南汀门店：结算 ¥3,250，包装费另行支付（已含包装费）。", near: false)
+        expect(receiptFee, "南汀门店：结算 ¥3,250，运费另行支付（不含包装费）。", near: false)
+        print("Near wording: stable heading, action and party pairing, labeled IDs and local amount conditions checked")
     }
 
     private static func labeledMatching() {

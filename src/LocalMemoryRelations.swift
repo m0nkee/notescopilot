@@ -27,11 +27,17 @@ struct LocalMemoryRelations {
     private static let number = #"[-+−]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"#
     private static let measure = #"(?<![a-z0-9])"# + number + #"\s*"#
     private static let currency = #"(?:[$€£¥]|(?<![a-z0-9])(?:usd|eur|gbp|rmb|cny|jpy))"#
+    private static let money = currency + #"\s*"# + number + "|" + measure
+        + #"(?:人民币|美元|欧元|英镑|日元|万元|元|(?:usd|eur|gbp|rmb|cny|jpy)(?![a-z0-9]))"#
+    private static let movedExclusion = try! NSRegularExpression(pattern:
+        "(" + money + #"),((?<topic>\p{Han}{2,8})\p{Han}{2,16})\(((?:未|不)含\k<topic>)\)$"#,
+        options: .caseInsensitive)
+    private static let spacedExclusion = try! NSRegularExpression(pattern:
+        #"(?:(?<=\p{Han})\s+)?("# + money + #")\s*(?=(?:未|不)含)"#, options: .caseInsensitive)
     private static let scalars = [
         "(?<date>" + absolute + "|" + relative + ")",
         #"(?<clock>(?<![a-z0-9])[0-9]{1,2}(?:[:：][0-9]{2}|[时点](?:半|[0-9]{1,2}分)?))"#,
-        "(?<money>" + currency + #"\s*"# + number + "|" + measure
-            + #"(?:人民币|美元|欧元|英镑|日元|万元|元|(?:usd|eur|gbp|rmb|cny|jpy)(?![a-z0-9])))"#,
+        "(?<money>" + money + ")",
         "(?<count>" + measure + #"(?:件|台|箱|份|套|支|包|张|人|次|(?:units?|pcs?)(?![a-z0-9])))"#,
         "(?<mass>" + measure + #"(?:千克|公斤|毫克|克|吨|(?:kg|mg|g|lbs?|oz)(?![a-z0-9])))"#,
         "(?<volume>" + measure + #"(?:毫升|升|(?:ml|l)(?![a-z0-9])))"#,
@@ -102,6 +108,14 @@ struct LocalMemoryRelations {
 
     static func withoutScalars(_ text: String) -> String {
         LocalMemorySignals.replacing(scalarPattern, in: text, with: " ")
+    }
+
+    // Move a final exclusion note back to the amount only if the adjacent
+    // clause names the very same charge. All other words remain in place.
+    static func normalizingAmountExclusion(_ text: String) -> String {
+        guard text.contains("未含") || text.contains("不含") else { return text }
+        let inline = text.hasSuffix(")") ? LocalMemorySignals.replacing(movedExclusion, in: text, with: "$1$4,$2") : text
+        return LocalMemorySignals.replacing(spacedExclusion, in: inline, with: "$1")
     }
 
     static func canonicalScalars(_ text: String) -> String {

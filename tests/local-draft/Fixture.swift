@@ -1204,6 +1204,27 @@ struct Fixture {
                   "Date and event rewording was not reviewable")
         try snapshot(tools, size: NSSize(width: 330, height: 690), "15-local-memory-iso-zh", output)
         session.cancelEditor()
+
+        let receipt = "杉坪财务｜FP-14 的收据由甲方查验。"
+        session.beginEdit()
+        session.updateEditorText(receipt)
+        session.saveEditor()
+        try await eventually("receipt saved") { session.editor == nil && session.snapshot?.items.first?.text == receipt }
+        let otherParty = "杉坪财务：乙方查验 FP-14 的收据。"
+        session.beginEdit()
+        session.updateEditorText(otherParty)
+        session.saveEditor()
+        try await eventually("different party saved separately") {
+            session.editor == nil && session.snapshot?.items.first?.text == otherParty
+        }
+        session.beginEdit()
+        session.updateEditorText("杉坪财务：甲方查验 FP-14 的收据。")
+        session.saveEditor()
+        try check(session.duplicate?.exact == false && session.duplicate?.record.text == receipt,
+                  "Review must match the explicit actor and original numbered object")
+        try snapshot(tools, size: NSSize(width: 330, height: 660), "16-local-memory-party-zh", output)
+        session.cancelEditor()
+
         try check(session.checked.isEmpty && session.snapshot?.items.contains(topicRecord) == true &&
             packets().count == initialRequests + 2, "Duplicate actions altered an unrelated record or generated a draft")
         session.invalidateSelection()
