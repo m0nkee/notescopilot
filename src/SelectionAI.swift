@@ -459,6 +459,11 @@ final class SelectionAIRequest {
     }
 
     /// 手动编辑会立即使旧的写入操作失效，写入前仍会校验选区未变化。
+    func keepEditedDraftForCopy(_ text: String) {
+        cancel()
+        resultText = text
+    }
+
     func editResult(_ text: String) {
         guard !busy, resultText != text else { return }
         writeOperationID = nil
@@ -526,8 +531,11 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         let canUseSource: () -> Bool
         let submit: (ResultWriteAction, String, @escaping () -> Bool) -> Bool
         let cancel: () -> Void
+        let sourceLost: () -> Void
     }
 
+    private(set) var isDetachedBrowserReview = false
+    private var detachedReviewClosed: (() -> Void)?
     private var chromeTarget: ChromeTarget?
     private var insertionTarget: InstructionInsertionTarget?
     private var manualTarget = false
@@ -874,16 +882,21 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     func openChromeField(_ text: String, selected: Bool, safari: Bool = false,
                          canUseSource: @escaping () -> Bool,
                          submit: @escaping (ResultWriteAction, String, @escaping () -> Bool) -> Bool,
+                         sourceLost: (() -> Void)? = nil,
                          cancel: @escaping () -> Void) {
         guard canSwitchSelection() else { cancel(); return }
         resetSession()
         chromeTarget = ChromeTarget(safari: safari, selected: selected,
-                                    canUseSource: canUseSource, submit: submit, cancel: cancel)
+                                    canUseSource: canUseSource, submit: submit, cancel: cancel,
+                                    sourceLost: sourceLost ?? cancel)
         placement = Self.screenRect(for: nil)
         showMenu(for: selected ? .chrome(text) : .instruction)
     }
 
     private func resetSession() {
+        isDetachedBrowserReview = false
+        let detachedReviewClosed = self.detachedReviewClosed
+        self.detachedReviewClosed = nil
         localDraft?.dispose()
         localDraft = nil
         closeWritingToolsWithLocalDraft = false
@@ -929,6 +942,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         reviewMode = .preview
         isComposingFollowUp = false
         customInstruction = ""
+        detachedReviewClosed?()
     }
 
     func canReceiveHostShortcut(in app: NSRunningApplication, requiresCompositionCheck: Bool = false) -> Bool {
@@ -1118,6 +1132,22 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         else if localDraft.editor != nil { localDraft.editor = nil }
         else if localDraft.isReviewing { localDraft.changeReview(false) }
         else { closeLocalDraft() }
+    /// The browser may revoke its field binding while the user is editing. Keep
+    /// only the review draft in memory, with no source, pending response or write route.
+    @discardableResult
+    func keepEditedBrowserReview(onClose: (() -> Void)? = nil) -> Bool {
+        guard localDraft == nil, isChromeSession, resultEdited, ResultWriteAction.hasOutput(result) else { return false }
+        let text = result
+        let mode = reviewMode
+        let size = panel?.frame.size
+        resetSession()
+        isDetachedBrowserReview = true
+        detachedReviewClosed = onClose
+        request.keepEditedDraftForCopy(text)
+        userSize = size
+        reviewMode = mode == .edit ? .edit : .preview
+        status = L10n.text("The browser session ended. Your edited draft is available to copy.")
+        present(.review)
         return true
     }
 
@@ -1678,7 +1708,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func windowDidResignKey(_ notification: Notification) {
-        if !writing, localDraft == nil { chromeTarget?.cancel() }
+        if !writing, localDraft == nil { chromeTarget?.sourceLost() }
     }
 
     func windowDidEndLiveResize(_ notification: Notification) {

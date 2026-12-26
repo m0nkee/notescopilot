@@ -936,3 +936,5 @@
 "Use at most 160 characters and 768 UTF-8 bytes." = "最多 160 字且不超过 768 个 UTF-8 字节。";
 "Use at most 300 characters and 1,536 UTF-8 bytes for this request." = "本次要求最多 300 字且不超过 1,536 个 UTF-8 字节。";
 "View Model Settings" = "查看模型设置";
+
+"The browser session ended. Your edited draft is available to copy." = "浏览器会话已结束，仍可复制手改稿。";

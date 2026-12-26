@@ -233,6 +233,7 @@ extension LaunchTests {
                   "the narrow stop action restores the same draft")
         }
 
+        try await checkExpiredBrowserDraft()
         response = ""
         request.select(.service(selection))
         panel.run(selectionQuickActions[0])
@@ -240,4 +241,69 @@ extension LaunchTests {
         check(panel.phase == .review && panel.reviewModes.isEmpty && ["p", "e", "o", "d"].allSatisfy { !key($0) },
               "a failed first answer has no view controls or view shortcuts")
     }
+    private static func checkExpiredBrowserDraft() async throws {
+        let defaults = UserDefaults.standard
+        let existing = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        var enabled = existing
+        enabled[SelectionScope.enabledKey] = true
+        defaults.setVolatileDomain(enabled, forName: UserDefaults.argumentDomain)
+        defer { defaults.setVolatileDomain(existing, forName: UserDefaults.argumentDomain) }
+
+        for leavesApplication in [false, true] {
+            var tools: SelectionAIPanel?
+            var window: SelectionKeyPanel?
+            var closed = false
+            var wire: [String] = []
+            var late: CheckedContinuation<String, Never>?
+            let harness = ChromeFieldDesktopSession.Harness(canOpen: { true }, ownsFocus: { true },
+                restore: { true }, completion: { prompt, _ in
+                    if prompt == "shorten fixture" {
+                        return await withCheckedContinuation { late = $0 }
+                    }
+                    return "ordinary result"
+                }, inspectPanel: { model, _ in
+                    tools = model
+                    model.presentOffscreen = { window = $0 }
+                })
+            let id = UUID().uuidString
+            let session = ChromeFieldDesktopSession.safariSession(.init(type: "desktop-open", id: id,
+                text: "browser original", selected: true, workflow: .writing), browser: nil, harness: harness,
+                ownsLease: { true }, transmit: { wire.append($0.type); return true }, didFinish: { closed = true })
+            let board = NSPasteboard.withUniqueName()
+            defer {
+                late?.resume(returning: "cleanup")
+                tools?.hide()
+                window?.close()
+                board.releaseGlobally()
+            }
+            session.begin()
+            session.receive(.init(type: "desktop-handoff", id: id))
+            guard let tools, let window else { throw NSError(domain: "Missing browser fixture", code: 1) }
+            tools.run(selectionQuickActions[1])
+            for _ in 0..<100 where tools.phase != .review { await Task.yield() }
+            check(tools.result == "ordinary result", "browser review has the ordinary response")
+            tools.updateResult("edited draft 📝")
+            tools.beginFollowUp()
+            tools.customInstruction = "shorten fixture"
+            tools.runCustom()
+            for _ in 0..<100 where late == nil { await Task.yield() }
+            check(late != nil, "browser review has a pending follow-up at invalidation")
+            if leavesApplication { session.applicationChangedForTests() }
+            else { session.finish() }
+            late?.resume(returning: "obsolete response")
+            late = nil
+            for _ in 0..<10 { await Task.yield() }
+            tools.copyPreview(to: board)
+            check(closed && wire == ["desktop-offer", "desktop-closed"] && tools.isDetachedBrowserReview &&
+                  tools.result == "edited draft 📝" && tools.original.isEmpty &&
+                  board.string(forType: .string) == "edited draft 📝" &&
+                  !tools.canInsert && !tools.canWrite && !tools.canFollowUp &&
+                  !tools.performToolKey("g") && !tools.performToolKey("o"),
+                  "\(leavesApplication ? "application switch" : "browser expiry") retains only the edited draft, revokes actions and rejects a late response")
+            if !leavesApplication {
+                try captureSelectionPreview("browser-expiry-copy-only", view: window.contentView!)
+            }
+        }
+    }
+
 }

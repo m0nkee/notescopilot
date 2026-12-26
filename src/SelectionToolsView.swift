@@ -655,7 +655,9 @@ struct SelectionToolsView: View {
                     NotificationCenter.default.post(name: .init("nc.openSettings"), object: nil)
                 }
             }
-            if compact && !model.result.isEmpty {
+            if model.isDetachedBrowserReview {
+                Spacer(minLength: 0)
+            } else if compact && !model.result.isEmpty {
                 Menu {
                     Button(L10n.text(model.isStandaloneSession ? "Edit Instruction" : "Back to Tools"), action: model.chooseAnotherTool)
                     if model.action != nil { Button(L10n.text("Regenerate"), action: model.regenerate) }

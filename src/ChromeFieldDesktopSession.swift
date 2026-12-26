@@ -62,7 +62,7 @@ final class ChromeFieldDesktopSession {
             do { try channel.send(message); return true } catch { return false }
         }, didFinish: Self.stopAccessory)
         DispatchQueue.main.async { session.start(channel: channel) }
-        app.run()
+        withExtendedLifetime(session) { app.run() }
         return 0
     }
 
@@ -122,7 +122,8 @@ final class ChromeFieldDesktopSession {
                 canUseSource: { [weak self] in self?.sourcePermitted == true && self?.ownsLease() == true },
                 submit: { [weak self] mode, text, isCurrent in
                     self?.prepare(mode, text: text, isCurrent: isCurrent) == true
-                }, cancel: { [weak self] in self?.finish() })
+                }, sourceLost: { [weak self] in self?.finish() },
+                cancel: { [weak self] in self?.finish(keepEditedReview: false) })
         case (.preparing, "desktop-prepared"):
             guard panelOwnsFocus, committedInput, sourcePermitted, submitIsCurrent?() == true else { finish(); return }
             phase = .returning
@@ -134,7 +135,7 @@ final class ChromeFieldDesktopSession {
         case (.committed, "desktop-observed"):
             break
         case (.committed, "desktop-receipt"):
-            finish()
+            finish(keepEditedReview: message.status != "verified")
         default:
             finish()
         }
@@ -208,15 +209,22 @@ final class ChromeFieldDesktopSession {
         return false
     }
 
-    func finish(notify: Bool = true) {
+    func finish(notify: Bool = true, keepEditedReview: Bool = true) {
         guard phase != .finished else { return }
         phase = .finished
         if let observer { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         timer?.cancel()
-        panel.hide()
+        submitIsCurrent = nil
+        let holdingReview = keepEditedReview && sourcePermitted &&
+            panel.keepEditedBrowserReview(onClose: safari ? nil : didFinish)
+        if !holdingReview { panel.hide() }
         if notify { _ = send("desktop-closed") }
-        didFinish()
+        if safari || !holdingReview { didFinish() }
     }
+
+    #if NC_APP_TEST
+    func applicationChangedForTests() { applicationChanged(nil) }
+    #endif
 
     private static func stopAccessory() {
         // Chrome owns the helper's lifetime. Safari uses the containing app.
