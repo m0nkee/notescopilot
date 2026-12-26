@@ -200,6 +200,11 @@ extension LaunchTests {
                 var domain = savedDomain
                 domain[L10n.preferenceKey] = language.rawValue
                 UserDefaults.standard.setVolatileDomain(domain, forName: UserDefaults.argumentDomain)
+                // Mount the native header and toolbar using the same isolated language domain.
+                panel.regenerate()
+                await request.task?.value
+                check(window.title == SelectionLauncherButton.displayName,
+                      "offscreen window title follows \(language.rawValue)")
                 for width in [320, 340, 400, 600] {
                     window.setContentSize(NSSize(width: width, height: 180))
                     settle()
