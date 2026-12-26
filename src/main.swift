@@ -699,6 +699,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 // MARK: - 入口
 
 #if NC_APP && !NC_APP_TEST
+if let result = UpdateInstaller.handleHelperInvocation() {
+    exit(result)
+}
+let restartingAfterUpdate = UpdateInstaller.isUpdateRestartLaunch
+// Browser native hosts can also open a local draft workspace.
+if !restartingAfterUpdate, !UpdateInstaller.acknowledgeStartup() { exit(1) }
 if let result = ChromeFieldRegistration().runNativeHost() { exit(result) }
 #if NC_CHROME_FIELD_DEVELOPMENT
 if let result = MainActor.assumeIsolated({ BrowserLocalDraftWindow.runIfRequested() }) { exit(result) }
@@ -714,12 +720,9 @@ if CommandLine.arguments.dropFirst().first == "--chrome-field-disconnect" {
     do { try ChromeFieldRegistration().disconnect(); exit(0) }
     catch { fputs("Unable to disconnect Chrome. Check NotesCopilot Settings.\n", stderr); exit(2) }
 }
-if let result = UpdateInstaller.handleHelperInvocation() {
-    exit(result)
-}
 let app = NSApplication.shared
 // No delegate, windows or Services can open the memory store before restart commits.
-guard UpdateInstaller.acknowledgeStartup() else { exit(1) }
+if restartingAfterUpdate, !UpdateInstaller.acknowledgeStartup() { exit(1) }
 let delegate = MainActor.assumeIsolated { AppDelegate() }
 app.delegate = delegate
 app.setActivationPolicy(.accessory)
