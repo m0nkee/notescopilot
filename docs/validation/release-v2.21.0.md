@@ -11,6 +11,22 @@
 - 本机记忆的推荐和相似提示只供人工选择。首次进入「技能与记忆」或设置中的「管理本机记忆」并读取旧库时，会自动迁移已有短句，即使只查看。启动应用和普通追问不会迁移。迁移后旧版无法读写该库，应用包回滚不会恢复旧格式。[SQLite 迁移说明](local-memory-sqlite.md)
 - 隔离 SQLite 夹具覆盖迁移、事务中断、重试、错配、锁定和恢复。使用临时钥匙串及签名旧源码夹具验证 v2.19.1、v2.20.0 迁移前后快照相同，切换后旧版拒绝读写，锁定、满盘和回滚保护有效。
 
+## v2.21.0 架构与记忆场景
+
+[![NotesCopilot v2.21.0 架构总图，展示写作、追问、备忘录、本机技能与记忆、设置和更新](https://raw.githubusercontent.com/m0nkee/notescopilot/0263802186b57eee7abe273dfc1c0c4336f7ec17/docs/architecture/v2.21.0/notescopilot-v2.21.0.png)](https://raw.githubusercontent.com/m0nkee/notescopilot/0263802186b57eee7abe273dfc1c0c4336f7ec17/docs/architecture/v2.21.0/notescopilot-v2.21.0.png)
+
+| 场景 | 回看与请求材料 | 随请求发送的本机记忆 |
+| --- | --- | --- |
+| 选区写作与 `F` 追问 | 同会话可回看。追问可带近期历史和手改过的上一稿。 | 无 |
+| 普通主面板与载入笔记 | 用户发起发送。连续模式在同一模型配置下可带近期历史。 | 无 |
+| 斜杠 AI 命令 | 主面板沿用面板规则。备忘录正文使用本次核验的材料与指令。 | 无 |
+| 已接通的浏览器扩展字段 | 普通写作按同会话规则追问。符合条件的非空选区可通过「＋」另行起草。 | 仅本机起草可带手选短句 |
+| 「技能与记忆」与「管理本机记忆」 | 起草前核对本次材料。管理入口用于查阅和编辑短句。 | 本机起草默认 0 条，可手选 1 至 2 条 |
+
+[查看版本架构与完整记忆能力表](https://github.com/m0nkee/notescopilot/blob/0263802186b57eee7abe273dfc1c0c4336f7ec17/docs/architecture/v2.21.0/README.md) · [下载离线交互图（ZIP）](https://github.com/m0nkee/notescopilot/blob/0263802186b57eee7abe273dfc1c0c4336f7ec17/docs/architecture/v2.21.0/notescopilot-v2.21.0-offline.zip?raw=true)
+
+解压后用浏览器打开 `notescopilot-v2.21.0.html`，即可离线查看和缩放。打开源码链接需要联网。
+
 ## 更新器
 
 v2.20.0 的助手确认新版运行且读到正确回执后才提交替换。新版在确认前不开放界面，普通重开和 Chrome 宿主也不能绕过。签名成品配合原 v2.20.0 更新器源码，在隔离启动适配器中核对正常升级重启、非默认配置从隔离偏好读回、旧记忆与备份字节不变。另阻塞回执，核对新版退出、旧版恢复可用。独立复验通过 35 项更新迁移与 13 项进程入口检查。
