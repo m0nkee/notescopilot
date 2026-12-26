@@ -88,7 +88,7 @@ struct LocalDraftWorkspaceView: View {
             Picker(L10n.text("Skill"), selection: Binding(get: { session.skill?.id }, set: session.chooseSkill)) {
                 Text(L10n.text("Handwritten Request")).tag(nil as LocalDraftSkill.ID?)
                 ForEach(session.skills) { skill in
-                    Text(skill.id == .replyV1 ? L10n.format("%@ · Built-in", skill.label)
+                    Text(skill.id == .replyV1 ? L10n.format("%@ · Built-in", L10n.text("Draft a Reply"))
                          : L10n.format("%@ · Custom", skill.label))
                         .tag(Optional(skill.id))
                 }
