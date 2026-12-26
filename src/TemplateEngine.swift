@@ -403,13 +403,15 @@ enum TemplateRunner {
                         let missing = plan.missingInputs + plan.asks.count - answers.count + plan.ais.count - ais.count
                         if missing == 0 { break }
                         let decision = resolveMissing?(missing, error) ?? .cancel
-                        if let error { onError(error) }
                         guard valid(), validateDraft() else { return }
                         switch decision {
-                        case .cancel: return
-                        case .keepPlaceholders: break
-                        case .retry:
-                            if ais.count < plan.ais.count { continue }
+                        case .retry where ais.count < plan.ais.count:
+                            continue
+                        case .keepPlaceholders:
+                            if let error { onError(error) }
+                            break
+                        default:
+                            if resolveMissing == nil, let error { onError(error) }
                             return
                         }
                         break

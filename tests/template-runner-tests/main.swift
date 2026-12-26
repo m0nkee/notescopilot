@@ -488,6 +488,7 @@ func runTests() async {
 
     var attempts: [String] = []
     var resolved: String?
+    var retryErrors: [String] = []
     let retry = TemplateRunner.run(TemplateNote(name: "retry", content: "{{ai:once}}|{{ai:retry}}|{{clipboard}}"),
         selection: "", clipboard: "", complete: { prompt, _ in
             let prior = attempts.contains(prompt)
@@ -497,10 +498,11 @@ func runTests() async {
         }, resolveMissing: { count, error in
             checks.check(count == (error == nil ? 1 : 2), "decision counts missing inputs and failed slots")
             return error == nil ? .keepPlaceholders : .retry
-        }, insert: { resolved = $0 }, onError: { _ in })
+        }, insert: { resolved = $0 }, onError: { retryErrors.append($0) })
     await retry.value
     checks.check(attempts == ["once", "retry", "retry"] && resolved == "once|retry|{{clipboard}}",
                  "retry keeps successful slots and inserts missing inputs only after explicit confirmation")
+    checks.check(retryErrors.isEmpty, "a successful retry does not leave the temporary error visible")
     var unsafeInsertion = false
     let cancel = TemplateRunner.run(TemplateNote(name: "cancel missing", content: "{{clipboard}}|{{ai:empty}}"),
         selection: "", clipboard: "", complete: { _, _ in " " },

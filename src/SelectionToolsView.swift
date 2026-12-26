@@ -266,6 +266,7 @@ struct SelectionToolsView: View {
     var idealWidth: CGFloat
     var measuring = false
     @AccessibilityFocusState private var followUpFocused: Bool
+    @FocusState private var followUpKeyboardFocused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -306,7 +307,10 @@ struct SelectionToolsView: View {
         .environment(\.locale, localization.locale)
         .controlSize(.small)
         .onAppear {
-            if model.returnedFromFollowUp && model.reviewMode != .edit { followUpFocused = true }
+            if model.returnedFromFollowUp && model.reviewMode != .edit {
+                followUpFocused = true
+                followUpKeyboardFocused = true
+            }
         }
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.secondary.opacity(0.22)))
@@ -653,6 +657,7 @@ struct SelectionToolsView: View {
                 if model.canFollowUp {
                     shortcutButton(L10n.text("Follow Up"), key: SelectionReviewKey.followUp.rawValue,
                                    action: model.beginFollowUp)
+                    .focused($followUpKeyboardFocused)
                     .accessibilityFocused($followUpFocused)
                 }
                 if model.canInsert && !compact {
