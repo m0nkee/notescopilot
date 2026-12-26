@@ -138,5 +138,7 @@ private struct RecoveryView: View {
             }
         }
         .padding(14)
+        .buttonStyle(.bordered)
+        .background(Color(nsColor: .windowBackgroundColor))
     }
 }

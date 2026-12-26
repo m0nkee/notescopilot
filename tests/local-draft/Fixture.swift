@@ -239,7 +239,15 @@ struct Fixture {
                     try check(!retained.windowShouldClose(window) && retained.confirmingDiscard,
                               "Closing recovery silently discarded the edit")
                     if safari && ending == "expiry", let view = window.contentView {
-                        try snapshot(view, "07-retained-draft", output)
+                        window.appearance = NSAppearance(named: .darkAqua)
+                        try snapshot(view, "07-retained-draft-en-dark", output)
+                        let prior = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+                        UserDefaults.standard.setVolatileDomain([L10n.preferenceKey: "zh-Hans"],
+                                                                 forName: UserDefaults.argumentDomain)
+                        defer { UserDefaults.standard.setVolatileDomain(prior, forName: UserDefaults.argumentDomain) }
+                        window.appearance = NSAppearance(named: .aqua)
+                        retained.confirmingDiscard = false
+                        try snapshot(view, "08-retained-draft-zh-light", output)
                     }
                 }
                 let reopened = SelectionAIPanel()
