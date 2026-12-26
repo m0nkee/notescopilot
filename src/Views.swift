@@ -143,16 +143,22 @@ struct PromptTextView: NSViewRepresentable {
             super.init()
             NotificationCenter.default.addObserver(self, selector: #selector(templatesDidChange),
                                                   name: TemplateStore.notesChangedNotification, object: nil)
-            NotificationCenter.default.addObserver(self, selector: #selector(templatesDidChange),
+            NotificationCenter.default.addObserver(self, selector: #selector(notesStoreDidChange),
                                                   name: .init("nc.storeAvailable"), object: nil)
         }
 
         deinit { NotificationCenter.default.removeObserver(self) }
 
         @objc private func templatesDidChange() {
+            guard Thread.isMainThread else { notesStoreDidChange(); return }
+            guard !suggestionsDismissed, let tv = textView else { return }
+            refreshSuggestions(tv)
+        }
+
+        @objc private func notesStoreDidChange() {
+            // Starting a lazy scan can post this while commands() is building the menu.
             DispatchQueue.main.async { [weak self] in
-                guard let self, !self.suggestionsDismissed, let tv = self.textView else { return }
-                self.refreshSuggestions(tv)
+                self?.templatesDidChange()
             }
         }
 
