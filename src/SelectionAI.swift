@@ -1259,7 +1259,8 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         else if localDraft.confirmation != nil { localDraft.confirmation = nil }
         else if localDraft.running { localDraft.stop() }
         else if panel.firstResponder is NSTextView { panel.makeFirstResponder(nil) }
-        else if localDraft.editor != nil { localDraft.editor = nil }
+        else if localDraft.duplicate != nil && localDraft.editorIsCurrent { localDraft.cancelComparison() }
+        else if localDraft.editor != nil { localDraft.cancelEditor() }
         else if localDraft.isReviewing { localDraft.changeReview(false) }
         else { closeLocalDraft() }
         return true

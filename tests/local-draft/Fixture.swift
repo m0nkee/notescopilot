@@ -131,6 +131,7 @@ struct Fixture {
         }
         try await state(store: store, mapping: mapping, port: port, output: output, work: work)
         try await mergedWritingBoundaries(port: port, output: output, work: work)
+        try await recallAndComparison(port: port, output: output, work: work)
         try await browserRecovery(store: store, output: output)
         try await serviceRecoveryAndRevision(store: store, independent: LocalMemoryStore(directory: directory, key: { try key.use($0) }))
         #if NC_CHROME_FIELD_DEVELOPMENT
@@ -509,7 +510,7 @@ struct Fixture {
                 case "disable:custom": options.customEnabled = false
                 case let add where add.hasPrefix("addRecord:"):
                     session.beginEdit()
-                    session.editor?.text = String(add.dropFirst("addRecord:".count))
+                    session.updateEditorText(String(add.dropFirst("addRecord:".count)))
                     session.saveEditor()
                     try await eventually("A05 explicit save") { session.editor == nil }
                 case "copyRecord:A":
@@ -1032,6 +1033,142 @@ struct Fixture {
         try check(tools.phase == .menu && tools.explainExpanded && afterDestinationChange == beforeDestinationChange,
                   "A changed destination requires explicit review before resending Explain references")
         print("FUSION: remote-only migration, Plus, I, Explain, main panel, return focus, cancellation, G and stale references verified over isolated wire")
+    }
+
+    private static func recallAndComparison(port: UInt16, output: URL, work: URL) async throws {
+        let key = FixtureKey()
+        let directory = work.appendingPathComponent("RecallMemory")
+        let store = LocalMemoryStore(directory: directory, key: { try key.use($0) })
+        let otherWindow = LocalMemoryStore(directory: directory, key: { try key.use($0) })
+        let topic = "蓝鲸项目 PRJ42 的交货凭证须附箱单。"
+        let saved = "请确认蓝鲸项目 PRJ42 的验收联系人。"
+        let proposed = "麻烦核实蓝鲸项目 PRJ42 的验收联系人"
+        let separate = "星图订单的冷链运输费单列。"
+        var current = LocalMemorySnapshot.empty
+        for phrase in [topic, saved, separate, "请检查这个项目计划。"] {
+            current = try await store.commit(.add(phrase), expected: current.revision)
+        }
+        let topicRecord = current.items.first { $0.text == topic }!
+        let savedRecord = current.items.first { $0.text == saved }!
+        let options = Options()
+        let skill = LocalDraftSkill(id: .custom(UUID()), label: "星图冷链", instruction: "检查冷链运输费。")
+        let tools = SelectionAIPanel(request: SelectionAIRequest())
+        var panel: SelectionKeyPanel?
+        tools.presentOffscreen = { panel = $0 }
+        tools.makeLocalDraftForTests = { text in
+            LocalDraftSession(original: text, store: store, skills: { [skill] }, targets: { options.targets }, generate: {
+                try await LocalDraftClient.generate($0, fixturePort: port)
+            })
+        }
+        let source = "ＰＲＪ４２：蓝鲸项目交付凭证何时确认？"
+        tools.openChromeField(source, selected: true, canUseSource: { true },
+                              submit: { _, _, _ in false }, cancel: {})
+        try check(tools.localDraft == nil, "Ordinary writing opened memory")
+        tools.openLocalDraft()
+        guard let session = tools.localDraft, let panel else { throw Failure("Production entry did not open recall panel") }
+        defer { tools.hide(); panel.close() }
+        let capture = work.appendingPathComponent("capture.jsonl")
+        func packets() -> [Substring] {
+            ((try? String(contentsOf: capture, encoding: .utf8)) ?? "").split(separator: "\n")
+        }
+        func checkWire(_ expected: [String]?, _ count: Int) throws {
+            let received = packets()
+            try check(received.count == count, "Unexpected request count")
+            let packet = try JSONSerialization.jsonObject(with: Data(received.last!.utf8)) as! [String: Any]
+            let request = try JSONSerialization.jsonObject(with: Data((packet["body"] as! String).utf8)) as! [String: Any]
+            let content = (request["messages"] as! [[String: String]]).last!["content"]!
+            let materials = try JSONSerialization.jsonObject(with: Data(content.utf8)) as! [String: Any]
+            let keys: Set<String> = expected == nil ? ["selection", "instruction"] : ["selection", "instruction", "memory"]
+            try check(Set(materials.keys) == keys && materials["selection"] as? String == source &&
+                materials["instruction"] as? String == "冷链运输费如何列出？" && materials["memory"] as? [String] == expected &&
+                session.reviewPlan?.materials.memory == expected, "Wire included unpicked snippets, search or ranking evidence")
+        }
+        try "success".write(to: work.appendingPathComponent("mode"), atomically: true, encoding: .utf8)
+        let initialRequests = packets().count
+        try await eventually("recall panel loaded") { session.suggestions.contains { $0.record == topicRecord } }
+        try check(session.suggestions.count == 2 && session.materials.memory == nil, "Selection recall marked a record")
+        let initial = session.suggestions
+        session.updateInstruction("冷链运输费如何列出？")
+        try check(session.suggestions == initial && !session.didRecallIntent, "Typing invoked recall")
+        session.chooseSkill(skill.id)
+        try check(session.suggestions.contains { $0.record.text == separate && $0.source == .skill }, "Skill recall failed")
+        session.chooseSkill(nil)
+        session.suggestForIntent()
+        try check(session.suggestions.contains { $0.record.text == separate && $0.source == .intent }, "Explicit intent recall failed")
+        session.toggle(topicRecord.id)
+        session.toggle(topicRecord.id)
+        let prior = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+        UserDefaults.standard.setVolatileDomain([L10n.preferenceKey: "zh-Hans"], forName: UserDefaults.argumentDomain)
+        defer { UserDefaults.standard.setVolatileDomain(prior, forName: UserDefaults.argumentDomain) }
+        let narrow = NSSize(width: 330, height: 600)
+        try snapshot(tools, size: narrow, "10-local-memory-recall-zh", output)
+        session.query = "交付凭证  ＰＲＪ - ４２"
+        try check(session.visibleRecords.first == topicRecord && session.checked.isEmpty, "Manual search did not find a reformatted query")
+        session.query = "search-private-fixture"
+        try check(session.visibleRecords.isEmpty, "Unrelated search displayed a result")
+        session.chooseTarget(options.a.id)
+        session.confirmOffline(true)
+        try check(session.materials.memory == nil && packets().count == initialRequests, "Review or search sent a request")
+        session.requestDraft()
+        try await eventually("request with unselected suggestions") { session.isReviewing }
+        try checkWire(nil, initialRequests + 1)
+        session.changeReview(false)
+        session.query = ""
+
+        session.beginEdit()
+        session.updateEditorText(" \(saved)\n")
+        session.saveEditor()
+        try check(session.duplicate?.exact == true && session.duplicate?.record == savedRecord && session.checked.isEmpty,
+            "Exact duplicate did not show the saved record")
+        try check(try await store.snapshot() == current, "Inspecting exact duplicate wrote to SQLite")
+        session.useExistingSnippet()
+        try await eventually("explicit existing selection") { session.checked == [savedRecord.id] && !session.memoryBusy }
+        try check(session.editor?.text == " \(saved)\n" && session.materials.memory == [saved], "Existing choice lost the editor input")
+        session.cancelEditor()
+        session.requestDraft()
+        try await eventually("request with one explicit selection") { session.isReviewing }
+        try checkWire([saved], initialRequests + 2)
+        session.changeReview(false)
+
+        session.beginEdit()
+        session.updateEditorText(proposed)
+        session.saveEditor()
+        try check(session.duplicate?.exact == false && session.duplicate?.record == savedRecord, "Missing near comparison")
+        try snapshot(tools, size: NSSize(width: 330, height: 690), "11-local-memory-similar-zh", output)
+        session.cancelComparison()
+        try check(session.editor?.text == proposed && session.checked == [savedRecord.id], "Comparison cancel changed input or picks")
+        session.saveEditor()
+        let updatedElsewhere = "请帮忙确认蓝鲸项目 PRJ42 的验收联系人。"
+        current = try await otherWindow.commit(.edit(savedRecord.id, updatedElsewhere), expected: current.revision)
+        session.updateExistingSnippet()
+        try await eventually("stale comparison rejected by SQLite") {
+            session.snapshot == current && !session.memoryBusy && session.memoryError != nil
+        }
+        try check(!session.editorIsCurrent && session.editor?.text == proposed && session.checked.isEmpty,
+            "Concurrent change discarded proposed wording or left a stale choice")
+        session.retryEditorOnLatest()
+        session.saveEditor()
+        try check(session.duplicate?.record.text == updatedElsewhere, "Review failed to show the updated saved wording")
+        session.updateExistingSnippet()
+        try await eventually("explicit update") { session.editor == nil && session.snapshot?.items.first?.text == proposed }
+        try check(session.snapshot?.items.first?.id == savedRecord.id && session.snapshot?.items.count == 4, "Update was not in place")
+
+        session.beginEdit()
+        session.updateEditorText(saved)
+        session.saveEditor()
+        try check(session.duplicate?.exact == false, "Variant wasn't offered Keep Both")
+        session.keepBothSnippets()
+        try await eventually("kept both variants") { session.editor == nil && session.snapshot?.items.count == 5 }
+        session.beginEdit(topicRecord)
+        session.updateEditorText(saved)
+        session.saveEditor()
+        try check(session.duplicate?.exact == true && session.duplicate?.record.id != savedRecord.id, "Exact match did not take precedence during edit")
+        session.cancelEditor()
+        try check(session.checked.isEmpty && session.snapshot?.items.contains(topicRecord) == true &&
+            packets().count == initialRequests + 2, "Duplicate actions altered an unrelated record or generated a draft")
+        session.invalidateSelection()
+        try check(session.suggestions.isEmpty, "Stale original continued exposing recommendations")
+        print("Recall and deduplication: real panel entry, Chinese snapshots, explicit selection and isolated wire, comparison cancellation and SQLite version conflict passed")
     }
 
     private static func snapshot(_ model: SelectionAIPanel, size: NSSize, _ name: String,

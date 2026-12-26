@@ -48,7 +48,7 @@ struct LocalMemoryRecord: Codable, Equatable, Identifiable, Sendable {
         return needle.isEmpty || Self.searchText(text).contains(needle)
     }
 
-    private static func searchText(_ text: String) -> String {
+    static func searchText(_ text: String) -> String {
         text.precomposedStringWithCompatibilityMapping.folding(options: [.caseInsensitive, .widthInsensitive], locale: nil)
     }
 }

@@ -166,7 +166,12 @@ struct LocalDraftWorkspaceView: View {
     }
 
     private var memory: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        let canShowSuggestions = session.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && session.editor == nil
+        let suggested = canShowSuggestions ? session.suggestions : []
+        let suggestedIDs = Set(suggested.map(\.id))
+        let visible = session.visibleRecords
+        let browse = visible.filter { !suggestedIDs.contains($0.id) }
+        return VStack(alignment: .leading, spacing: 7) {
             HStack {
                 Text(L10n.text("Local Memory")).font(.subheadline.weight(.semibold))
                 if let snapshot = session.snapshot {
@@ -178,7 +183,7 @@ struct LocalDraftWorkspaceView: View {
                     session.beginEdit()
                 }
                 .accessibilityIdentifier("localMemory.add")
-                .disabled(session.snapshot == nil || session.memoryBusy || session.snapshot?.items.count == 100)
+                .disabled(session.snapshot == nil || session.memoryBusy || session.editor != nil)
             }
             if let editor = session.editor { memoryEditor(editor) }
             if let error = session.memoryError {
@@ -190,6 +195,23 @@ struct LocalDraftWorkspaceView: View {
             if let snapshot = session.snapshot {
                 TextField(L10n.text("Search Snippets"), text: $session.query)
                     .accessibilityIdentifier("localMemory.search")
+                if canShowSuggestions && !session.isManager && !session.selectionChanged &&
+                    (!suggested.isEmpty || !session.instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+                    HStack {
+                        if !suggested.isEmpty {
+                            Text(L10n.text("Suggested Snippets")).font(.callout.weight(.semibold))
+                                .accessibilityIdentifier("localMemory.suggestions")
+                        } else if session.didRecallIntent {
+                            Text(L10n.text("No strong matches. Search or browse below."))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 4)
+                        if !session.instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Button(L10n.text("Suggest for This Request"), action: session.suggestForIntent)
+                                .accessibilityIdentifier("localMemory.suggest")
+                        }
+                    }
+                }
                 if !session.isManager && !session.checked.isEmpty {
                     HStack {
                         Text(session.checked.count == 2 ? L10n.text("Two selected. Deselect one to choose another.")
@@ -199,11 +221,16 @@ struct LocalDraftWorkspaceView: View {
                         Button(L10n.text("Clear Selection"), action: session.clearChecks)
                     }
                 }
-                if session.visibleRecords.isEmpty {
+                if visible.isEmpty {
                     Text(snapshot.items.isEmpty ? L10n.text("No snippets saved yet.") : L10n.text("No matching snippets."))
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                ForEach(session.visibleRecords) { record in recordRow(record) }
+                ForEach(suggested) { suggestion in
+                    recordRow(suggestion.record, reason: L10n.format("%@ · Shared terms · %@",
+                        suggestion.source.title, suggestion.terms.joined(separator: " · ")))
+                }
+                if !suggested.isEmpty && !browse.isEmpty { Divider() }
+                ForEach(browse) { record in recordRow(record) }
                 if session.isManager && !snapshot.items.isEmpty {
                     Button(L10n.text("Clear All Snippets…"), action: session.requestClearMemory)
                         .disabled(session.memoryBusy)
@@ -216,13 +243,18 @@ struct LocalDraftWorkspaceView: View {
         }
     }
 
-    private func recordRow(_ record: LocalMemoryRecord) -> some View {
+    private func recordRow(_ record: LocalMemoryRecord, reason: String? = nil) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
             if session.isManager {
                 Text(verbatim: record.text).frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 Toggle(isOn: Binding(get: { session.checked.contains(record.id) }, set: { _ in session.toggle(record.id) })) {
-                    Text(verbatim: record.text).frame(maxWidth: .infinity, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: record.text).frame(maxWidth: .infinity, alignment: .leading)
+                        if let reason {
+                            Text(reason).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
                 }
                 .toggleStyle(.checkbox)
                 .disabled(session.checked.count == 2 && !session.checked.contains(record.id))
@@ -240,7 +272,7 @@ struct LocalDraftWorkspaceView: View {
             .menuIndicator(.hidden)
             .fixedSize()
             .accessibilityLabel(L10n.format("Manage snippet: %@", record.text))
-            .disabled(session.memoryBusy)
+            .disabled(session.memoryBusy || session.editor != nil)
         }
         .padding(6)
         .background(.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
@@ -248,28 +280,82 @@ struct LocalDraftWorkspaceView: View {
 
     private func memoryEditor(_ editor: LocalDraftSession.Editor) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text(L10n.text(editor.record == nil ? "New Snippet" : "Edit Snippet")).font(.callout.weight(.semibold))
-            TextEditor(text: Binding(get: { session.editor?.text ?? "" }, set: { session.editor?.text = $0 }))
-                .font(.body).frame(minHeight: 72, idealHeight: 98, maxHeight: 145)
-                .accessibilityLabel(L10n.text("Memory Snippet"))
-            count(editor.text, characters: 160, bytes: 768)
-            Text(L10n.text(editor.record == nil
-                           ? "Save one short phrase. Saving leaves it unchecked."
-                           : "Saving clears this snippet’s selection in open drafts."))
-                .font(.caption).foregroundStyle(.secondary)
-            HStack {
-                Button(L10n.text("Cancel")) { session.editor = nil }
-                Spacer(minLength: 0)
-                if let snapshot = session.snapshot, editor.expected != snapshot.revision {
-                    Button(L10n.text("Use Latest Revision"), action: session.retryEditorOnLatest)
+            if let duplicate = session.duplicate, session.editorIsCurrent {
+                comparison(duplicate, editing: editor.record != nil)
+            } else {
+                Text(L10n.text(editor.record == nil ? "New Snippet" : "Edit Snippet")).font(.callout.weight(.semibold))
+                if editor.rebased, let record = editor.record {
+                    detail(L10n.text("Latest Saved Snippet"), record.text)
                 }
-                Button(L10n.text("Save Snippet"), action: session.saveEditor)
-                    .disabled(session.memoryBusy || session.snapshot == nil)
-                    .accessibilityIdentifier("localMemory.save")
+                TextEditor(text: Binding(get: { session.editor?.text ?? "" }, set: session.updateEditorText))
+                    .font(.body).frame(minHeight: 72, idealHeight: 98, maxHeight: 145)
+                    .accessibilityLabel(L10n.text("Memory Snippet"))
+                    .disabled(session.memoryBusy)
+                count(editor.text, characters: 160, bytes: 768)
+                Text(L10n.text(editor.record == nil
+                               ? "Save one short phrase. Saving leaves it unchecked."
+                               : "Saving clears this snippet’s selection in open drafts."))
+                    .font(.caption).foregroundStyle(.secondary)
+                if session.snapshot != nil && !session.editorIsCurrent && session.memoryError == nil {
+                    Text(LocalMemoryError.conflict.localizedDescription).font(.caption).foregroundStyle(.secondary)
+                }
+                HStack {
+                    Button(L10n.text("Cancel"), action: session.cancelEditor)
+                    Spacer(minLength: 0)
+                    if session.snapshot != nil && !session.editorIsCurrent {
+                        Button(L10n.text("Use Latest Revision"), action: session.retryEditorOnLatest)
+                    }
+                    Button(L10n.text("Save Snippet"), action: session.saveEditor)
+                        .disabled(!session.editorIsCurrent)
+                        .accessibilityIdentifier("localMemory.save")
+                }
+                .disabled(session.memoryBusy)
             }
         }
         .padding(8)
         .background(.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    private func comparison(_ duplicate: LocalMemoryMatching.Duplicate, editing: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(L10n.text(duplicate.exact ? "This snippet is already saved." : "A similar snippet is already saved."))
+                .font(.callout.weight(.semibold))
+                .accessibilityIdentifier("localMemory.comparison")
+            detail(L10n.text("Saved Snippet"), duplicate.record.text)
+            if !duplicate.exact {
+                detail(L10n.text("Proposed Snippet"), duplicate.proposal)
+                Text(L10n.text(editing
+                    ? "Updating the saved snippet replaces its text and clears its selection. The snippet you started editing stays as it was."
+                    : "Updating the saved snippet replaces its text and clears its selection in open drafts."))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    comparisonNavigation(duplicate)
+                    if !duplicate.exact { comparisonUpdates }
+                }
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack { comparisonNavigation(duplicate) }
+                    if !duplicate.exact { HStack { comparisonUpdates } }
+                }
+            }
+        }
+        .disabled(session.memoryBusy)
+    }
+
+    @ViewBuilder
+    private func comparisonNavigation(_ duplicate: LocalMemoryMatching.Duplicate) -> some View {
+        Button(L10n.text("Back to Editing"), action: session.cancelComparison)
+        Button(L10n.text(session.isManager ? "Copy Saved Snippet" : "Select Saved Snippet")) { session.useExistingSnippet() }
+            .disabled(!session.isManager && (session.selectionChanged ||
+                (session.checked.count == 2 && !session.checked.contains(duplicate.record.id))))
+    }
+
+    private var comparisonUpdates: some View {
+        HStack {
+            Button(L10n.text("Keep Both"), action: session.keepBothSnippets)
+            Button(L10n.text("Update Saved Snippet"), action: session.updateExistingSnippet)
+        }
     }
 
     private func count(_ text: String, characters: Int, bytes: Int) -> some View {

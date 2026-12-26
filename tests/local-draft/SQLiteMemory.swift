@@ -47,7 +47,94 @@ struct SQLiteMemoryFixture {
         try await firstWrites(root)
         try await restoreBoundaries(root)
         try await migrationErrors(root)
+        matching()
         print("SQLite memory: fresh install, row CRUD, integrity, locking, migration and interruption recovery passed")
+    }
+
+    private static func matching() {
+        let project = LocalMemoryRecord(text: "蓝鲸项目：确认 ＰＲＪ４２ 的交货凭证。")
+        let freight = LocalMemoryRecord(text: "运费计入星图采购单。")
+        let generic = LocalMemoryRecord(text: "请检查这个项目计划，回复相关内容。")
+        let filler = (0..<97).map { index in
+            LocalMemoryRecord(text: "星磐编号 BZ\(1000 + index) · " + String(repeating: "审核零件装箱照片并逐一登记批次。", count: 8))
+        }
+        let items = [generic] + filler + [freight, project]
+        precondition(items.count == 100 && items.allSatisfy { (try? LocalMemoryRecord.normalized($0.text)) == $0.text })
+        let library = LocalMemoryMatching.Library(items)
+        func rank(_ input: String, intent: String? = nil, skill: String? = nil) -> [LocalMemoryMatching.Suggestion] {
+            library.suggest(selection: input, intent: intent, skill: skill)
+        }
+        let mixed = rank("交付凭证，核实 prj42；蓝鲸项目")
+        precondition(mixed.map(\.id) == [project.id] && mixed.first?.terms.contains("prj42") == true)
+        precondition(rank("蓝鲸项目").map(\.id) == [project.id])
+        precondition(rank("星图采购；邮费怎么记？").map(\.id) == [freight.id])
+        precondition(rank("请检查这个项目计划，回复相关内容。").isEmpty)
+        precondition(rank("Please check the project and write a reply.").isEmpty)
+        precondition(rank("检查北岸餐厅菜单").isEmpty)
+        precondition(rank("编号 42").isEmpty)
+        precondition(rank("请回复", intent: "PRJ42", skill: "星图采购").first?.source == .intent)
+        precondition(rank("请回复", skill: "星图采购").first?.source == .skill)
+        let proof = LocalMemoryRecord(text: "Please check the invoice for CX007.")
+        precondition(LocalMemoryMatching.Library([proof]).suggest(selection: "ＩＮＶＯＩＣＩＮＧ on cx007",
+            intent: nil, skill: nil).first?.id == proof.id)
+        let repeated = (0..<6).map { LocalMemoryRecord(text: "蓝鲸项目 PRJ42 候选 \($0)") }
+        precondition(LocalMemoryMatching.Library(repeated).suggest(selection: "蓝鲸项目 PRJ42", intent: nil, skill: nil)
+            .map(\.id) == Array(repeated.prefix(3).map(\.id)))
+        precondition(library.search("交付凭证  ＰＲＪ - ４２  蓝 鲸 项 目") == [project])
+        precondition(library.search("冷链收据").isEmpty && library.search("please update this project").isEmpty)
+        let exact = LocalMemoryRecord(text: "PRJ42")
+        let literal = LocalMemoryRecord(text: "记录 PRJ42")
+        precondition(LocalMemoryMatching.Library([literal, project, exact]).search("ｐｒｊ４２") == [exact, literal, project])
+
+        let saved = LocalMemoryRecord(text: "请确认蓝鲸项目 PRJ42 的运费为 ¥120。")
+        let near = "麻烦核实蓝鲸项目 PRJ42 的运费为 ¥120"
+        func duplicate(_ text: String, excluding: UUID? = nil) -> LocalMemoryMatching.Duplicate? {
+            LocalMemoryMatching.duplicate(of: text, in: [saved], excluding: excluding)
+        }
+        precondition(duplicate(saved.text)?.exact == true && duplicate(saved.text, excluding: saved.id) == nil)
+        // A full stop after a Han character is optional. Currency and identifier spellings remain literal.
+        let withPeriod = near + "。"
+        precondition(duplicate(withPeriod)?.exact == false && duplicate(near) == nil)
+        for (operand, changed) in [("¥120", "¥1200"), ("¥120", "$120"), ("PRJ42", "prj42"), ("PRJ42", "PRJ43"),
+                                   ("蓝鲸项目", "蓝雁项目"), ("运费", "不含运费")] {
+            precondition(duplicate(withPeriod.replacingOccurrences(of: operand, with: changed)) == nil,
+                         "Material difference flagged: \(changed)")
+        }
+        for pair in [
+            ("请确认版本 v1.2 已发布。", "麻烦核实版本 v1.3 已发布。"),
+            ("请确认已到账。", "麻烦核实未到账。"),
+            ("请确认代码 array[0]。", "麻烦核实代码 array[1]。"),
+            ("请确认交接顺序甲乙。", "麻烦核实交接顺序乙甲。")
+        ] {
+            precondition(LocalMemoryMatching.duplicate(of: pair.1, in: [LocalMemoryRecord(text: pair.0)], excluding: nil) == nil)
+        }
+        let english = LocalMemoryRecord(text: "Please confirm the freight quote.")
+        precondition(LocalMemoryMatching.duplicate(of: "Kindly confirm the freight quote",
+            in: [english], excluding: nil)?.exact == false)
+        let full = (0..<99).map { index in
+            let prefix = "编号 LQ\(index) "
+            return LocalMemoryRecord(text: prefix + String(String(repeating: "跨仓盘点回执核对归档", count: 18).prefix(160 - prefix.count)))
+        } + [LocalMemoryRecord(text: project.text + String(repeating: "甲", count: 160 - project.text.count))]
+        let clock = ContinuousClock()
+        func measure(_ operation: () -> Int) -> String {
+            let samples = (0..<31).map { _ in
+                let start = clock.now
+                let count = operation()
+                let duration = start.duration(to: clock.now).components
+                precondition(count > 0)
+                return Double(duration.seconds) * 1_000 + Double(duration.attoseconds) / 1.0e15
+            }.sorted()
+            return String(format: "median %.2f ms, P95 %.2f ms", samples[15], samples[29])
+        }
+        let normal = measure {
+            library.suggest(selection: "交付凭证，核实 prj42；蓝鲸项目", intent: "确认星图采购邮费", skill: "审核零件装箱照片").count
+        }
+        let search = measure { library.search("交付凭证  ＰＲＪ - ４２  蓝 鲸 项 目").count }
+        let long = measure {
+            LocalMemoryMatching.Library(full).suggest(selection: "PRJ42 " + String(repeating: "甲", count: 1_360),
+                intent: String(repeating: "跨仓盘点回执", count: 42), skill: String(repeating: "核对归档", count: 85)).count
+        }
+        print("Memory matching · 100 snippets, 31 samples each · warm recall \(normal) · warm search \(search) · cold 160-character rows and long inputs \(long)")
     }
 
     private static func makeStore(_ directory: URL) -> LocalMemoryStore {
