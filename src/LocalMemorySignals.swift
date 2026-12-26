@@ -1,0 +1,170 @@
+import Foundation
+
+/// Explicit constraints are independent of lexical overlap. Only patterns that
+/// identify an object or a written constraint participate in these checks.
+struct LocalMemorySignals {
+    let projects: Set<String>
+    let identifiers: Set<String>
+    let versions: Set<String>
+    let environments: Set<String>
+    let negative: Bool
+    let reversingAction: Bool
+    let openQuestion: Bool
+    let focusText: String
+    private let orderedVersions: [String]
+    private let orderedEnvironments: [String]
+
+    private static let projectPattern = try! NSRegularExpression(pattern:
+        #"(?:项目|\bproject)\s*[：:]?\s*[「“"]([^」”"]{2,32})[」”"]|[「“"]([^」”"]{2,32})[」”"]\s*(?:项目|project\b)|项目\s*[：:]\s*([\p{Han}a-z0-9-]{2,12})|([\p{Han}]{2,8})\s*项目|\bproject\s+([a-z][a-z0-9-]+)|\b([a-z][a-z0-9-]+)\s+project\b"#)
+    private static let versionPattern = try! NSRegularExpression(pattern:
+        #"(?:(?<![a-z0-9])v(?:er\.?)?|\b(?:version|release|build)|版本|构建号)\s*[:：#]?\s*[0-9]+(?:[.][0-9a-z]+)*(?:[-+][0-9a-z]+(?:[.-][0-9a-z]+)*)?(?![a-z0-9])|(?<![0-9.])[0-9]+(?:\.[0-9]+){2,3}(?:[-+][0-9a-z]+(?:[.-][0-9a-z]+)*)?(?![a-z0-9.])|(?<![0-9.])[0-9]+(?:\.[0-9]+)?(?=\s*版)"#)
+    private static let identifierPattern = try! NSRegularExpression(pattern:
+        #"(?<![a-z0-9])[a-z]{1,12}[\t -]*[0-9]+[a-z0-9]*(?![a-z0-9])"#, options: [.caseInsensitive])
+    private static let environmentPattern = try! NSRegularExpression(pattern:
+        #"(?:生产|线上|测试|开发)(?:环境|服务器|服务|库|服)|预发布(?:环境)?|\b(?:production|prod|staging|preprod|sandbox|uat)\b|\b(?:test|dev|development)\s+(?:environment|env)\b"#)
+    private static let negativePattern = try! NSRegularExpression(pattern:
+        #"不要|不得|不应|不必|不含|不予|不再|不能|不可|不准|不允许|不发|不上|不启用|不提交|勿|禁止|无须|无需|未完成|未通过|未付款|拒绝|\bno\b(?!\s*\.?\s*\d)|\b(?:not|never|cannot|without|don't|doesn't|mustn't|can't)\b"#)
+    private static let reverseActionPattern = try! NSRegularExpression(pattern:
+        #"关闭|禁用|停用|撤销|撤回|\b(?:disable|disabled|deactivate|deactivated|revoke|revoked)\b"#)
+    private static let openQuestionPattern = try! NSRegularExpression(pattern:
+        #"是否|能不能|要不要|有没有|可不可以|\bwhether\b|\b(?:can|should|do|does)\s+(?:i|we|it|this)\b"#)
+    private static let materialPattern = try! NSRegularExpression(pattern:
+        #"(?:[$€£¥￥]\s*|\b(?:usd|eur|cny|rmb|gbp|jpy)\s*)?[+−-]?\d+(?:[.,:/-]\d+)*(?:\s*(?:%|‰|°[cf]|公斤|千克|毫克|毫升|分钟|小时|天|个月|年|月|日|秒|吨|克|升|米|元|美元|英镑|欧元|人民币|件|台|箱|人|次|\b(?:kg|mg|g|ml|l|mm|cm|km|m|ms|s|h|hr|hours?|minutes?|days?|units?|lbs?|oz|usd|eur|cny|rmb|gbp|jpy)\b))?|(?:下|上|本|这)?(?:星期|礼拜|周)[一二三四五六日天]|(?:今|明|昨|后)天"#)
+    private static let recipientPattern = try! NSRegularExpression(pattern:
+        #"(?i:[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})|(?i:\b(?:to|give|tell|notify|email|cc))\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)(?=$|[\s.,;!?])|(?:交给|发给|送给|转给|抄送给|收件人[：:])([\p{Han}]{2,4})(?=$|[\s，。！？、；,;:.!?])"#)
+    private static let whitespace = try! NSRegularExpression(pattern: #"\s+"#)
+    private static let englishDatePattern = try! NSRegularExpression(pattern:
+        #"\b(?:(?:next|last|this)\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|today|tomorrow|yesterday)\b"#)
+    private static let hanQuantityPattern = try! NSRegularExpression(pattern:
+        #"[零〇一二三四五六七八九十百千万亿两]+(?:点[零〇一二三四五六七八九]+)?\s*(?:个?月|日|年|点钟|分钟|小时|天|公斤|千克|毫克|毫升|秒|吨|克|升|米|万元|元|美元|英镑|欧元|人民币|件|台|箱|人|次)"#)
+    private static let relativeDatePattern = try! NSRegularExpression(pattern: #"上个月|下个月|本月|这个月|上月|下月|上周|下周|本周|这周|上季度|下季度|本季度"#)
+    private static let genericProjectLabels: Set<String> = [
+        "all", "current", "delivery", "each", "for", "from", "in", "management", "new", "plan", "planning",
+        "scope", "schedule", "status", "summary", "timeline", "update", "the", "this", "that", "with",
+        "当前", "全部", "现有", "相关", "新建", "每个", "其他"
+    ]
+
+    init(_ folded: String, projectText: String, isGenericWord: (String) -> Bool) {
+        var names = Set<String>()
+        var focus = projectText
+        let mentions = projectText.contains("项目") || projectText.contains("project")
+            ? Self.matches(Self.projectPattern, in: projectText) : []
+        for match in mentions.reversed() {
+            let name = (1..<match.numberOfRanges)
+                .compactMap { Range(match.range(at: $0), in: projectText).map { String(projectText[$0]) } }.first
+            guard let name, !Self.genericProjectLabels.contains(name), !isGenericWord(name),
+                  // An article before “project” is never a name.
+                  let range = Range(match.range, in: focus) else { continue }
+            names.insert(name)
+            focus.replaceSubrange(range, with: " ")
+        }
+        projects = names
+        orderedVersions = Self.fragments(Self.versionPattern, in: folded).map(Self.versionKey)
+        versions = Set(orderedVersions)
+        let unversioned = Self.replacing(Self.versionPattern, in: folded, with: " ")
+        identifiers = Set(Self.fragments(Self.identifierPattern, in: unversioned).compactMap { value in
+            let prefix = value.prefix(while: \.isLetter)
+            guard !isGenericWord(String(prefix)), !Self.genericProjectLabels.contains(String(prefix)),
+                  // Prevent a word immediately before a standalone number from becoming an ID.
+                  !value.contains(" ") || value.contains("-") || prefix.count <= 4 else { return nil }
+            return value.filter { $0.isLetter || $0.isNumber }
+        })
+        focusText = Self.replacing(Self.versionPattern, in: focus, with: " ")
+        orderedEnvironments = Self.fragments(Self.environmentPattern, in: folded).map(Self.environmentKey)
+        environments = Set(orderedEnvironments)
+        negative = !Self.matches(Self.negativePattern, in: folded).isEmpty
+        reversingAction = !Self.matches(Self.reverseActionPattern, in: folded).isEmpty
+        openQuestion = !Self.matches(Self.openQuestionPattern, in: folded).isEmpty
+    }
+
+    func conflicts(with candidate: Self, fallback: Self? = nil) -> Bool {
+        func contradicts(_ values: Set<String>, _ other: Set<String>) -> Bool {
+            !values.isEmpty && !other.isEmpty && values.isDisjoint(with: other)
+        }
+        let switchesProject = fallback.map {
+            contradicts(projects, $0.projects) || contradicts(identifiers, $0.identifiers)
+        } ?? false
+        let inherited = switchesProject ? nil : fallback
+        let project = projects.isEmpty ? inherited?.projects ?? [] : projects
+        let code = identifiers.isEmpty ? inherited?.identifiers ?? [] : identifiers
+        let version = versions.isEmpty ? inherited?.versions ?? [] : versions
+        let environment = environments.isEmpty ? inherited?.environments ?? [] : environments
+        return contradicts(project, candidate.projects) || contradicts(code, candidate.identifiers)
+            || contradicts(version, candidate.versions) || contradicts(environment, candidate.environments)
+            || (!openQuestion && !candidate.openQuestion
+                && (negative != candidate.negative || reversingAction != candidate.reversingAction))
+    }
+
+    func permitsComparison(_ other: Self, text: String, against otherText: String) -> Bool {
+        guard projects == other.projects, identifiers == other.identifiers, orderedVersions == other.orderedVersions,
+              orderedEnvironments == other.orderedEnvironments,
+              negative == other.negative, reversingAction == other.reversingAction,
+              Self.facts(in: text) == Self.facts(in: otherText) else { return false }
+        let left = Self.recipients(in: text)
+        let right = Self.recipients(in: otherText)
+        if !left.isEmpty && !right.isEmpty { return left == right }
+        return left.allSatisfy { otherText.contains($0.name) } && right.allSatisfy { text.contains($0.name) }
+    }
+
+    private struct Facts: Equatable {
+        let measures: [String]
+        let dates: [String]
+        let identifiers: [String]
+    }
+
+    private static func facts(in text: String) -> Facts {
+        // Keep literal identifier case and bind numeric quantities to their units.
+        let widthFolded = text.folding(options: .widthInsensitive, locale: Locale(identifier: "en_US_POSIX"))
+        let versionless = replacing(versionPattern, in: widthFolded.lowercased(), with: " ")
+        let measures = fragments(materialPattern, in: versionless).map { replacing(whitespace, in: $0, with: "") }
+        let hanMeasures = fragments(hanQuantityPattern, in: text).map { replacing(whitespace, in: $0, with: "") }
+        let dates = fragments(englishDatePattern, in: versionless) + fragments(relativeDatePattern, in: text)
+        let originalIDs = fragments(identifierPattern, in: widthFolded).filter { !$0.contains(" ") }
+        return Facts(measures: measures + hanMeasures, dates: dates, identifiers: originalIDs.sorted())
+    }
+
+    private struct Recipient: Equatable {
+        let name: String
+        let copied: Bool
+    }
+
+    private static func recipients(in text: String) -> [Recipient] {
+        matches(recipientPattern, in: text).compactMap { match in
+            let range = (1..<match.numberOfRanges).map { match.range(at: $0) }
+                .first { $0.location != NSNotFound } ?? match.range
+            guard let nameRange = Range(range, in: text), let matchRange = Range(match.range, in: text) else { return nil }
+            let prefix = text[matchRange.lowerBound..<nameRange.lowerBound].lowercased()
+            return Recipient(name: String(text[nameRange]), copied: prefix.hasPrefix("cc ") || prefix.hasPrefix("抄送"))
+        }
+    }
+
+    private static func versionKey(_ value: String) -> String {
+        String(value.drop(while: { !$0.isNumber }))
+            .replacingOccurrences(of: " ", with: "")
+    }
+
+    private static func environmentKey(_ value: String) -> String {
+        if value.hasPrefix("生产") || value.hasPrefix("线上") { return "production" }
+        if value.hasPrefix("测试") { return "test" }
+        if value.hasPrefix("开发") { return "development" }
+        switch value {
+        case "production", "prod": return "production"
+        case "staging", "preprod", "预发布", "预发布环境": return "staging"
+        default: return value.split(whereSeparator: \.isWhitespace).first.map {
+            $0 == "dev" ? "development" : String($0)
+        } ?? value
+        }
+    }
+
+    static func matches(_ regex: NSRegularExpression, in text: String) -> [NSTextCheckingResult] {
+        regex.matches(in: text, range: NSRange(text.startIndex..., in: text))
+    }
+
+    static func fragments(_ regex: NSRegularExpression, in text: String) -> [String] {
+        matches(regex, in: text).compactMap { Range($0.range, in: text).map { String(text[$0]) } }
+    }
+
+    static func replacing(_ regex: NSRegularExpression, in text: String, with substitute: String) -> String {
+        regex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: substitute)
+    }
+}

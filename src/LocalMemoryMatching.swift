@@ -27,20 +27,19 @@ enum LocalMemoryMatching {
     }
 
     private static let genericChinese = try! NSRegularExpression(pattern:
-        "能不能|怎么样|怎么办|有没有|帮我|请问|请将|麻烦|一下|这个|那个|这些|那些|我们|你们|他们|我的|你的|相关|内容|事情|信息|整理|写作|回复|请求|生成|润色|处理|说明|希望|需要|建议|请|的|把|将|和|与|及|对|就|也|并|帮|吗|呢")
+        "能不能|怎么样|怎么办|有没有|什么时候|怎么|怎样|如何|何时|帮我|请问|请将|麻烦|帮忙|一下|这个|那个|这些|那些|这是|那是|我们|你们|他们|我的|你的|相关|内容|事情|信息|关于|针对|草拟|写作|回复|请求|生成|润色|处理|说明|希望|需要|建议|核实|确认|检查|查证|一并|统一|然后|请|的|把|就|也|并|吗|呢")
     private static let hanSpaces = try! NSRegularExpression(pattern: #"(?<=\p{Han})\s+(?=\p{Han})"#)
-    private static let splitIdentifier = try! NSRegularExpression(pattern:
-        #"(?<![a-z0-9])[a-z]{1,8}[\s-]+[0-9]+[a-z0-9]*(?![a-z0-9])"#)
     private static let genericHanTerms: Set<String> = [
         "项目", "工作", "检查", "确认", "核实", "时间", "要求", "问题", "使用", "简单", "简短", "具体", "完成", "文档", "文本",
         "产品", "客户", "计划", "好的", "谢谢", "您好", "可以", "详细", "更新", "修改", "结果", "版本", "进行", "这个", "一下",
-        "当前", "实际", "情况", "一般", "正常", "提供", "文章", "参考", "尽快", "重点", "合理"
+        "当前", "实际", "情况", "一般", "正常", "提供", "文章", "参考", "尽快", "重点", "合理", "会议", "安排", "流程"
     ]
     private static let genericWords: Set<String> = [
-        "about", "also", "always", "and", "answer", "apply", "ask", "before", "can", "change", "check", "confirm",
-        "could", "details", "document", "draft", "format", "from", "give", "have", "hello", "help", "here", "how", "into",
-        "keep", "kindly", "let", "like", "make", "message", "need", "note", "notes", "only", "our", "output", "please",
-        "project", "provide", "reply", "request", "respond", "response", "review", "should", "some", "summary", "tell",
+        "a", "an", "as", "at", "be", "by", "if", "in", "is", "it", "of", "on", "or", "so", "to", "up",
+        "about", "also", "always", "and", "answer", "apply", "ask", "before", "brief", "can", "change", "check", "confirm",
+        "concise", "could", "details", "document", "draft", "format", "from", "give", "have", "hello", "help", "here", "how", "inspect", "into",
+        "keep", "kindly", "let", "like", "make", "message", "need", "next", "note", "notes", "only", "our", "outline", "output", "please",
+        "project", "provide", "related", "reply", "request", "respond", "response", "review", "should", "some", "status", "step", "steps", "summary", "tell",
         "text", "than", "thank", "thanks", "that", "the", "their", "them", "then", "there", "these", "they", "this", "time", "update",
         "use", "using", "verify", "version", "want", "well", "what", "when", "where", "which", "will", "with",
         "work", "would", "write", "writing", "you", "your"
@@ -52,20 +51,31 @@ enum LocalMemoryMatching {
     private static let wordAliases = [
         "shipments": "shipping", "shipment": "shipping", "invoicing": "invoice", "invoices": "invoice"
     ]
+    private static let nearSegments = try! NSRegularExpression(pattern: #"\p{Han}+|[\p{L}\p{M}\p{N}&&[^\p{Han}]]+"#)
+    private static let nearGlue = try! NSRegularExpression(pattern: "之后|之前|此后|随后|接着|一同|同时|记得|整理好|统一|再")
+    private static let nearStop: Set<String> = ["after", "all", "also", "any", "and", "are", "both", "but", "for", "had",
+        "has", "into", "just", "may", "must", "off", "onto", "out", "per", "than", "too", "upon", "via", "was", "were"]
+    private static let codePunctuation = CharacterSet(charactersIn: "`[]{}<>=_*^&|\\")
 
     /// Derived only from the currently open snapshot and shared by browsing and recall.
     struct Library {
-        private let entries: [(record: LocalMemoryRecord, folded: String, terms: Set<Term>)]
+        private let entries: [(record: LocalMemoryRecord, folded: String, profile: Profile)]
+        private let frequency: [Term: Int]
 
         init(_ records: [LocalMemoryRecord]) {
-            entries = records.map { ($0, LocalMemoryRecord.searchText($0.text), LocalMemoryMatching.terms($0.text)) }
+            entries = records.map { ($0, LocalMemoryRecord.searchText($0.text), Profile($0.text)) }
+            var frequency: [Term: Int] = [:]
+            for entry in entries {
+                for term in entry.profile.terms { frequency[term, default: 0] += 1 }
+            }
+            self.frequency = frequency
         }
 
         func search(_ query: String) -> [LocalMemoryRecord] {
             let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !query.isEmpty else { return entries.map(\.record) }
             let needle = LocalMemoryRecord.searchText(query)
-            let queryTerms = LocalMemoryMatching.terms(query)
+            let profile = Profile(query)
             var matches: [(record: LocalMemoryRecord, score: Int, order: Int)] = []
             for (order, entry) in entries.enumerated() {
                 let score: Int
@@ -73,7 +83,7 @@ enum LocalMemoryMatching {
                     score = 100
                 } else if entry.folded.contains(needle) {
                     score = 99
-                } else if let match = LocalMemoryMatching.evidence(in: entry.terms, for: queryTerms) {
+                } else if let match = evidence(in: entry.profile, for: profile) {
                     score = match.score
                 } else {
                     continue
@@ -84,47 +94,84 @@ enum LocalMemoryMatching {
         }
 
         func suggest(selection: String, intent: String?, skill: String?) -> [Suggestion] {
-            let inputs: [(Source, String)] = [(.selection, selection), (.intent, intent ?? ""), (.skill, skill ?? "")]
-            let queries = inputs.map { ($0.0, LocalMemoryMatching.terms($0.1)) }.filter { !$0.1.isEmpty }
-            guard !queries.isEmpty else { return [] }
-            var matches: [(suggestion: Suggestion, score: Int, order: Int)] = []
+            let selected = Profile(selection)
+            let intent = intent.map(Profile.init)
+            var queries: [(Source, Profile)] = [(.selection, selected)]
+            if let intent { queries.append((.intent, intent)) }
+            if let skill { queries.append((.skill, Profile(skill))) }
+            var matches: [(suggestion: Suggestion, score: Int, directIntent: Bool, order: Int)] = []
             for (order, entry) in entries.enumerated() {
-                var best: (source: Source, terms: [Term], score: Int)?
+                if let intent, intent.signals.conflicts(with: entry.profile.signals, fallback: selected.signals) { continue }
+                var best: (source: Source, terms: [String], score: Int)?
                 for (source, query) in queries {
-                    guard let match = LocalMemoryMatching.evidence(in: entry.terms, for: query),
-                          best.map({ ($0.score, $0.source.rawValue) < (match.score, source.rawValue) }) ?? true else { continue }
+                    guard let match = evidence(in: entry.profile, for: query,
+                                               fallback: source == .selection ? nil : selected.signals) else { continue }
+                    if best?.source == .intent { continue }
+                    if source != .intent, let best, (best.score, best.source.rawValue) >= (match.score, source.rawValue) { continue }
                     best = (source, match.terms, match.score)
                 }
                 if let best {
-                    matches.append((Suggestion(record: entry.record, source: best.source, terms: best.terms.map(\.text)), best.score, order))
+                    matches.append((Suggestion(record: entry.record, source: best.source, terms: best.terms),
+                                    best.score, best.source == .intent, order))
                 }
             }
             return matches.sorted {
-                ($0.score, $0.suggestion.source.rawValue, -$0.order) > ($1.score, $1.suggestion.source.rawValue, -$1.order)
+                if $0.directIntent != $1.directIntent { return $0.directIntent }
+                return ($0.score, $0.suggestion.source.rawValue, -$0.order) > ($1.score, $1.suggestion.source.rawValue, -$1.order)
             }.prefix(3).map(\.suggestion)
         }
-    }
 
-    private static func evidence(in snippet: Set<Term>, for query: Set<Term>) -> (terms: [Term], score: Int)? {
-        // Adjacent Han n-grams usually describe a single piece of evidence.
-        var terms: [Term] = []
-        for term in snippet.intersection(query).sorted() where !terms.contains(where: { $0.overlaps(term) }) {
-            terms.append(term)
-            if terms.count == 2 { break }
+        private func evidence(in snippet: Profile, for query: Profile,
+                              fallback: LocalMemorySignals? = nil) -> (terms: [String], score: Int)? {
+            guard !query.signals.conflicts(with: snippet.signals, fallback: fallback) else { return nil }
+            let identifiers = query.signals.identifiers.intersection(snippet.signals.identifiers).sorted()
+            let projects = query.signals.projects.intersection(snippet.signals.projects).sorted()
+            let anchors = identifiers + projects
+            let matchedVersion = !query.signals.versions.isDisjoint(with: snippet.signals.versions)
+            let matchedEnvironment = !query.signals.environments.isDisjoint(with: snippet.signals.environments)
+            let candidates = snippet.terms.intersection(query.terms).sorted { lhs, rhs in
+                if lhs.weight != rhs.weight { return lhs.weight > rhs.weight }
+                let leftCount = frequency[lhs, default: 0]
+                let rightCount = frequency[rhs, default: 0]
+                if leftCount != rightCount { return leftCount < rightCount }
+                return lhs.text < rhs.text
+            }
+            var focus: [Term] = []
+            for term in candidates where !focus.contains(where: { $0.overlaps(term) }) {
+                focus.append(term)
+                if focus.count == 3 { break }
+            }
+            let focusScore = focus.reduce(0) { $0 + $1.weight }
+            let anchorScore = (identifiers.isEmpty ? 0 : 7) + (projects.isEmpty ? 0 : 4)
+                + (matchedVersion ? 3 : 0) + (matchedEnvironment ? 3 : 0)
+            if query.terms.isEmpty, !anchors.isEmpty { return (Array(anchors.prefix(2)), anchorScore) }
+            let hasContext = !anchors.isEmpty
+            let rarePhrase = focus.contains { $0.han && $0.text.count >= 4 && frequency[$0, default: 0] <= 2 }
+            guard (focus.count >= 2 && focusScore >= 5) || rarePhrase || (hasContext && focusScore >= 3) else { return nil }
+            // Without a name or ID, a widely repeated piece of boilerplate cannot
+            // supply all of the evidence for every match.
+            guard hasContext || focus.contains(where: { frequency[$0, default: 0] <= max(2, entries.count / 5) }) else { return nil }
+            let reasons = Array((Array(focus.prefix(1)).map(\.text) + anchors + focus.dropFirst().map(\.text)).prefix(2))
+            return (reasons, focusScore * 3 + anchorScore)
         }
-        let score = terms.reduce(0) { $0 + $1.weight }
-        return score >= 4 ? (terms, score) : nil
     }
 
-    private struct Term: Hashable, Comparable {
+    private struct Profile {
+        let signals: LocalMemorySignals
+        let terms: Set<Term>
+
+        init(_ input: String) {
+            let folded = LocalMemoryMatching.foldedText(input)
+            let cleaned = LocalMemorySignals.replacing(genericChinese, in: folded, with: " ")
+            signals = LocalMemorySignals(folded, projectText: cleaned, isGenericWord: genericWords.contains)
+            terms = LocalMemoryMatching.terms(signals.focusText, identifiers: signals.identifiers)
+        }
+    }
+
+    private struct Term: Hashable {
         let text: String
         let weight: Int
         let han: Bool
-
-        static func < (lhs: Term, rhs: Term) -> Bool {
-            if lhs.weight != rhs.weight { return lhs.weight > rhs.weight }
-            return lhs.text < rhs.text
-        }
 
         func overlaps(_ other: Term) -> Bool {
             guard han && other.han else { return false }
@@ -135,23 +182,19 @@ enum LocalMemoryMatching {
         }
     }
 
-    private static func terms(_ input: String) -> Set<Term> {
-        var folded = String(input.unicodeScalars.prefix(2_000))
+    private static func foldedText(_ input: String) -> String {
+        let folded = String(input.unicodeScalars.prefix(2_000))
             .precomposedStringWithCompatibilityMapping
             .folding(options: [.caseInsensitive, .widthInsensitive], locale: Locale(identifier: "en_US_POSIX"))
-        folded = hanSpaces.stringByReplacingMatches(in: folded, range: NSRange(folded.startIndex..., in: folded), withTemplate: "")
+        return LocalMemorySignals.replacing(hanSpaces, in: folded, with: "").replacingOccurrences(of: "’", with: "'")
+    }
+
+    private static func terms(_ input: String, identifiers: Set<String>) -> Set<Term> {
+        var folded = input
         for (phrase, canonical) in recallAliases where folded.contains(phrase) {
             folded = folded.replacingOccurrences(of: phrase, with: canonical)
         }
-        folded = genericChinese.stringByReplacingMatches(in: folded, range: NSRange(folded.startIndex..., in: folded), withTemplate: " ")
         var output: Set<Term> = []
-        for match in splitIdentifier.matches(in: folded, range: NSRange(folded.startIndex..., in: folded)) {
-            guard let range = Range(match.range, in: folded) else { continue }
-            let part = folded[range]
-            guard !genericWords.contains(String(part.prefix(while: \.isLetter))) else { continue }
-            let identifier = String(part.filter { $0.isLetter || $0.isNumber })
-            if identifier.count >= 3 { output.insert(Term(text: identifier, weight: 7, han: false)) }
-        }
         var han: [Unicode.Scalar] = []
         var word = String.UnicodeScalarView()
         func finishHan() {
@@ -177,8 +220,9 @@ enum LocalMemoryMatching {
         func finishWord() {
             let token = String(word)
             word.removeAll(keepingCapacity: true)
-            let text = wordAliases[token] ?? token
-            guard text.count >= 3, !genericWords.contains(text),
+            let text = lexicalWord(token)
+            guard text.count >= 3, !genericWords.contains(text), !identifiers.contains(text),
+                  !identifiers.contains(where: { $0.prefix(while: \.isLetter) == text }),
                   text.unicodeScalars.contains(where: CharacterSet.letters.contains) else { return }
             let weight = text.unicodeScalars.contains(where: CharacterSet.decimalDigits.contains) ? 7
                 : min(5, text.count)
@@ -202,6 +246,15 @@ enum LocalMemoryMatching {
         return output
     }
 
+    private static func lexicalWord(_ token: String) -> String {
+        if let alias = wordAliases[token] { return alias }
+        if token.count > 4, token.hasSuffix("s"), !token.hasSuffix("ss"), !token.hasSuffix("us"), !token.hasSuffix("is"),
+           token.utf8.allSatisfy({ (97...122).contains($0) }) {
+            return String(token.dropLast())
+        }
+        return token
+    }
+
     private static func isHan(_ scalar: Unicode.Scalar) -> Bool {
         switch scalar.value {
         case 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xF900...0xFAFF, 0x20000...0x323AF: return true
@@ -213,18 +266,101 @@ enum LocalMemoryMatching {
         if let exact = items.first(where: { $0.id != id && $0.text == proposal }) {
             return Duplicate(record: exact, proposal: proposal, exact: true)
         }
-        guard let signature = variant(proposal) else { return nil }
-        return items.first { $0.id != id && variant($0.text) == signature }.map {
-            Duplicate(record: $0, proposal: proposal, exact: false)
+        guard proposal.rangeOfCharacter(from: codePunctuation) == nil else { return nil }
+        let proposed = NearPhrase(proposal)
+        var best: (record: LocalMemoryRecord, score: Double)?
+        for item in items where item.id != id && item.text.rangeOfCharacter(from: codePunctuation) == nil {
+            let saved = NearPhrase(item.text)
+            guard let score = proposed.similarity(to: saved),
+                  score > (best?.score ?? 0),
+                  proposed.signals.permitsComparison(saved.signals, text: proposal, against: item.text) else { continue }
+            best = (item, score)
+        }
+        return best.map { Duplicate(record: $0.record, proposal: proposal, exact: false) }
+    }
+
+    private struct NearPhrase {
+        let signals: LocalMemorySignals
+        let signature: String?
+        let chunks: [[String]]
+        let sequence: [String]
+        let pairs: Set<[String]>
+        let words: Set<String>
+
+        init(_ text: String) {
+            let folded = LocalMemoryMatching.foldedText(text)
+            let cleaned = LocalMemorySignals.replacing(genericChinese, in: folded, with: " ")
+            signals = LocalMemorySignals(folded, projectText: cleaned, isGenericWord: genericWords.contains)
+            signature = LocalMemoryMatching.variant(text)
+            let body = LocalMemorySignals.replacing(nearGlue, in: signals.focusText, with: " ")
+            var chunks: [[String]] = []
+            var pairs: Set<[String]> = []
+            var words: Set<String> = []
+            for fragment in LocalMemorySignals.fragments(nearSegments, in: body) {
+                if fragment.unicodeScalars.first.map(isHan) == true {
+                    let units = fragment.map(String.init)
+                    chunks.append(units)
+                    for index in units.indices.dropLast() { pairs.insert(Array(units[index...index + 1])) }
+                } else {
+                    let word = lexicalWord(fragment)
+                    guard word.count >= 3, !genericWords.contains(word), !nearStop.contains(word),
+                          !signals.identifiers.contains(fragment),
+                          word.unicodeScalars.contains(where: CharacterSet.letters.contains) else { continue }
+                    chunks.append([word])
+                    words.insert(word)
+                }
+            }
+            self.chunks = chunks
+            self.sequence = chunks.flatMap { $0 }
+            self.pairs = pairs
+            self.words = words
+        }
+
+        func similarity(to other: Self) -> Double? {
+            if let signature, signature == other.signature { return 1 }
+            // Moving words around a prohibition can change what it applies to.
+            guard !signals.negative, !other.signals.negative,
+                  !signals.reversingAction, !other.signals.reversingAction else { return nil }
+            guard sequence.count >= 3 && other.sequence.count >= 3, !substitutesShortSpan(other) else { return nil }
+            let sharedWords = words.intersection(other.words)
+            let sharedPairs = pairs.intersection(other.pairs)
+            guard sharedWords.count + sharedPairs.count >= 3 else { return nil }
+            let lhs = Double(covered(by: sharedPairs, words: sharedWords)) / Double(sequence.count)
+            let rhs = Double(other.covered(by: sharedPairs, words: sharedWords)) / Double(other.sequence.count)
+            let score = (lhs + rhs) / 2
+            guard min(lhs, rhs) >= 0.64, max(lhs, rhs) >= 0.78, score >= 0.76 else { return nil }
+            return score
+        }
+
+        private func covered(by pairs: Set<[String]>, words: Set<String>) -> Int {
+            chunks.reduce(0) { count, chunk in
+                if chunk.count == 1 { return count + (words.contains(chunk[0]) ? 1 : 0) }
+                var covered = Set<Int>()
+                for index in chunk.indices.dropLast() where pairs.contains(Array(chunk[index...index + 1])) {
+                    covered.insert(index)
+                    covered.insert(index + 1)
+                }
+                return count + covered.count
+            }
+        }
+
+        /// A compact substitution between otherwise unchanged words typically
+        /// changes an object or qualifier. Reordering intact phrases uses coverage.
+        private func substitutesShortSpan(_ other: Self) -> Bool {
+            let prefix = zip(sequence, other.sequence).prefix(while: { $0 == $1 }).count
+            let suffix = zip(sequence.dropFirst(prefix).reversed(), other.sequence.dropFirst(prefix).reversed())
+                .prefix(while: { $0 == $1 }).count
+            let left = sequence.dropFirst(prefix).dropLast(suffix)
+            let right = other.sequence.dropFirst(prefix).dropLast(suffix)
+            return prefix + suffix >= 3 && (1...3).contains(left.count) && (1...3).contains(right.count)
+                && Set(left).isDisjoint(with: right)
         }
     }
 
-    /// Compare only limited courtesy, leading verb and sentence-ending variants.
-    /// Keep the entire operand verbatim, including case, negation, numbers and order.
+    /// Very short phrases can still have a narrow cosmetic match.
     private static func variant(_ text: String) -> String? {
-        guard text.rangeOfCharacter(from: CharacterSet(charactersIn: "`[]{}<>=_*^&|/\\;\n\r")) == nil else { return nil }
         var phrase = text
-        if phrase.last == "。", phrase.dropLast().unicodeScalars.last.map(isHan) == true {
+        if phrase.last == "。" || phrase.last == "！" || phrase.last == "？" {
             phrase.removeLast()
         }
         let chineseVerbs = [("核实", "确认"), ("查证", "确认"), ("确认", "确认"), ("留存", "保留"), ("保留", "保留")]

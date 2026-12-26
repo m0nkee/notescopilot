@@ -47,8 +47,76 @@ struct SQLiteMemoryFixture {
         try await firstWrites(root)
         try await restoreBoundaries(root)
         try await migrationErrors(root)
+        matchingQuality()
         matching()
         print("SQLite memory: fresh install, row CRUD, integrity, locking, migration and interruption recovery passed")
+    }
+
+    private static func matchingQuality() {
+        let label = LocalMemoryRecord(text: "枫桥项目 MX17 v2.6 的发布联系人。")
+        let old = LocalMemoryRecord(text: "枫桥项目 MX17 v2.5 的验收回执须附序列号。")
+        let right = LocalMemoryRecord(text: "枫桥项目 MX17 v2.6 的验收回执须附序列号。")
+        let foreign = LocalMemoryRecord(text: "赤松项目 QK53 v2.6 的验收回执须附序列号。")
+        let snippets = LocalMemoryMatching.Library([label, old, foreign, right])
+        let selection = "枫桥项目 MX17 v2.6 验收回执怎么准备？"
+        precondition(snippets.suggest(selection: selection, intent: nil, skill: nil).map(\.id) == [right.id],
+                     "The current named project and the task phrase must outrank namesake and stale records")
+        precondition(snippets.suggest(selection: selection, intent: "验收回执怎么准备", skill: nil).map(\.id) == [right.id])
+        precondition(snippets.suggest(selection: selection, intent: "赤松项目的验收回执怎么准备", skill: nil).map(\.id) == [foreign.id])
+        precondition(snippets.suggest(selection: selection, intent: "QK53 验收回执怎么准备", skill: nil).map(\.id) == [foreign.id])
+        precondition(snippets.search("验收回执 v2.6 MX17").map(\.id).first == right.id)
+        precondition(snippets.search("验收回执 v2.6 MX17").allSatisfy { $0 != old && $0 != foreign })
+        precondition(snippets.search("v2.5") == [old], "Literal lookup may retrieve a previous version")
+
+        let operational = [
+            "Send the signed audit checklist to Iris in staging.",
+            "Never send the signed audit checklist to Iris in production.",
+            "Send the signed audit checklist to Iris in production."
+        ].map { LocalMemoryRecord(text: $0) }
+        let operations = LocalMemoryMatching.Library(operational)
+        precondition(operations.search("production audit checklist send").map(\.id) == [operational[2].id])
+        precondition(operations.search("Never send") == [operational[1]])
+        let broad = (1...5).map { LocalMemoryRecord(text: "Invoice for synthetic supplier \($0) - cash payment") }
+        precondition(LocalMemoryMatching.Library(broad).suggest(selection: "Inspect invoice printer drivers", intent: nil, skill: nil).isEmpty)
+        let boilerplate = (1...5).map { LocalMemoryRecord(text: "Status note and next steps for rack cabinet \($0).") }
+        precondition(LocalMemoryMatching.Library(boilerplate).suggest(
+            selection: "Please draft a concise status update and outline next steps.", intent: nil, skill: nil).isEmpty)
+        precondition(snippets.suggest(selection: "麻烦确认青塔项目未来的会议安排", intent: nil, skill: nil).isEmpty)
+
+        let paraphrases = [
+            ("设备交接清单发给值班室。", "请把设备交接清单整理好，再发给值班室。"),
+            ("月末把采购对账单和税务回执一并归档。", "采购对账单、税务回执，月末统一归档。"),
+            ("仓库盘点完成后，把差异明细交给财务复核。", "差异明细由财务复核，等仓库盘点完成再提交。"),
+            ("Please archive the signed audit receipts in the shared folder.", "In the shared folder, archive the signed audit receipts."),
+            ("Send the revised access matrix to Morgan for review.", "Please give Morgan the revised access matrix to review."),
+            ("Please include the 18 kg packaging weight in the manifest.", "In the manifest, include the packaging weight of 18 kg."),
+            ("班次交接时登记备用电池的序列号。", "备用电池序列号，请在班次交接时登记。"),
+            ("Before closing, log the missing pallet labels in the shift register.", "Log missing pallet labels in the shift register before closing.")
+        ]
+        for (saved, proposed) in paraphrases {
+            let match = LocalMemoryMatching.duplicate(of: proposed, in: [LocalMemoryRecord(text: saved)], excluding: nil)
+            precondition(match?.exact == false, "Expected a reviewable paraphrase: \(proposed)")
+        }
+        let differences = [
+            ("把修订后的运单交给苏蕾。", "把修订后的运单交给陈昊。"),
+            ("Send the signed audit checklist to Iris.", "Send the signed audit checklist to Vera."),
+            ("给记录回执标上版本 v2.01 并归档。", "给记录回执标上版本 v2.10 并归档。"),
+            ("按 18 kg 计入货物净重。", "按 18 g 计入货物净重。"),
+            ("把预算 $500 用于现场采样。", "把预算 €500 用于现场采样。"),
+            ("请在周一核对配送单。", "请在周五核对配送单。"),
+            ("请勿在生产环境停用访客通行。", "请在生产环境停用访客通行。"),
+            ("Never re-enable the overnight sync job.", "Never disable the overnight sync job."),
+            ("不要发送登记表，可以发送设备清单。", "可以发送登记表，不要发送设备清单。"),
+            ("Upload the inventory worksheet in staging.", "Upload the inventory worksheet in production."),
+            ("将排班记录于 2 月 5 日发送。", "将排班记录于 5 月 2 日发送。"),
+            ("在批次记录中用 10 kg 表示样品净重、20 kg 表示托盘净重。", "在批次记录中用 20 kg 表示样品净重、10 kg 表示托盘净重。"),
+            ("到货后将三十箱辅料调入周转库。", "到货后将三十五箱辅料调入周转库。"),
+            ("月末把采购对账单和验收单归档。", "月末把采购对账单和报损单归档。")
+        ]
+        for (saved, proposed) in differences {
+            precondition(LocalMemoryMatching.duplicate(of: proposed, in: [LocalMemoryRecord(text: saved)], excluding: nil) == nil,
+                         "A material difference passed comparison: \(proposed)")
+        }
     }
 
     private static func matching() {
@@ -92,9 +160,9 @@ struct SQLiteMemoryFixture {
             LocalMemoryMatching.duplicate(of: text, in: [saved], excluding: excluding)
         }
         precondition(duplicate(saved.text)?.exact == true && duplicate(saved.text, excluding: saved.id) == nil)
-        // A full stop after a Han character is optional. Currency and identifier spellings remain literal.
+        // Sentence punctuation can differ. Currency and identifier spellings remain literal.
         let withPeriod = near + "。"
-        precondition(duplicate(withPeriod)?.exact == false && duplicate(near) == nil)
+        precondition(duplicate(withPeriod)?.exact == false && duplicate(near)?.exact == false)
         for (operand, changed) in [("¥120", "¥1200"), ("¥120", "$120"), ("PRJ42", "prj42"), ("PRJ42", "PRJ43"),
                                    ("蓝鲸项目", "蓝雁项目"), ("运费", "不含运费")] {
             precondition(duplicate(withPeriod.replacingOccurrences(of: operand, with: changed)) == nil,
@@ -134,7 +202,11 @@ struct SQLiteMemoryFixture {
             LocalMemoryMatching.Library(full).suggest(selection: "PRJ42 " + String(repeating: "甲", count: 1_360),
                 intent: String(repeating: "跨仓盘点回执", count: 42), skill: String(repeating: "核对归档", count: 85)).count
         }
-        print("Memory matching · 100 snippets, 31 samples each · warm recall \(normal) · warm search \(search) · cold 160-character rows and long inputs \(long)")
+        let comparison = measure {
+            let alternative = "蓝鲸项目：核实 ＰＲＪ４２ 的交货凭证。" + String(repeating: "甲", count: 160 - project.text.count)
+            return LocalMemoryMatching.duplicate(of: alternative, in: full, excluding: nil) == nil ? 0 : 1
+        }
+        print("Memory matching · 100 snippets, 31 samples each · warm recall \(normal) · warm search \(search) · cold 160-character rows and long inputs \(long) · comparison \(comparison)")
     }
 
     private static func makeStore(_ directory: URL) -> LocalMemoryStore {

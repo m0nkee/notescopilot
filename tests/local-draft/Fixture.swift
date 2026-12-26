@@ -1042,10 +1042,11 @@ struct Fixture {
         let otherWindow = LocalMemoryStore(directory: directory, key: { try key.use($0) })
         let topic = "蓝鲸项目 PRJ42 的交货凭证须附箱单。"
         let saved = "请确认蓝鲸项目 PRJ42 的验收联系人。"
-        let proposed = "麻烦核实蓝鲸项目 PRJ42 的验收联系人"
+        let proposed = "验收联系人请核实，蓝鲸项目 PRJ42。"
         let separate = "星图订单的冷链运输费单列。"
+        let foreign = "琥珀项目 MH32 的冷链运输费单列。"
         var current = LocalMemorySnapshot.empty
-        for phrase in [topic, saved, separate, "请检查这个项目计划。"] {
+        for phrase in [topic, saved, separate, foreign, "请检查这个项目计划。"] {
             current = try await store.commit(.add(phrase), expected: current.revision)
         }
         let topicRecord = current.items.first { $0.text == topic }!
@@ -1086,7 +1087,13 @@ struct Fixture {
         try "success".write(to: work.appendingPathComponent("mode"), atomically: true, encoding: .utf8)
         let initialRequests = packets().count
         try await eventually("recall panel loaded") { session.suggestions.contains { $0.record == topicRecord } }
-        try check(session.suggestions.count == 2 && session.materials.memory == nil, "Selection recall marked a record")
+        try check(session.suggestions.map(\.id) == [topicRecord.id] && session.materials.memory == nil,
+                  "Selection recall was less specific than the task phrase or marked a record")
+        let prior = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+        UserDefaults.standard.setVolatileDomain([L10n.preferenceKey: "zh-Hans"], forName: UserDefaults.argumentDomain)
+        defer { UserDefaults.standard.setVolatileDomain(prior, forName: UserDefaults.argumentDomain) }
+        let narrow = NSSize(width: 330, height: 600)
+        try snapshot(tools, size: narrow, "10-local-memory-recall-zh", output)
         let initial = session.suggestions
         session.updateInstruction("冷链运输费如何列出？")
         try check(session.suggestions == initial && !session.didRecallIntent, "Typing invoked recall")
@@ -1095,13 +1102,10 @@ struct Fixture {
         session.chooseSkill(nil)
         session.suggestForIntent()
         try check(session.suggestions.contains { $0.record.text == separate && $0.source == .intent }, "Explicit intent recall failed")
+        try check(!session.suggestions.contains { $0.record.text == foreign }, "An explicitly different project entered recall")
         session.toggle(topicRecord.id)
         session.toggle(topicRecord.id)
-        let prior = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
-        UserDefaults.standard.setVolatileDomain([L10n.preferenceKey: "zh-Hans"], forName: UserDefaults.argumentDomain)
-        defer { UserDefaults.standard.setVolatileDomain(prior, forName: UserDefaults.argumentDomain) }
-        let narrow = NSSize(width: 330, height: 600)
-        try snapshot(tools, size: narrow, "10-local-memory-recall-zh", output)
+        try snapshot(tools, size: narrow, "12-local-memory-intent-zh", output)
         session.query = "交付凭证  ＰＲＪ - ４２"
         try check(session.visibleRecords.first == topicRecord && session.checked.isEmpty, "Manual search did not find a reformatted query")
         session.query = "search-private-fixture"
@@ -1151,14 +1155,14 @@ struct Fixture {
         try check(session.duplicate?.record.text == updatedElsewhere, "Review failed to show the updated saved wording")
         session.updateExistingSnippet()
         try await eventually("explicit update") { session.editor == nil && session.snapshot?.items.first?.text == proposed }
-        try check(session.snapshot?.items.first?.id == savedRecord.id && session.snapshot?.items.count == 4, "Update was not in place")
+        try check(session.snapshot?.items.first?.id == savedRecord.id && session.snapshot?.items.count == 5, "Update was not in place")
 
         session.beginEdit()
         session.updateEditorText(saved)
         session.saveEditor()
         try check(session.duplicate?.exact == false, "Variant wasn't offered Keep Both")
         session.keepBothSnippets()
-        try await eventually("kept both variants") { session.editor == nil && session.snapshot?.items.count == 5 }
+        try await eventually("kept both variants") { session.editor == nil && session.snapshot?.items.count == 6 }
         session.beginEdit(topicRecord)
         session.updateEditorText(saved)
         session.saveEditor()
