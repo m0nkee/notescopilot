@@ -556,9 +556,53 @@ enum UpdateInstaller {
         }
     }
 
-    static func acknowledgeStartup() {
-        guard let transaction = restartTransaction(), launchPID(transaction) == getpid() else { return }
-        try? Data("\(transaction.token):\(getpid())".utf8).write(to: transaction.receipt, options: .withoutOverwriting)
+    /// Keep the app unopened until the old helper has committed the swap. The
+    /// v2.20.0 helper can still roll back after a receipt is written.
+    @discardableResult
+    static func acknowledgeStartup(waitingUpTo timeout: TimeInterval = 15) -> Bool {
+        guard CommandLine.arguments.contains(receiptFlag) else {
+            return !hasPendingReplacement()
+        }
+        guard let transaction = restartTransaction(), launchPID(transaction) == getpid(),
+              (try? String(contentsOf: transaction.ready, encoding: .utf8)) == transaction.token else { return false }
+        do {
+            try Data("\(transaction.token):\(getpid())".utf8).write(to: transaction.receipt, options: .withoutOverwriting)
+        } catch {
+            logger.error("Could not write the update startup receipt.")
+            return false
+        }
+
+        // Both success and rollback remove the transaction directory. Only
+        // success leaves the replacement bundle at the installation path.
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        repeat {
+            var info = stat()
+            if lstat(transaction.folder.path, &info) != 0, errno == ENOENT {
+                return (try? Identity(transaction.installed)) == transaction.replacementIdentity
+            }
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.025))
+        } while ProcessInfo.processInfo.systemUptime < deadline
+        logger.error("The update helper did not finish the installation.")
+        return false
+    }
+
+    /// Opening the replacement manually while the helper is still running must
+    /// not bypass its rollback window. The restored old bundle can launch.
+    private static func hasPendingReplacement() -> Bool {
+        guard let installed = try? canonicalBundle(Bundle.main.bundleURL),
+              let identity = try? Identity(installed),
+              let folders = try? workspace.contentsOfDirectory(
+                at: installed.deletingLastPathComponent(), includingPropertiesForKeys: nil) else { return false }
+        return folders.contains { folder in
+            guard folder.lastPathComponent.hasPrefix(prefix), privateFolder(folder),
+                  let data = try? Data(contentsOf: folder.appendingPathComponent("transaction.json")),
+                  let transaction = try? JSONDecoder().decode(Transaction.self, from: data),
+                  transaction.folder.path == folder.path,
+                  transaction.folder.lastPathComponent == prefix + transaction.token,
+                  transaction.folderIdentity == (try? Identity(folder)),
+                  transaction.installed == installed else { return false }
+            return identity == transaction.replacementIdentity
+        }
     }
 
     static func consumeRestartError() -> String? {

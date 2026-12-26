@@ -16,14 +16,15 @@ OUT="$(mktemp -d "${TMPDIR:-/private/tmp}/notescopilot-update.XXXXXX")"
 # Resolve macOS's /var and /tmp aliases so same-path assertions use canonical paths.
 OUT="$(cd "$OUT" && pwd -P)"
 mkdir -p "$OUT/positive" "$OUT/recovery" "$OUT/unsupported" "$OUT/packages" "$OUT/src"
+mkdir -p "$OUT/receipt-failure"
 APPLICATIONS_FIXTURE=""
 cleanup() {
-  touch "$OUT/positive/stop" "$OUT/recovery/stop"
+  touch "$OUT/positive/stop" "$OUT/recovery/stop" "$OUT/receipt-failure/stop"
   if [ -n "$APPLICATIONS_FIXTURE" ]; then touch "$OUT/installed/stop"; fi
   # Let the test-owned background processes observe their stop files before
   # deleting their app bundles. No other process is signaled.
   local marker pid attempt
-  for marker in "$OUT"/{positive,recovery,installed}/started; do
+  for marker in "$OUT"/{positive,recovery,receipt-failure,installed}/started; do
     [ -s "$marker" ] || continue
     pid="$(awk '{ print $3 }' "$marker")"
     for ((attempt = 0; attempt < 20; attempt++)); do
@@ -200,6 +201,18 @@ check_restart "$RECOVERY" "$OUT/packages/rollback.dmg" 2.13.0
 grep -Eq '^refused-startup 2\.13\.1 [0-9]+ ' "$OUT/recovery/refused-startup"
 test "$(bundle_hash "$RECOVERY")" = "$OLD_EXECUTABLE_HASH"
 echo "PASS  Unacknowledged update rolled back and relaunched the original signed app"
+touch "$OUT/recovery/stop"
+
+RECEIPT_FAILURE="$OUT/receipt-failure/NotesCopilot.app"
+RECEIPT_NEW="$OUT/packages/receipt-failure/NotesCopilot.app"
+make_app "$RECEIPT_FAILURE" 2.13.0 "$NAMESPACE.receipt"
+make_app "$RECEIPT_NEW" 2.13.1 "$NAMESPACE.receipt"
+make_dmg "$RECEIPT_NEW" "$OUT/packages/receipt-failure.dmg"
+touch "$OUT/receipt-failure/block-receipt"
+check_restart "$RECEIPT_FAILURE" "$OUT/packages/receipt-failure.dmg" 2.13.0
+grep -Eq '^startup-denied 2\.13\.1 [0-9]+ ' "$OUT/receipt-failure/startup-denied"
+test "$(bundle_hash "$RECEIPT_FAILURE")" = "$OLD_EXECUTABLE_HASH"
+echo "PASS  Failed startup receipt prevents startup and rolls back to the original signed app"
 
 if [ "${NC_TEST_APPLICATIONS_INSTALL:-0}" = 1 ]; then
   printf 'Testing a unique top-level fixture under /Applications (uid=%s, mode=%s)\n' \

@@ -58,7 +58,22 @@ private final class FixtureDelegate: NSObject, NSApplicationDelegate {
             NSApp.terminate(nil)
             return
         }
-        UpdateInstaller.acknowledgeStartup()
+        if fixtureVersion == "2.13.1", FileManager.default.fileExists(atPath: location.sibling("block-receipt").path),
+           let flag = CommandLine.arguments.firstIndex(of: "--nc-update-started") {
+            let manifest = URL(fileURLWithPath: CommandLine.arguments[flag + 1])
+            do {
+                try FileManager.default.createDirectory(at: manifest.deletingLastPathComponent().appendingPathComponent("launched"),
+                                                        withIntermediateDirectories: false)
+            } catch {
+                NSApp.terminate(nil)
+                return
+            }
+        }
+        guard UpdateInstaller.acknowledgeStartup() else {
+            location.record("startup-denied")
+            NSApp.terminate(nil)
+            return
+        }
         location.record("started")
         let deadline = Date().addingTimeInterval(30)
         timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in

@@ -121,9 +121,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         recordStartupState("启动完成")
-        if startBackgroundServices {
-            UpdateInstaller.acknowledgeStartup()
-        }
         // Status-bar window geometry settles after the launch callback returns.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
             self?.recordStartupState("启动界面就绪")
@@ -721,6 +718,8 @@ if let result = UpdateInstaller.handleHelperInvocation() {
     exit(result)
 }
 let app = NSApplication.shared
+// No delegate, windows or Services can open the memory store before restart commits.
+guard UpdateInstaller.acknowledgeStartup() else { exit(1) }
 let delegate = MainActor.assumeIsolated { AppDelegate() }
 app.delegate = delegate
 app.setActivationPolicy(.accessory)
