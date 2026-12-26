@@ -257,7 +257,8 @@ struct SelectionToolsView: View {
         VStack(alignment: .leading, spacing: 10) {
             header
             if let session = model.localDraft {
-                LocalDraftWorkspaceView(session: session, close: model.completeLocalDraftClose)
+                LocalDraftWorkspaceView(session: session, close: model.completeLocalDraftClose,
+                                        canOpenModelSettings: model.canOpenLocalDraftModelSettings)
             } else if measuring {
                 contents(width: idealWidth - 24)
             } else {

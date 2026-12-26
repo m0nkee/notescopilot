@@ -99,7 +99,170 @@ struct Fixture {
         let mapping = Dictionary(uniqueKeysWithValues: zip(records.map { $0["id"]! }, current.items))
         try await contract(reference: reference, store: store, mapping: mapping, port: port, work: work)
         try await state(store: store, mapping: mapping, port: port, output: output, work: work)
+        try await browserRecovery(store: store, output: output)
+        try await serviceRecoveryAndRevision(store: store, independent: LocalMemoryStore(directory: directory, key: { try key.use($0) }))
         print("Native fixture passed T01–T10 synthetic coverage. Physical foreground and real inference are separate.")
+    }
+
+    private static func browserRecovery(store: LocalMemoryStore, output: URL) async throws {
+        for safari in [false, true] {
+            for ending in ["expiry", "application switch", "cancel", "disconnect"] {
+                let options = Options()
+                let late = LateReplies()
+                let id = UUID().uuidString
+                let events = NotificationCenter()
+                var model: SelectionAIPanel?
+                var sent: [String] = []
+                var finished = 0
+                var duration: Duration?
+                var advance: CheckedContinuation<Void, Never>?
+                let message = ChromeFieldDesktopMessage(type: "desktop-open", id: id, text: source,
+                                                       selected: true, workflow: .writing)
+                let harness = ChromeFieldDesktopSession.Harness(canOpen: { true }, ownsFocus: { true }, restore: { true },
+                    completion: nil, inspectPanel: { panel, _ in
+                        model = panel
+                        panel.presentOffscreen = { _ in }
+                        panel.makeLocalDraftForTests = { text in
+                            LocalDraftSession(original: text, store: store, skills: { options.skills },
+                                              targets: { options.targets }, generate: late.generate)
+                        }
+                    }, applicationEvents: events, waitForExpiry: { interval in
+                        duration = interval
+                        await withCheckedContinuation { advance = $0 }
+                    })
+                let session = ChromeFieldDesktopSession(message, chrome: nil, harness: harness, safari: safari,
+                    ownsLease: { true }, transmit: { sent.append($0.type); return true }, didFinish: { finished += 1 })
+                session.begin()
+                session.receive(.init(type: "desktop-handoff", id: id))
+                guard let model else { throw Failure("Browser handoff did not create a panel") }
+                try check(model.isChromeSession && model.isSafariFieldSession == safari &&
+                          model.canOpenLocalDraftModelSettings == safari && model.original == source,
+                          "Real browser handoff lost source or settings routing")
+                model.openLocalDraft()
+                guard let workspace = model.localDraft else { throw Failure("Browser skill entry did not open") }
+                try await eventually("configured 90-second browser deadline") { advance != nil }
+                try check(duration == .seconds(90), "Browser desktop deadline changed")
+                workspace.chooseSkill(.replyV1)
+                workspace.chooseTarget(options.a.id)
+                workspace.confirmOffline(true)
+                workspace.requestDraft()
+                try await eventually("first browser draft submitted") { late.jobs.count == 1 }
+                late.reply(0, .success("First browser result"))
+                try await eventually("first browser draft rendered") { workspace.isReviewing }
+                workspace.editDraft("Edited \(safari ? "Safari" : "Chrome") draft · \(ending)")
+                let expected = workspace.draft
+                workspace.changeReview(false)
+                workspace.requestDraft()
+                workspace.acceptConfirmation(close: {})
+                try await eventually("browser replacement pending") { late.jobs.count == 2 }
+                switch ending {
+                case "expiry": advance?.resume(); advance = nil
+                case "application switch":
+                    let application = NSWorkspace.shared.frontmostApplication
+                    let info: [AnyHashable: Any] = application.map { [NSWorkspace.applicationUserInfoKey: $0] } ?? [:]
+                    events.post(name: NSWorkspace.didActivateApplicationNotification, object: nil, userInfo: info)
+                case "disconnect": session.readChannel { nil }
+                default: session.receive(.init(type: "desktop-cancel", id: id))
+                }
+                try await eventually("browser desktop session finished") { finished == 1 }
+                advance?.resume()
+                advance = nil
+                guard let retained = LocalDraftRecovery.shared.lastWindowForTests else { throw Failure("Missing native recovery window") }
+                defer { retained.discard() }
+                try check(retained.text == expected && sent == ["desktop-offer", "desktop-closed"],
+                          "Browser end did not retain exact edited text without sending it to the browser")
+                try check(!model.isChromeSession && !model.canWrite && !model.canInsert && !model.canAppendInChrome &&
+                          model.localDraft == nil && model.original.isEmpty && workspace.reviewPlan == nil && !workspace.running,
+                          "Expired browser session retained a write target or draft inputs")
+                late.reply(1, .success("Late browser model result"))
+                session.receive(.init(type: "desktop-handoff", id: id))
+                try await Task.sleep(for: .milliseconds(20))
+                try check(retained.text == expected && workspace.draft == nil && finished == 1 && sent.count == 2,
+                          "Late browser inputs revived a finished lease")
+                let board = NSPasteboard.withUniqueName()
+                defer { board.releaseGlobally() }
+                retained.copy(to: board)
+                try check(board.string(forType: .string) == expected, "Recovery did not copy the edited draft")
+                if let window = retained.window {
+                    try check(!retained.windowShouldClose(window) && retained.confirmingDiscard,
+                              "Closing recovery silently discarded the edit")
+                    if safari && ending == "expiry", let view = window.contentView {
+                        try snapshot(view, "07-retained-draft", output)
+                    }
+                }
+                let reopened = SelectionAIPanel()
+                reopened.presentOffscreen = { _ in }
+                reopened.makeLocalDraftForTests = { LocalDraftSession(original: $0, store: store) }
+                reopened.openChromeField("New field", selected: true, safari: safari, canUseSource: { true },
+                                         submit: { _, _, _ in false }, cancel: {})
+                reopened.openLocalDraft()
+                try check(reopened.localDraft?.original == "New field" && reopened.localDraft?.draft == nil &&
+                          reopened.localDraft?.checked.isEmpty == true, "Reopened browser draft inherited prior inputs")
+                reopened.hide()
+            }
+        }
+        print("Browser lifecycle: Chrome and Safari handoff, 90-second deadline, app switch, cancel, EOF disconnect, copy, explicit discard and clean reopen")
+    }
+
+    private static func serviceRecoveryAndRevision(store: LocalMemoryStore, independent: LocalMemoryStore) async throws {
+        let options = Options()
+        let late = LateReplies()
+        let panel = SelectionAIPanel()
+        panel.presentOffscreen = { _ in }
+        var retained: [String] = []
+        panel.keepLocalDraftForTests = { text, _ in retained.append(text) }
+        panel.makeLocalDraftForTests = { text in
+            LocalDraftSession(original: text, store: store, skills: { options.skills }, targets: { options.targets }, generate: late.generate)
+        }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.setString(source, forType: .string)
+        panel.openSelectionWritingTools(board, userData: nil, error: nil)
+        try check(panel.isServiceSession && !panel.isChromeSession && panel.original == source,
+                  "macOS Services selection did not open the ordinary service entry")
+        panel.openLocalDraft()
+        guard let workspace = panel.localDraft else { throw Failure("Services skill entry did not open") }
+        try await eventually("service memory") { workspace.snapshot?.items.isEmpty == false }
+        let record = workspace.snapshot!.items[0]
+        workspace.toggle(record.id)
+        let first = try await independent.snapshot()
+        _ = try await independent.commit(.edit(record.id, "Fresh independent update"), expected: first.revision)
+        panel.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification))
+        try await eventually("native panel focus refresh") { workspace.checked.isEmpty }
+        try check(workspace.snapshot?.items[0].text == "Fresh independent update", "Native focus retained old material")
+        workspace.chooseSkill(.replyV1)
+        workspace.chooseTarget(options.a.id)
+        workspace.confirmOffline(true)
+        workspace.requestDraft()
+        try await eventually("service draft requested") { late.jobs.count == 1 }
+        late.reply(0, .success("Service result"))
+        try await eventually("service review") { workspace.isReviewing }
+        workspace.editDraft("Retained Service draft")
+        workspace.changeReview(false)
+        workspace.requestDraft()
+        workspace.acceptConfirmation(close: {})
+        try await eventually("service replacement requested") { late.jobs.count == 2 }
+        DistributedNotificationCenter.default().postNotificationName(LocalDraftSession.featureDisabled,
+            object: nil, userInfo: nil, deliverImmediately: true)
+        try await eventually("Settings toggle stopped service draft") { panel.localDraft == nil }
+        late.reply(1, .success("Late Services response"))
+        try check(retained == ["Retained Service draft"] && workspace.draft == nil && !workspace.running,
+                  "Feature toggle discarded edited draft or kept working inputs")
+        let manager = LocalDraftSession(store: store)
+        try await eventually("load memory manager") { manager.snapshot != nil }
+        manager.requestClearMemory()
+        let original = try await independent.snapshot()
+        _ = try await independent.commit(.edit(original.items[0].id, "Same count, changed revision"), expected: original.revision)
+        manager.acceptConfirmation(close: {})
+        try await eventually("reject stale cross-store clear") { manager.memoryError != nil && !manager.memoryBusy }
+        let preserved = try await independent.snapshot()
+        try check(preserved.items.count == original.items.count && preserved.items[0].text == "Same count, changed revision",
+                  "Outdated clear erased the independent revision")
+        manager.requestClearMemory()
+        manager.acceptConfirmation(close: {})
+        try await eventually("fresh clear confirmed") { manager.snapshot?.items.isEmpty == true }
+        print("System Services handler and settings hide: retain edited draft, cancel replacement and refresh changed selection on focus")
+        print("Memory management: stale full-library confirmation rejected with unchanged count; fresh confirmation succeeds")
     }
 
     private static func storage(store: LocalMemoryStore, key: FixtureKey, directory: URL, work: URL) async throws {
@@ -450,6 +613,10 @@ struct Fixture {
         view.frame = frame
         window.contentView = view
         defer { window.close() }
+        try snapshot(view, name, output)
+    }
+
+    private static func snapshot(_ view: NSView, _ name: String, _ output: URL) throws {
         RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.08))
         view.layoutSubtreeIfNeeded()
         guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { throw Failure("No bitmap") }
