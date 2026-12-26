@@ -694,6 +694,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     private func prepareLauncher(at anchor: TextSelectionAnchor, onNewDrag: @escaping () -> Void = {}) {
+        preserveEditedLocalDraft()
         resetSession()
         self.anchor = anchor
         placement = Self.screenRect(for: anchor.bounds)
