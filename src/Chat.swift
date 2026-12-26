@@ -264,6 +264,18 @@ enum AIService {
                                      configuration: test)
     }
 
+    // Model URLs can contain credentials, query secrets or private path segments.
+    // Keep the public API route visible and mask configurable path components.
+    static func connectionTestDestination(_ configuration: AIRequestConfiguration) -> String? {
+        guard let url = try? connectionTestRequest(configuration).url,
+              let scheme = url.scheme, let host = url.host else { return nil }
+        let publicComponents: Set<String> = ["api", "v1", "v2", "openai", "compatible-mode", "chat", "completions"]
+        let path = url.path.split(separator: "/").map { part in
+            publicComponents.contains(String(part)) ? String(part) : "…"
+        }.joined(separator: "/")
+        return scheme + "://" + host + (url.port.map { ":\($0)" } ?? "") + "/" + path
+    }
+
     static func testConnection(_ configuration: AIRequestConfiguration) async throws {
         var request = try connectionTestRequest(configuration)
         request.timeoutInterval = 15
@@ -843,10 +855,10 @@ final class ChatEngine: ObservableObject {
         return true
     }
 
-    var recoveryMaterials: (prompt: String, context: String, imageCount: Int)? {
+    var recoveryMaterials: (prompt: String, context: String, imageCount: Int, historyCount: Int)? {
         guard let previous = lastRequest else { return nil }
         return (previous.prompt, previous.context.trimmingCharacters(in: .whitespacesAndNewlines),
-                retainedImages(from: previous).count)
+                retainedImages(from: previous).count, previous.isolatedNotesCommand ? 0 : outgoingHistoryCount)
     }
 
     private func retainedImages(from previous: LastRequest) -> [ImageAttachment] {
@@ -877,7 +889,8 @@ final class ChatEngine: ObservableObject {
         let retryImages = retainedImages(from: previous)
         autoInsertNext = previous.review
         start(prompt: previous.prompt, writebackTarget: previous.target,
-              resultTarget: previous.resultTarget, continuationPrefix: prefix, attachedImages: retryImages)
+              resultTarget: previous.resultTarget, continuationPrefix: prefix,
+              attachedImages: retryImages, updateTaskField: false)
     }
 
     /// 组装 messages（独立出来便于测试）：system + 历史 + 多模态 user
@@ -917,11 +930,12 @@ final class ChatEngine: ObservableObject {
 
     private func start(prompt raw: String, writebackTarget: NotesBridge.SelectionSnapshot?,
                        resultTarget: InstructionInsertionTarget?, continuationPrefix: String,
-                       attachedImages: [ImageAttachment]? = nil, notesCommandContext: String? = nil) {
+                       attachedImages: [ImageAttachment]? = nil, notesCommandContext: String? = nil,
+                       updateTaskField: Bool = true) {
         let prompt = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return }
         let isNotesCommand = notesCommandContext != nil
-        if !isNotesCommand { submittedPrompt = prompt }
+        if !isNotesCommand && updateTaskField { submittedPrompt = prompt }
         let reviewOnCompletion = isNotesCommand || autoInsertNext
         stop()
         outputWriteTarget = nil

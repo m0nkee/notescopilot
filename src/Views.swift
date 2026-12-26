@@ -776,7 +776,7 @@ struct PanelView: View {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(verbatim: recovery.prompt).textSelection(.enabled)
                             Text(L10n.format("Context: %lld characters · Images: %lld · History: %lld messages",
-                                             Int64(recovery.context.count), Int64(recovery.imageCount), Int64(engine.outgoingHistoryCount)))
+                                             Int64(recovery.context.count), Int64(recovery.imageCount), Int64(recovery.historyCount)))
                             if !recovery.context.isEmpty { Text(verbatim: recovery.context).lineLimit(3).textSelection(.enabled) }
                             if engine.canContinue {
                                 Text(L10n.text("Continue Generating also sends the partial answer."))
@@ -983,6 +983,7 @@ struct SettingsView: View {
     @State private var notesTemplates: [TemplateNote] = TemplateStore.notesTemplates
     @State private var notesTemplatesLoading = false
     @State private var notesTemplatesReady = false
+    @State private var notesTemplatesPermissionDenied = false
     @State private var notesTemplatesError: String?
     @State private var rules: [KeywordRule] = KeywordStore.rules
     @State private var kwEnabled = UserDefaults.standard.bool(forKey: "nc.kw.enabled")
@@ -1856,7 +1857,7 @@ struct SettingsView: View {
                 } else if let error = notesTemplatesError {
                     Text(error).font(.caption).foregroundColor(.orange)
                 } else if !notesTemplatesReady {
-                    Text(L10n.text("Grant Full Disk Access to read Notes templates, then click Reload."))
+                    Text(L10n.text("Notes templates have not been scanned yet. Choose Reload to check."))
                         .font(.caption).foregroundColor(.secondary)
                 } else if notesTemplates.isEmpty {
                     Text(L10n.text("Create a Templates folder in Notes and move your notes there. Only fully readable notes with content appear here."))
@@ -1879,7 +1880,7 @@ struct SettingsView: View {
                 HStack {
                     Button(L10n.text("Reload")) { (NSApp.delegate as? AppDelegate)?.refreshNotesTemplates() }
                         .disabled(notesTemplatesLoading)
-                    if !notesTemplatesReady || notesTemplatesError != nil {
+                    if notesTemplatesPermissionDenied {
                         Button(L10n.text("Open Full Disk Access Settings")) { openPrivacy("Privacy_AllFiles") }
                     }
                 }.controlSize(.small)
@@ -2191,7 +2192,7 @@ struct SettingsView: View {
                 Toggle(L10n.text("Show the command menu when you type / in a note"), isOn: $slashGlobal)
                     .toggleStyle(.switch)
                 if slashGlobal {
-                    Text(L10n.text("Type / to choose a command, or type an alias such as /polish, /summarize, or /translate followed by a space. AI results open for review. Notes slash commands require Accessibility and Notes Automation access."))
+                    Text(L10n.text("Type / to browse commands. Accessibility reads the cursor and Notes Automation verifies the note before running one. Type an unambiguous alias such as /summarize followed by a space to send that command and its source text."))
                         .font(.caption).foregroundColor(.secondary)
                     Text(L10n.text("Filter by command name or alias. With Accessibility access, use ↑↓ to select, Return to run an available command, and Esc to close."))
                         .font(.caption2).foregroundColor(.secondary)
@@ -2459,11 +2460,24 @@ struct SettingsView: View {
             : lastSavedProfiles?.contains(profile) == true ? L10n.text("Saved · Unverified")
             : L10n.text("Unverified")
         return VStack(alignment: .leading, spacing: 5) {
-            HStack {
-                Text(status).font(.caption.bold())
-                Spacer()
-                Button(L10n.text("Test Connection")) { testModel(profile) }
-                    .disabled(testingProfileID != nil || issue != nil)
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    Text(status).font(.caption.bold())
+                    Spacer(minLength: 6)
+                    connectionTestButton(profile, issue: issue)
+                }.fixedSize(horizontal: true, vertical: false)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(status).font(.caption.bold())
+                    connectionTestButton(profile, issue: issue)
+                }
+            }
+            if let config = try? AIRequestConfiguration.configured(for: profile),
+               let location = AIService.connectionTestDestination(config) {
+                Text(L10n.format("Destination: %@", location)).font(.caption).textSelection(.enabled)
+                Text(L10n.format("Model: %@", config.model)).font(.caption).textSelection(.enabled)
+                Text(L10n.text(config.apiKey.isEmpty ? "This request has no API key."
+                              : "The API key is sent in the Authorization header."))
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Text(L10n.format("Test message: “%@”", AIService.connectionTestMessage))
                 .font(.caption).foregroundStyle(.secondary)
@@ -2471,6 +2485,11 @@ struct SettingsView: View {
                 Text(hint).font(.caption).foregroundStyle(.secondary)
             }
         }
+    }
+
+    private func connectionTestButton(_ profile: ModelProfile, issue: String?) -> some View {
+        Button(L10n.text("Test Connection")) { testModel(profile) }
+            .disabled(testingProfileID != nil || issue != nil)
     }
 
     private func cancelConnectionTest() {
@@ -2517,6 +2536,7 @@ struct SettingsView: View {
         let delegate = NSApp.delegate as? AppDelegate
         notesTemplatesLoading = delegate?.notesStoreLoading == true || delegate?.notesTemplatesLoading == true
         notesTemplatesReady = delegate?.notesStore != nil
+        notesTemplatesPermissionDenied = delegate?.notesTemplatesPermissionDenied == true
         notesTemplatesError = delegate?.notesStoreError
     }
 

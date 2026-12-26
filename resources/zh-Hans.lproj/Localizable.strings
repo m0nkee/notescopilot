@@ -942,3 +942,13 @@
 "Notes slash command · instruction and %lld source characters" = "备忘录斜杠命令 · 指令及 %lld 字原稿";
 "This name is reserved by a slash command. Choose a different name." = "此名称已由斜杠命令保留，请改用其他名称。";
 "Name reserved. Choose this template explicitly in /templates." = "名称已保留。请从 /templates 中明确选择此模板。";
+"Explain reference changed. Review the available materials and choose Explain again." = "解释参考已变化。请核对当前可用材料，再选择「解释」。";
+"Notes templates have not been scanned yet. Choose Reload to check." = "尚未读取备忘录模板。可点击「重新读取」检查。";
+"Type / to browse commands. Accessibility reads the cursor and Notes Automation verifies the note before running one. Type an unambiguous alias such as /summarize followed by a space to send that command and its source text." = "键入 / 可查看命令。辅助功能用于读取光标位置，执行命令前由备忘录自动化核对当前笔记。键入无冲突的别名（如 /summarize）并按空格可发送该命令和原稿。";
+"Allow Notes Automation to verify the note before running a command." = "执行命令前，需要允许备忘录自动化核对当前笔记。";
+"Notes Automation is required to run a command." = "执行命令需要备忘录自动化。";
+"Destination: %@" = "发送地址：%@";
+"Model: %@" = "模型：%@";
+"This request has no API key." = "此请求不带 API 密钥。";
+"The API key is sent in the Authorization header." = "请求通过 Authorization 标头发送 API 密钥。";
+"Click the Chrome extension to allow this page. In a text field on that page, press Control–Shift–E, then Control–Shift–U to open Writing Tools." = "先点击 Chrome 扩展以授权当前页面。然后在该页文本框按 Control–Shift–E，再按 Control–Shift–U 打开写作工具。";

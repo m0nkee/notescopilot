@@ -1435,8 +1435,14 @@ final class AXSlashWatcher {
 
         // 通道 1：斜杠命令（含用户模板命令）
         // 唯一识别通道；与菜单点击通过 NotesCommandExecution 仲裁写入。
-        if slashGlobal, let hit = Self.matchAXSlashTail(tail),
-           let target = NotesBridge.shared.readTextSnapshot() {
+        if slashGlobal, let hit = Self.matchAXSlashTail(tail) {
+            #if NC_APP
+            if let delegate = NSApp.delegate as? AppDelegate, delegate.isCheckingNotesTemplateCommands {
+                delegate.ensureNotesTemplatesLoaded()
+                return
+            }
+            #endif
+            guard let target = NotesBridge.shared.readTextSnapshot() else { return }
             cooldown = true
             pollDiagAt = nil
             NCLog.log("AX 通道命中斜杠：\(String(tail.suffix(24))) → \(hit.cmd.name)")

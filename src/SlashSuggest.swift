@@ -92,7 +92,7 @@ final class SlashSuggestPanel: NSObject, NSWindowDelegate {
         dismissedQuery = nil
         if let until = suppressUntil, Date() < until { return }
         suppressUntil = nil
-        guard let target = NotesBridge.shared.readTextSnapshot() else { hide(); return }
+        let target = NotesBridge.shared.canIdentifyNoteWithoutPrompt ? NotesBridge.shared.readTextSnapshot() : nil
         let queryChanged = query != newQuery
         let sameItems = itemsEqual(newItems)
         let locale = L10n.shared.locale
@@ -173,8 +173,14 @@ final class SlashSuggestPanel: NSObject, NSWindowDelegate {
 
     /// 点选/回车执行捕获的命令，是否清理由统一执行入口决定。
     private func perform(_ cmd: SlashCommand) {
-        guard NotesBridge.isFrontmostNotes(), Self.slashEnabled,
-              let target, NotesBridge.shared.isCurrent(target) else { hide(); return }
+        guard NotesBridge.isFrontmostNotes(), Self.slashEnabled else { hide(); return }
+        guard let target else {
+            if let bounds = NotesBridge.shared.cursorScreenRect() {
+                showFailure(L10n.text("Allow Notes Automation to verify the note before running a command."), at: bounds)
+            }
+            return
+        }
+        guard NotesBridge.shared.isCurrent(target) else { hide(); return }
         let deleteCount = query.count
         hide()
         suppressUntil = Date().addingTimeInterval(1.5)
@@ -340,8 +346,12 @@ final class SlashSuggestPanel: NSObject, NSWindowDelegate {
     }
 
     private func refreshKeyboardHint() {
+        if target == nil {
+            keyboardHint?.stringValue = L10n.text("Notes Automation is required to run a command.")
+            return
+        }
         keyboardHint?.stringValue = KeywordListener.shared.isRunning
-            ? (SlashQuery.isCategory(query) && selectedRow == nil
+            ? (selectedRow == nil
                 ? L10n.text("↑↓ Select first  ⏎ Run  Esc Close  Click to run")
                 : L10n.text("↑↓ Select  ⏎ Run  Esc Close  Click to run"))
             : L10n.text("Click a command · Check Accessibility access")

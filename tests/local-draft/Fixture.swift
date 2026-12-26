@@ -99,6 +99,7 @@ struct Fixture {
         let mapping = Dictionary(uniqueKeysWithValues: zip(records.map { $0["id"]! }, current.items))
         try await contract(reference: reference, store: store, mapping: mapping, port: port, work: work)
         try await state(store: store, mapping: mapping, port: port, output: output, work: work)
+        try await mergedWritingBoundaries(port: port, output: output, work: work)
         print("Native fixture passed T01–T10 synthetic coverage. Physical foreground and real inference are separate.")
     }
 
@@ -437,6 +438,217 @@ struct Fixture {
         try await eventually("ordinary fixture") { ordinary != nil }
         try check(ordinary?.0 == "Ordinary writing fixture" && ordinary?.1 == source && ordinary?.2 == 0,
                   "T01 normal writing path inherited local materials or history")
+    }
+
+    /// One native process, one profile store and the same loopback capture for both request routes.
+    private static func mergedWritingBoundaries(port: UInt16, output: URL, work: URL) async throws {
+        let mode = work.appendingPathComponent("mode")
+        try "success".write(to: mode, atomically: true, encoding: .utf8)
+        let capture = work.appendingPathComponent("capture.jsonl")
+        func bodies() throws -> [[String: Any]] {
+            try String(contentsOf: capture, encoding: .utf8).split(separator: "\n").map { line in
+                let entry = try JSONSerialization.jsonObject(with: Data(line.utf8)) as! [String: Any]
+                return try JSONSerialization.jsonObject(with: Data((entry["body"] as! String).utf8)) as! [String: Any]
+            }
+        }
+        let config = UserDefaults(suiteName: "local.notescopilot.fusion." + UUID().uuidString)!
+        let oldConfig = Config.defaults, oldProfiles = ProfileStore.defaults, oldChat = ChatSessionStore.defaults
+        Config.defaults = config
+        ProfileStore.defaults = config
+        ChatSessionStore.defaults = config
+        defer {
+            Config.defaults = oldConfig
+            ProfileStore.defaults = oldProfiles
+            ChatSessionStore.defaults = oldChat
+        }
+        let remote = ModelProfile(name: "Legacy remote fixture", baseURL: "https://legacy.invalid/v1",
+                                  apiKey: "fixture-key", model: "legacy-remote")
+        func configure(_ profiles: [ModelProfile]) throws {
+            config.setVolatileDomain([
+                "nc.profiles": try JSONEncoder().encode(profiles),
+                "nc.activeProfileID": profiles[0].id.uuidString,
+                "nc.continuous": true
+            ], forName: UserDefaults.argumentDomain)
+        }
+        try configure([remote])
+        let key = FixtureKey()
+        let directory = work.appendingPathComponent("BoundaryMemory")
+        let store = LocalMemoryStore(directory: directory, key: { try key.use($0) })
+        let keyBoard = NSPasteboard.withUniqueName()
+        defer { keyBoard.releaseGlobally() }
+        keyBoard.setString("clipboard-fusion-marker", forType: .string)
+        let baseline = try bodies().count
+        let legacy = LocalDraftSession(original: "legacy fixture selection", store: store)
+        try await eventually("legacy settings") { legacy.snapshot != nil }
+        legacy.requestDraft()
+        let afterLegacy = try bodies().count
+        try check(legacy.targets.isEmpty && !legacy.running && legacy.snapshot?.items.isEmpty == true &&
+                  key.accesses.isEmpty && !FileManager.default.fileExists(atPath: directory.path) &&
+                  afterLegacy == baseline, "Legacy remote-only config must not migrate, create a key, or submit")
+        legacy.dispose()
+
+        let ordinary = ModelProfile(name: "Ordinary model fixture", baseURL: "http://127.0.0.1:\(port)/v1",
+                                    apiKey: "", model: "ordinary-fusion")
+        let local = ModelProfile(name: "Local fixture", baseURL: "http://localhost:11434/v1", model: "local-fusion")
+        try configure([ordinary, local])
+        let selectedMarker = "memory-selected-fusion-marker"
+        let unselectedMarker = "memory-unselected-fusion-marker"
+        let first = try await store.commit(.add(selectedMarker), expected: nil)
+        let records = try await store.commit(.add(unselectedMarker), expected: first.revision)
+
+        let request = SelectionAIRequest()
+        let tools = SelectionAIPanel(request: request, defaults: config)
+        let late = LateReplies()
+        var nextLocalReplyShouldWait = false
+        tools.makeLocalDraftForTests = { selection in
+            LocalDraftSession(original: selection, store: store, generate: { plan in
+                if nextLocalReplyShouldWait { return try await late.generate(plan) }
+                return try await LocalDraftClient.generate(plan, fixturePort: port)
+            })
+        }
+        var window: SelectionKeyPanel?
+        tools.presentOffscreen = { window = $0; $0.contentView?.layoutSubtreeIfNeeded() }
+        let source = "source-fusion-marker"
+        tools.openChromeField(source, selected: true, canUseSource: { true },
+                              submit: { _, _, _ in false }, cancel: {})
+        defer { tools.hide(); window?.close() }
+        tools.openLocalDraft()
+        guard let draft = tools.localDraft else { throw Failure("Plus did not open local workspace") }
+        try await eventually("local snippets") { draft.snapshot?.items.count == 2 }
+        try check(draft.checked.isEmpty && draft.target == nil && draft.targets.map(\.id) == [local.id],
+                  "Plus defaults to no memory and offers only the supported local profile")
+        draft.chooseTarget(local.id)
+        draft.confirmOffline(true)
+        draft.updateInstruction("Local fixture instruction")
+        draft.toggle(records.items.first { $0.text == selectedMarker }!.id)
+        draft.requestDraft()
+        try await eventually("local wire response") { draft.isReviewing }
+        let localBody = (try bodies()).last!
+        let localMessages = localBody["messages"] as? [[String: String]]
+        let localUser = try JSONSerialization.jsonObject(with: Data(localMessages!.last!["content"]!.utf8)) as! [String: Any]
+        try check(localBody["model"] as? String == local.model &&
+                  localUser["memory"] as? [String] == [selectedMarker] &&
+                  localUser["selection"] as? String == source, "Local wire contains exactly the checked snippet and selected source")
+        draft.copy(draft.draft!, message: "copied", to: keyBoard)
+        try check(keyBoard.string(forType: .string) == draft.draft, "Local copy returns the local draft")
+        keyBoard.setString("clipboard-fusion-marker", forType: .string)
+        tools.closeLocalDraft()
+        try check(tools.localDraft == nil && draft.original == nil && draft.checked.isEmpty &&
+                  draft.reviewPlan == nil && tools.returnedFromLocalDraft, "Closing local drafting discards its materials and returns focus to Plus")
+        try check(tools.performToolKey("i") && window?.instructionField?.currentEditor() === window?.firstResponder,
+                  "I still focuses the ordinary instruction after returning from Plus")
+        tools.customInstruction = "ordinary I fixture"
+        tools.runCustom()
+        await request.task?.value
+        let ordinaryText = "hand-edited ordinary fusion draft"
+        tools.selectReviewMode(.edit)
+        tools.updateResult(ordinaryText)
+        tools.chooseAnotherTool()
+        tools.customInstruction = "unsent B fixture"
+        nextLocalReplyShouldWait = true
+        tools.openLocalDraft()
+        let waiting = tools.localDraft!
+        try await eventually("second local workspace") { waiting.snapshot?.items.count == 2 }
+        waiting.chooseTarget(local.id)
+        waiting.confirmOffline(true)
+        waiting.updateInstruction("local response held")
+        waiting.requestDraft()
+        try await eventually("pending local reply") { late.jobs.count == 1 }
+        waiting.stop()
+        tools.closeLocalDraft()
+        try check(tools.phase == .review && tools.reviewMode == .edit && tools.result == ordinaryText,
+                  "Stopping Plus returns to the same edited ordinary review")
+        tools.updateResult("new ordinary edit")
+        late.reply(0, .success("obsolete local reply"))
+        try await Task.sleep(for: .milliseconds(25))
+        tools.copy(original: false, to: keyBoard)
+        try check(keyBoard.string(forType: .string) == "new ordinary edit" && tools.localDraft == nil,
+                  "Late local reply never replaces the ordinary edit or its copy object")
+        tools.chooseAnotherTool()
+        try check(tools.customInstruction == "unsent B fixture", "B keeps the unsubmitted instruction through Plus and back")
+        keyBoard.setString("clipboard-fusion-marker", forType: .string)
+
+        let reference = ExplainReference(application: "Fixture Notes", title: "reference-fusion-marker")
+        var liveReference = reference
+        tools.installExplainCaptureForTests(ExplainCapture(bundleID: "fixture.reference", original: reference, read: { liveReference }))
+        tools.setExplainOption(\.source, true)
+        tools.setExplainOption(\.title, true)
+        let explain = selectionQuickActions.first { $0.shortcut == "e" }!
+        tools.run(explain)
+        await request.task?.value
+        try check(tools.explainSent == reference, "Explain displays exactly its sent reference fields")
+
+        let chat = ChatEngine()
+        chat.continuous = true
+        chat.setContext("main-panel-fusion-context", source: "手动输入")
+        chat.run(prompt: "main panel fixture task")
+        try await eventually("main panel fixture") { !chat.busy }
+        let requests = Array(try bodies().dropFirst(baseline))
+        try check(requests.count == 4, "Only the four deliberate network requests were sent")
+        let wire = try requests.map { try JSONSerialization.data(withJSONObject: $0) }
+            .map { String(decoding: $0, as: UTF8.self) }
+        try check(wire[1].contains("ordinary I fixture") && !wire[1].contains("reference-fusion-marker") &&
+                  wire[2].contains("reference-fusion-marker") && !wire[3].contains("reference-fusion-marker") &&
+                  wire[3].contains("main-panel-fusion-context"), "I, Explain and main panel match their separate scopes")
+        try check(wire.dropFirst().allSatisfy { !$0.contains(selectedMarker) && !$0.contains(unselectedMarker) } &&
+                  wire.allSatisfy { !$0.contains("clipboard-fusion-marker") } &&
+                  keyBoard.string(forType: .string) == "clipboard-fusion-marker", "No ordinary request or clipboard mixes in local memory")
+        try snapshot(tools, size: NSSize(width: 320, height: 320), "07-fusion-ordinary-explain", output)
+        let summarize = selectionQuickActions.first { $0.shortcut == "s" }!
+        tools.chooseAnotherTool()
+        tools.run(summarize)
+        await request.task?.value
+        tools.updateResult("edited summary fixture")
+        tools.chooseAnotherTool()
+        tools.customInstruction = "unsent replacement instruction"
+        try "delay".write(to: mode, atomically: true, encoding: .utf8)
+        let beforeStop = try bodies().count
+        tools.run(explain)
+        let stopped = request.task
+        try await eventually("Explain reached the wire before Stop") { ((try? bodies().count) ?? 0) == beforeStop + 1 }
+        tools.stopGeneration()
+        try check(tools.result == "edited summary fixture" && tools.action == summarize && tools.explainSent.fields.isEmpty,
+                  "Stop restores the edited Summary and its displayed materials")
+        try "success".write(to: mode, atomically: true, encoding: .utf8)
+        tools.regenerate()
+        await request.task?.value
+        await stopped?.value
+        let afterG = try bodies()
+        let rerun = afterG.last?["messages"] as? [[String: String]]
+        let original = afterG[beforeStop - 1]["messages"] as? [[String: String]]
+        try check(rerun == original && tools.action == summarize && tools.explainSent.fields.isEmpty,
+                  "G reuses the restored Summary request and never sends references from the stopped Explain")
+        tools.chooseAnotherTool()
+        try check(tools.customInstruction == "unsent replacement instruction", "B preserves an unsubmitted instruction across quick tools")
+        tools.returnToDraft()
+        tools.updateResult("edited summary before failed follow-up")
+        tools.beginFollowUp()
+        tools.customInstruction = "follow-up fixture fails"
+        try "auth".write(to: mode, atomically: true, encoding: .utf8)
+        tools.runCustom()
+        await request.task?.value
+        try check(tools.result == "edited summary before failed follow-up" && tools.action == summarize,
+                  "Failed follow-up restores the preceding edited Summary")
+        tools.beginFollowUp()
+        try check(tools.customInstruction == "follow-up fixture fails", "F keeps a failed follow-up editable for another attempt")
+        tools.cancelFollowUp()
+        try "success".write(to: mode, atomically: true, encoding: .utf8)
+        tools.regenerate()
+        await request.task?.value
+        let afterFailureG = try bodies()
+        try check(afterFailureG.last?["messages"] as? [[String: String]] == original,
+                  "G after failed follow-up uses the actual restored prompt")
+
+        tools.chooseAnotherTool()
+        tools.run(explain)
+        await request.task?.value
+        let beforeStale = try bodies().count
+        liveReference.title = "new unrelated title"
+        tools.regenerate()
+        let afterStale = try bodies().count
+        try check(tools.phase == .menu && tools.explainExpanded && afterStale == beforeStale,
+                  "G with stale Explain references asks for explicit review and sends no request")
+        print("FUSION: remote-only migration, Plus, I, Explain, main panel, return focus, cancellation, G and stale references verified over isolated wire")
     }
 
     private static func snapshot(_ model: SelectionAIPanel, size: NSSize, _ name: String,

@@ -14,7 +14,7 @@ struct ChromeFieldSettingsView: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(L10n.text(statusText)).font(.callout)
             if registration.hasConfiguredOrigin && status.state == .connected {
-                Text(L10n.text("In a page text field, press Control–Shift–E, then Control–Shift–U to open Writing Tools."))
+                Text(L10n.text("Click the Chrome extension to allow this page. In a text field on that page, press Control–Shift–E, then Control–Shift–U to open Writing Tools."))
                     .font(.caption).foregroundStyle(.secondary)
             }
             DisclosureGroup(L10n.text("Connection Details")) {

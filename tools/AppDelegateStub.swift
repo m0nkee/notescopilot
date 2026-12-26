@@ -6,6 +6,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var notesStoreError: String?
     var notesStoreLoading = false
     var notesTemplatesLoading = false
+    var notesTemplatesPermissionDenied = false
     func ensureNotesTemplatesLoaded() {}
     @objc func retryNotesStore() {}
     @objc func refreshNotesTemplates() {}

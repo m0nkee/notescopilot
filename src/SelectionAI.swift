@@ -396,11 +396,16 @@ final class SelectionAIRequest {
                reference: reference)
     }
 
-    func regenerate(reference: @escaping () -> ExplainReference = { .init() }) {
+    func restoreAnsweredSubmission() {
+        submittedPrompt = answeredPrompt
+        lastError = nil
+    }
+
+    func regenerate(reference: @escaping () throws -> ExplainReference = { .init() }) {
         if let submittedPrompt { submit(submittedPrompt, reference: reference) }
     }
 
-    private func submit(_ prompt: Prompt, reference: @escaping () -> ExplainReference) {
+    private func submit(_ prompt: Prompt, reference: @escaping () throws -> ExplainReference) {
         guard let selection else { return }
         submittedPrompt = prompt
         writeOperationID = nil
@@ -435,7 +440,7 @@ final class SelectionAIRequest {
             do {
                 guard !Task.isCancelled, self?.requestID == id else { return }
                 let context = prompt.wrapsContext ? selection.text : ""
-                let fields = reference()
+                let fields = try reference()
                 let text = try await operation(prompt.instruction, context, prompt.history, fields)
                 guard let self, !Task.isCancelled, self.requestID == id else { return }
                 guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -556,9 +561,14 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     private var reviewedAction: SelectionQuickAction?
     private var reviewScrollPositions: [NSPoint] = []
     private(set) var returnedFromFollowUp = false
-    private var requestedAction: SelectionQuickAction?
-    private var requestedDestination = ""
-    private var requestedFollowUp = false
+    private struct GenerationIntent {
+        let action: SelectionQuickAction
+        let followUp: Bool
+        let destination: String
+        var reference: ExplainReference
+    }
+    private var requestedGeneration: GenerationIntent?
+    private var reviewedGeneration: GenerationIntent?
     var hasPreviousDraft: Bool { reviewedAction != nil && (!result.isEmpty || resultEdited) }
     var modelDestination: String { AIRequestConfiguration.destination(for: Config.activeProfile) }
     private var explainCapture: ExplainCapture?
@@ -569,6 +579,12 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     @Published private(set) var explainSent = ExplainReference()
     @Published private(set) var sentDestination = ""
     private(set) var hasSentExplain = false
+    #if NC_APP_TEST
+    func installExplainCaptureForTests(_ capture: ExplainCapture) {
+        explainCapture = capture
+        refreshExplain()
+    }
+    #endif
     var canRememberExplain: Bool { explainCapture?.bundleID != nil }
     var explainPreview: ExplainReference { explainAvailable.choosing(explainOptions) }
 
@@ -929,9 +945,8 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         formats = []
         action = nil
         reviewedAction = nil
-        requestedAction = nil
-        requestedDestination = ""
-        requestedFollowUp = false
+        requestedGeneration = nil
+        reviewedGeneration = nil
         isRunningFollowUp = false
         followUpText = ""
         toolInstruction = ""
@@ -1171,20 +1186,30 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         isComposingFollowUp = false
         isRunningFollowUp = followUp
         self.action = action
-        requestedAction = action
-        requestedDestination = modelDestination
-        requestedFollowUp = followUp
+        if explaining { refreshExplain() }
+        let reference = explaining ? explainPreview : .init()
+        requestedGeneration = GenerationIntent(action: action, followUp: followUp,
+                                               destination: modelDestination, reference: reference)
         status = ""
         explainExpanded = false
         present(.working)
-        request.run(instruction: instruction, followUp: followUp, reference: referenceForSubmission)
+        request.run(instruction: instruction, followUp: followUp) { [weak self] in
+            self?.validatedReference(reference) ?? .init()
+        }
     }
 
     var explaining: Bool { action?.titleKey == "Explain" && !isStandaloneSession }
 
-    private func referenceForSubmission() -> ExplainReference {
-        if explaining { refreshExplain() }
-        return explaining ? explainPreview : .init()
+    private func validatedReference(_ reference: ExplainReference) -> ExplainReference {
+        guard !reference.fields.isEmpty else { return reference }
+        refreshExplain()
+        return reference.verified(against: explainAvailable)
+    }
+
+    private func restoreReviewedGeneration() {
+        request.restoreAnsweredSubmission()
+        requestedGeneration = reviewedGeneration
+        action = reviewedAction
     }
 
     func runCustom() {
@@ -1263,12 +1288,17 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
 
     func returnToDraft() {
         guard localDraft == nil, hasPreviousDraft else { return }
-        if isComposingFollowUp {
-            followUpText = customInstruction
-            returnedFromFollowUp = true
+        if phase == .menu {
+            if isComposingFollowUp {
+                followUpText = customInstruction
+                returnedFromFollowUp = true
+            } else {
+                toolInstruction = customInstruction
+            }
         }
         isComposingFollowUp = false
-        action = reviewedAction
+        restoreReviewedGeneration()
+        if status.isEmpty && resultEdited { status = L10n.text("Result edited") }
         reviewMode = reviewedMode
         present(.review, focus: true)
         restoreDraftView()
@@ -1300,7 +1330,10 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
             reviewedAction = action
             hasSentExplain = explaining
             explainSent = request.sentReference
-            sentDestination = requestedDestination
+            sentDestination = requestedGeneration?.destination ?? modelDestination
+            reviewedGeneration = requestedGeneration
+            reviewedGeneration?.reference = explainSent
+            requestedGeneration = reviewedGeneration
             reviewMode = .preview
         } else if hasPreviousDraft {
             returnedFromFollowUp = isRunningFollowUp
@@ -1308,7 +1341,8 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
             reviewMode = reviewedMode
         }
         isRunningFollowUp = false
-        status = request.lastError.map {
+        let failure = request.lastError
+        status = failure.map {
             result.isEmpty ? $0 : L10n.format("The previous result is still available. %@", $0)
         } ?? (!result.isEmpty && !showsWriteControls
               ? L10n.text(hasInsertionTarget ? ResultWriteAction.manualWrite : ResultWriteAction.unavailable) : "")
@@ -1330,8 +1364,9 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
             }
             if staleSelection || targetStale { markStale() }
         }
+        if failure != nil && hasPreviousDraft { restoreReviewedGeneration() }
         present(.review)
-        if request.lastError != nil && hasPreviousDraft { restoreDraftView() }
+        if failure != nil && hasPreviousDraft { restoreDraftView() }
     }
 
     func updateResult(_ text: String) {
@@ -1360,17 +1395,30 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func regenerate() {
-        guard phase == .review, !writing, let requestedAction else { return }
+        guard localDraft == nil, phase == .review, !writing, let generation = requestedGeneration else { return }
         guard isSourceAllowed else { hide(); return }
+        let reference = generation.reference
+        guard validatedReference(reference) == reference else {
+            chooseAnotherTool()
+            explainExpanded = true
+            status = L10n.text("Explain reference changed. Review the available materials and choose Explain again.")
+            return
+        }
         captureDraftView()
         returnedFromFollowUp = false
-        action = requestedAction
-        requestedDestination = modelDestination
-        isRunningFollowUp = requestedFollowUp
+        action = generation.action
+        requestedGeneration = GenerationIntent(action: generation.action, followUp: generation.followUp,
+                                               destination: modelDestination, reference: reference)
+        isRunningFollowUp = generation.followUp
         status = ""
         explainExpanded = false
         present(.working)
-        request.regenerate(reference: referenceForSubmission)
+        request.regenerate { [weak self] in
+            guard let self, self.validatedReference(reference) == reference else {
+                throw APIError(status: -4, message: L10n.text("Explain reference changed. Review the available materials and choose Explain again."))
+            }
+            return reference
+        }
     }
 
     var hasInsertionTarget: Bool { isChromeSession || insertionTarget != nil || (notes.hasInjectedWriteback && hasNotesTarget) }

@@ -69,9 +69,14 @@ def run(output, fixture):
                 if response == "large":
                     message["content"] = "x" * 262145
                 payload = json.dumps({"choices": [{"message": message, "finish_reason": finish}]}).encode()
+                request = json.loads(body)
+                is_stream = request.get("stream") is True
+                if is_stream:
+                    stream = {"choices": [{"delta": {"content": "Synthetic panel reply"}, "finish_reason": "stop"}]}
+                    payload = ("data: " + json.dumps(stream) + "\n\ndata: [DONE]\n\n").encode()
                 try:
                     self.send_response(status)
-                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Type", "text/event-stream" if is_stream else "application/json")
                     self.send_header("Content-Length", str(len(payload)))
                     self.send_header("Connection", "close")
                     for key, value in headers.items():

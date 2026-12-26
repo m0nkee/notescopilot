@@ -397,8 +397,8 @@ struct LaunchTests {
         let shortcuts: [(String, UInt16, String)] = [
             ("t", 17, "翻译"), ("p", 35, "校对"), ("r", 15, "润色"), ("c", 8, "精简"), ("s", 1, "总结"), ("e", 14, "解释")
         ]
-        check(panel.explainOptions.source && !panel.explainOptions.nearby && panel.explainPreview.fields.isEmpty,
-              "the default source option cannot add fields to an unbound Services selection")
+        check(!panel.explainOptions.source && !panel.explainOptions.title && !panel.explainOptions.nearby && panel.explainPreview.fields.isEmpty,
+              "the default Explain scope includes only the selected text")
         panel.setExplainOption(\.nearby, true)
         check(panel.explainPreview.fields.isEmpty && bodies.isEmpty && !panel.canRememberExplain,
               "unbound pasteboard content provides no source and opening the panel sends nothing")
