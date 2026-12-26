@@ -1177,7 +1177,7 @@ static func performGlobalSlash(_ cmd: SlashCommand, deleteCount: Int,
     #if NC_APP
     let delegate = NSApp.delegate as? AppDelegate
     guard delegate?.isCheckingNotesTemplateCommands != true else { return }
-    let engine = delegate?.engine
+    let engine = delegate?.notesResultActionEngine
     let failure: String?
     switch cmd.action {
     case .insertOutput:
@@ -1244,7 +1244,7 @@ static func performGlobalSlash(_ cmd: SlashCommand, deleteCount: Int,
     if case .stopGeneration = cmd.action {
         #if NC_APP
         // 即使删除唯一标题后 Notes 暂时不可读，停止操作也必须立即生效。
-        (NSApp.delegate as? AppDelegate)?.engine.stop()
+        (NSApp.delegate as? AppDelegate)?.notesResultActionEngine.stop()
         #endif
     }
     notes.removeSuffix(in: target, characterCount: deleteCount) { current, error in
@@ -1265,7 +1265,7 @@ static func performGlobalSlash(_ cmd: SlashCommand, deleteCount: Int,
 private static func runGlobalNotesAI(_ command: SlashCommand, instruction: WritingInstruction,
                                      target: NotesBridge.SelectionSnapshot, range: CFRange,
                                      deleteCount: Int, notes: NotesBridge, delegate: AppDelegate) {
-    let engine = delegate.engine
+    let engine = delegate.notesCommandEngine
     let generation = engine.operationGeneration
     let config = Result { try AIRequestConfiguration.current() }
     let document = (target.documentText as NSString).replacingCharacters(
@@ -1310,7 +1310,7 @@ private static func runGlobalNotesAI(_ command: SlashCommand, instruction: Writi
                         let writeTarget = NSWorkspace.shared.frontmostApplication.flatMap {
                             SelectionScope.allowsResultWrite(in: $0) ? InstructionInsertionTarget.capture(in: $0, notesSelection: current) : nil
                         }
-                        delegate.revealPanel(captureContext: false)
+                        delegate.revealNotesCommandResults()
                         engine.runNotesCommand(instruction, target: current, resultTarget: writeTarget,
                                                memory: permit, commandContext: context,
                                                isSourceCurrent: { notes.readNotesSnapshot().map(current.matches) == true })
@@ -1358,8 +1358,8 @@ private static func executeGlobalSlash(_ cmd: SlashCommand, target: NotesBridge.
         let writeTarget = NSWorkspace.shared.frontmostApplication.flatMap {
             SelectionScope.allowsResultWrite(in: $0) ? InstructionInsertionTarget.capture(in: $0, notesSelection: target) : nil
         }
-        delegate.revealPanel(captureContext: false)
-        delegate.engine.runNotesCommand(instruction, target: target, resultTarget: writeTarget)
+        delegate.revealNotesCommandResults()
+        delegate.notesCommandEngine.runNotesCommand(instruction, target: target, resultTarget: writeTarget)
         #endif
     case .insertTemplate:
         break // 模板已在删除命令之前绑定原始目标并执行。
@@ -1381,7 +1381,7 @@ private static func executeGlobalSlash(_ cmd: SlashCommand, target: NotesBridge.
         break // A result insertion never enters the command cleanup path.
     case .saveAsNote:
         #if NC_APP
-        (NSApp.delegate as? AppDelegate)?.engine.saveOutputAsNote()
+        (NSApp.delegate as? AppDelegate)?.notesResultActionEngine.saveOutputAsNote()
         #endif
     case .fill:
         #if NC_APP

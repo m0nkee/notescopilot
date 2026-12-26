@@ -380,6 +380,7 @@ enum TemplateRunner {
                               selection: String, clipboard: String?, ask: Ask?, complete: Completion?,
                               resolveMissing: ResolveMissing?,
                               reviewMemory: MemoryReview? = nil,
+                              reviewMemoryInitially: Bool = true,
                               validateDraft: @escaping () -> Bool = { true },
                               isOperationValid: @escaping () -> Bool,
                               insert: @escaping (String, String?, @escaping () -> Bool) async -> Void,
@@ -404,10 +405,11 @@ enum TemplateRunner {
                     let answers = try await collectAnswers(plan, ask: ask)
                     var ais: [Int: String] = [:]
                     var memory: CopilotMemoryPermit?
+                    var reviewNextAttempt = reviewMemoryInitially
                     while true {
                         guard valid(), validateDraft() else { return }
                         let pendingInstructions = plan.ais.keys.sorted().filter { ais[$0] == nil }.compactMap { plan.ais[$0] }
-                        memory = try await reviewMemory?(pendingInstructions, configuration)
+                        memory = reviewNextAttempt ? try await reviewMemory?(pendingInstructions, configuration) : nil
                         guard valid(), validateDraft() else { return }
                         let complete: Completion?
                         if let permit = memory, let configuration {
@@ -429,6 +431,7 @@ enum TemplateRunner {
                         guard valid(), validateDraft() else { return }
                         switch decision {
                         case .retry where ais.count < plan.ais.count:
+                            reviewNextAttempt = true
                             continue
                         case .keepPlaceholders:
                             if let error { onError(error) }
@@ -601,6 +604,7 @@ enum TemplateRunner {
         #endif
         let production = isApplicationBridge && ask == nil && complete == nil && clipboard == nil
         var review: MemoryReview?
+        var reviewInitially = false
         #if NC_APP
         if production {
             let kinds = Set(TemplateEngine.specs(in: template.content).map(\.kind))
@@ -620,9 +624,14 @@ enum TemplateRunner {
                 report(CopilotMemoryError.changed.localizedDescription)
                 return nil
             }
-            if decision == .alertSecondButtonReturn {
+            guard decision == .alertFirstButtonReturn || decision == .alertSecondButtonReturn else { return nil }
+            reviewInitially = decision == .alertSecondButtonReturn
+            if capturesModel || reviewInitially {
                 review = { instructions, configuration in
                     let destination = try configuration?.get()
+                    guard destination == nil || destination == (try? AIRequestConfiguration.current()) else {
+                        throw CopilotMemoryError.changed
+                    }
                     let panel = CopilotMemoryPanel()
                     return try await withTaskCancellationHandler {
                         try Task.checkCancellation()
@@ -647,12 +656,12 @@ enum TemplateRunner {
                         Task { @MainActor in panel.cancel() }
                     }
                 }
-            } else if decision != .alertFirstButtonReturn { return nil }
+            }
         }
         #endif
         return start(template, selection: selection, clipboard: clipboard, ask: ask, complete: complete,
                      resolveMissing: resolveMissing ?? (production ? reviewMissing : nil),
-                     reviewMemory: review,
+                     reviewMemory: review, reviewMemoryInitially: reviewInitially,
                      validateDraft: {
                          isSelectionCurrent() && (!production || bridge.readNotesSnapshot().map(target.matches) == true)
                      },

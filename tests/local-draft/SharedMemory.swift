@@ -186,7 +186,8 @@ final class SharedMemoryFixture {
                            "Wrong snippet count or order on the wire for \(shortcuts[count])")
         }
 
-        let previous = panel.result
+        let previous = panel.result + "\nReviewed terminology · manual edit"
+        panel.updateResult(previous)
         let followupCount = requests().count
         try Self.check(panel.performToolKey("f"), "F did not enter the next turn")
         panel.customInstruction = "Shorten the previous draft"
@@ -293,7 +294,11 @@ final class SharedMemoryFixture {
                        !text(requests()[start + 1]).contains("Obsolete ordinary history marker") &&
                        !text(requests()[start + 1]).contains("prior-draft marker"),
                        "The reopened request was silently grounded in the older ordinary draft")
-        let previous = engine.output
+        let original = engine.output
+        let previous = original + "\nHand-edited panel draft"
+        try Self.check(engine.applyOutputEdit(previous, replacing: original, generation: engine.operationGeneration) &&
+                       engine.previousMemoryDraft == previous && ChatSessionStore.load()?.output.contains("Hand-edited panel draft") != true,
+                       "Editing the private result did not update the review draft or kept it in ordinary storage")
         let continued = CopilotMemoryPermit(records: [], configuration: configuration, store: store, previousDraft: previous)
         engine.run(prompt: "Shorten the earlier version", memory: continued)
         try await eventually("explicit previous panel draft") { !engine.busy }
@@ -305,6 +310,8 @@ final class SharedMemoryFixture {
         try Self.check(requests().count == start + 4 && !text(requests()[start + 3]).contains("prior-draft marker") &&
                        engine.history.count == 2 && engine.completedDisplayTurns.count == 4,
                        "The ordinary panel turn replayed a private answer or discarded display history")
+        try Self.check(engine.completedDisplayTurns.contains { $0.answer == previous },
+                       "The panel transcript lost the hand-edited answer")
 
         let mode = work.appendingPathComponent("mode")
         try Data("redirect".utf8).write(to: mode)
@@ -342,7 +349,9 @@ final class SharedMemoryFixture {
         NSApp.delegate = delegate
         let main = delegate.buildMainPanelForTests()
         delegate.presentMainPanelOffscreen = { $0.contentView?.layoutSubtreeIfNeeded() }
-        defer { main.close(); NSApp.delegate = nil }
+        var notesWindow: NSWindow?
+        delegate.presentNotesCommandPanelOffscreen = { notesWindow = $0; $0.contentView?.layoutSubtreeIfNeeded() }
+        defer { main.close(); notesWindow?.close(); NSApp.delegate = nil }
         let editor = AXUIElementCreateApplication(getpid())
         let window = AXUIElementCreateSystemWide()
         func snapshot(_ value: String, cursor: Int? = nil) -> NotesBridge.SelectionSnapshot {
@@ -359,9 +368,25 @@ final class SharedMemoryFixture {
             return nil
         })
         TemplateRunner.testNotesBridge = notes
-        let engine = delegate.engine
-        engine.setContext("UNSENT PANEL CONTEXT", source: "手动输入")
-        engine.history = [["role": "assistant", "content": "UNSENT PANEL HISTORY"]]
+        let panelEngine = delegate.engine
+        panelEngine.setContext("UNSENT PANEL CONTEXT", source: "手动输入")
+        panelEngine.run(prompt: "UNSENT PANEL HISTORY")
+        try await eventually("original panel transcript") { !panelEngine.busy && !panelEngine.output.isEmpty }
+        let ordinary = panelEngine.output
+        let panelOutput = ordinary + "\nUNSENT PANEL EDIT"
+        try Self.check(panelEngine.applyOutputEdit(panelOutput, replacing: ordinary, generation: panelEngine.operationGeneration),
+                       "The ordinary panel draft could not be edited")
+        let image = NSImage(size: NSSize(width: 12, height: 12), flipped: false) {
+            NSColor.blue.setFill()
+            NSBezierPath(rect: $0).fill()
+            return true
+        }
+        try Self.check(panelEngine.addImage(image), "The preserved panel attachment was unavailable")
+        let panelHistory = panelEngine.outgoingHistory
+        let panelImageIDs = panelEngine.images.map(\.id)
+        let panelSession = ChatSessionStore.load()
+        let panelGeneration = panelEngine.operationGeneration
+        let engine = delegate.notesCommandEngine
 
         guard let command = buildSlashCommands().first(where: {
             if case .run = $0.action { return true }
@@ -387,7 +412,8 @@ final class SharedMemoryFixture {
         approve.confirm(false)
         try await eventually("actual Notes command finished") { requests().count > before && !engine.busy }
         try Self.check(writes == [""] && wireMemory(requests()[before]) == [records[0].text] &&
-                       text(requests()[before]).contains(source) && !text(requests()[before]).contains("UNSENT PANEL"),
+                       text(requests()[before]).contains(source) && !text(requests()[before]).contains("UNSENT PANEL") &&
+                       !text(requests()[before]).contains("image_url") && notesWindow != nil && notesWindow !== main,
                        "Direct Notes command included panel context or lost its host text")
 
         let mode = work.appendingPathComponent("mode")
@@ -409,6 +435,38 @@ final class SharedMemoryFixture {
                        current.matches(replacement) && engine.lastError == L10n.text("The original note changed. Return to it or run the command again."),
                        "Cross-note retry sent the captured source or touched the replacement note")
         CopilotMemoryPanel.chooseDirectAction = { .alertSecondButtonReturn }
+
+        current = snapshot(source + " " + token)
+        try Data("partial-stream".utf8).write(to: mode)
+        let isolatedPartial = requests().count
+        slash()
+        let partialPicker = try await waitForPicker()
+        partialPicker.session.toggle(records[0].id)
+        partialPicker.confirm(false)
+        try await eventually("isolated Notes command produced a partial result") {
+            requests().count == isolatedPartial + 1 && engine.canContinue
+        }
+        try FileManager.default.removeItem(at: mode)
+        let isolatedDraft = engine.output
+        let approvedContinuation = CopilotMemoryPermit(records: [], configuration: try AIRequestConfiguration.current(),
+                                                        store: store, previousDraft: isolatedDraft)
+        engine.continueLastResponse(memory: approvedContinuation)
+        try await eventually("isolated continuation completed") { requests().count == isolatedPartial + 2 && !engine.busy }
+        try Self.check(wireMemory(requests()[isolatedPartial + 1]).isEmpty &&
+                       requests()[isolatedPartial + 1].contains { $0["content"] as? String == isolatedDraft } &&
+                       !text(requests()[isolatedPartial + 1]).contains("UNSENT PANEL"),
+                       "Independent continuation reused original memory or main panel material")
+        try Self.check(panelEngine.operationGeneration == panelGeneration && panelEngine.output == panelOutput &&
+                       panelEngine.images.map(\.id) == panelImageIDs && panelEngine.outgoingHistory == panelHistory &&
+                       ChatSessionStore.load() == panelSession && panelEngine.previousMemoryDraft == nil,
+                       "Independent success, failure or continuation mutated the main chat, attachment or saved session")
+        let nextPanelTurn = requests().count
+        panelEngine.run(prompt: "Follow up the ordinary panel")
+        try await eventually("ordinary panel followed up after isolated use") { !panelEngine.busy }
+        try Self.check(requests().count == nextPanelTurn + 1 &&
+                       requests()[nextPanelTurn].contains { $0["content"] as? String == panelOutput } &&
+                       !text(requests()[nextPanelTurn]).contains("prior-draft marker") && wireMemory(requests()[nextPanelTurn]).isEmpty,
+                       "The main panel followed up the isolated Notes answer")
 
         current = snapshot(source)
         let ai = TemplateNote(name: "Quartz AI", content: "Report\n{{ai:First slot}}\n{{ai:Second slot}}")
@@ -466,6 +524,30 @@ final class SharedMemoryFixture {
                        writes.last?.contains(selectedRecord.text) == true && writes.last?.contains(revised) == true,
                        "Retry resent a completed slot, used an old revision, or rewrote the first slot")
         records = try await store.snapshot().items
+
+        current = snapshot(source)
+        CopilotMemoryPanel.chooseDirectAction = { .alertFirstButtonReturn }
+        try Data("fail-second-template".utf8).write(to: delay)
+        let zeroRetryStart = requests().count
+        let zeroRetryTask = TemplateRunner.runInNotes(ai, selection: source, bridge: notes,
+            resolveMissing: { _, error in
+                guard error != nil else { return .cancel }
+                try? FileManager.default.removeItem(at: delay)
+                return .retry
+            }, target: current)
+        let fromZero = try await waitForPicker()
+        try Self.check(fromZero.materials.details.map(\.1) == ["Second slot"] &&
+                       fromZero.materials.configuration?.model == "fixture" &&
+                       requests().count == zeroRetryStart + 2 &&
+                       requests()[zeroRetryStart..<zeroRetryStart + 2].allSatisfy { wireMemory($0).isEmpty },
+                       "A zero-memory attempt did not reopen review for just the failed slot and its destination")
+        fromZero.session.toggle(records[0].id)
+        fromZero.confirm(false)
+        await zeroRetryTask?.value
+        try Self.check(requests().count == zeroRetryStart + 3 && wireMemory(requests()[zeroRetryStart + 2]) == [records[0].text] &&
+                       !text(requests()[zeroRetryStart + 2]).contains("First slot") && writes.last?.contains(records[0].text) == true,
+                       "The failed zero-memory slot could not use freshly approved memory")
+        CopilotMemoryPanel.chooseDirectAction = { .alertSecondButtonReturn }
 
         current = snapshot(source)
         try Data("delay".utf8).write(to: delay)

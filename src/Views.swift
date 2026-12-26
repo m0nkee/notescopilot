@@ -325,6 +325,12 @@ struct NotesAccessNoticeView: View {
 }
 
 struct PanelView: View {
+    private struct ResultEdit {
+        let original: String
+        let generation: UUID
+        var draft: String
+    }
+
     @ObservedObject var engine: ChatEngine
     @ObservedObject private var localization = L10n.shared
     private let notesAccessIssueProvider: () -> NotesAccessIssue?
@@ -346,24 +352,30 @@ struct PanelView: View {
     @AccessibilityFocusState private var generateFocused: Bool
     @State private var showHistory = false
     @State private var showRawOutput = false
+    @State private var resultEdit: ResultEdit?
+    @FocusState private var resultEditorFocused: Bool
     @State private var copilotMemoryPanel: CopilotMemoryPanel?
     @State private var reviewMemoryOnNextAction = false
     @StateObject private var conversationScroll = ConversationScrollState()
 
     var body: some View {
         VStack(spacing: 12) {
-            header
-            ScrollView {
-                VStack(spacing: 10) {
-                    if showHistory { historySection }
-                    promptSection
-                    if !engine.busy { memoryActions }
-                    sendDetails
-                    if suggestions.isEmpty { quickActionsRow }
+            if engine.storesConversation {
+                header
+                ScrollView {
+                    VStack(spacing: 10) {
+                        if showHistory { historySection }
+                        promptSection
+                        if !engine.busy { memoryActions }
+                        sendDetails
+                        if suggestions.isEmpty { quickActionsRow }
+                    }
                 }
+                .frame(maxHeight: showHistory || showSendDetails ? 300 : 172)
+                if !suggestions.isEmpty { suggestionsMenu }
+            } else if !engine.busy && (engine.canRetry || engine.canContinue) {
+                memoryActions
             }
-            .frame(maxHeight: showHistory || showSendDetails ? 300 : 172)
-            if !suggestions.isEmpty { suggestionsMenu }
             outputSection
             if !engine.pendingResult.isEmpty { reviewBanner }
             footerBar
@@ -374,10 +386,11 @@ struct PanelView: View {
         .animation(.spring(response: 0.35, dampingFraction: 0.85),
                    value: engine.pendingResult.isEmpty)
         .onAppear {
-            refreshNotesAccess()
+            if engine.storesConversation { refreshNotesAccess() }
             destination = AIRequestConfiguration.destination(for: Config.activeProfile)
         }
         .onDisappear { copilotMemoryPanel?.cancel() }
+        .onChange(of: engine.operationGeneration) { _ in resultEdit = nil }
         .onReceive(NotificationCenter.default.publisher(for: ProfileStore.changedNotification).receive(on: DispatchQueue.main)) { _ in
             destination = AIRequestConfiguration.destination(for: Config.activeProfile)
         }
@@ -391,9 +404,10 @@ struct PanelView: View {
             refreshNotesAccess()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification).receive(on: DispatchQueue.main)) { _ in
-            refreshNotesAccess()
+            if engine.storesConversation { refreshNotesAccess() }
         }
         .onDrop(of: [UTType.image], isTargeted: nil) { providers in
+            guard engine.storesConversation else { return false }
             var got = false
             for p in providers {
                 p.loadObject(ofClass: NSImage.self) { obj, _ in
@@ -910,15 +924,44 @@ struct PanelView: View {
                     Text(L10n.text("Preview")).tag(false)
                     Text("Markdown").tag(true)
                 }.pickerStyle(.segmented).labelsHidden().fixedSize()
+                    .disabled(resultEdit != nil)
+                if resultEdit == nil && engine.canSaveOutput && !engine.writingOutput {
+                    Button(L10n.text("Edit")) {
+                        resultEdit = .init(original: engine.output, generation: engine.operationGeneration,
+                                           draft: engine.output)
+                    }
+                    .accessibilityIdentifier("panel.result.edit")
+                }
             }
-            ConversationResultsView(document: ConversationDocument(earlier: Array(engine.earlierDisplayTurns),
-                question: engine.displayQuestion, answer: engine.output, raw: showRawOutput,
-                emptyMessage: engine.output.isEmpty && engine.displayQuestion == nil && !engine.busy
-                    ? L10n.text("Enter a task to start writing, or type / to choose a command.") : nil,
-                locale: localization.locale), state: conversationScroll, session: engine.displaySession)
-            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.08)))
-            .frame(minHeight: 120, maxHeight: .infinity)
+            if let edit = resultEdit {
+                TextEditor(text: Binding(get: { resultEdit?.draft ?? "" }, set: { resultEdit?.draft = $0 }))
+                    .focused($resultEditorFocused)
+                    .onAppear { resultEditorFocused = true }
+                    .accessibilityLabel(L10n.text("Edit Draft"))
+                    .accessibilityIdentifier("panel.result.editor")
+                    .frame(minHeight: 120, maxHeight: .infinity)
+                HStack {
+                    Button(L10n.text("Cancel")) { resultEdit = nil }.keyboardShortcut(.cancelAction)
+                    Spacer()
+                    Button(L10n.text("Use Edited Draft")) {
+                        if engine.applyOutputEdit(edit.draft, replacing: edit.original, generation: edit.generation) {
+                            resultEdit = nil
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("panel.result.applyEdit")
+                    .disabled(!ResultWriteAction.hasOutput(edit.draft))
+                }.controlSize(.small)
+            } else {
+                ConversationResultsView(document: ConversationDocument(earlier: Array(engine.earlierDisplayTurns),
+                    question: engine.displayQuestion, answer: engine.output, raw: showRawOutput,
+                    emptyMessage: engine.output.isEmpty && engine.displayQuestion == nil && !engine.busy
+                        ? L10n.text("Enter a task to start writing, or type / to choose a command.") : nil,
+                    locale: localization.locale), state: conversationScroll, session: engine.displaySession)
+                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.08)))
+                    .frame(minHeight: 120, maxHeight: .infinity)
+            }
             if engine.busy {
                 Button(L10n.text("Stop")) {
                     engine.stop()

@@ -15,11 +15,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         super.init()
     }
     let engine = ChatEngine()
+    lazy var notesCommandEngine = ChatEngine(storesConversation: false)
     private var statusItem: NSStatusItem!
     private var menuTarget: NSRunningApplication?
     private var panel: NSPanel!
+    private var notesCommandPanel: NSPanel?
     #if NC_APP_TEST
     var presentMainPanelOffscreen: ((NSWindow) -> Void)?
+    var presentNotesCommandPanelOffscreen: ((NSWindow) -> Void)?
 
     func buildMainPanelForTests() -> NSWindow {
         buildPanel()
@@ -281,6 +284,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshUpdateMenu()
         settingsWindow?.title = L10n.text("NotesCopilot Settings")
         libraryWindow?.title = L10n.text("Note Library · NotesCopilot")
+        notesCommandPanel?.title = L10n.text("Notes Command Result")
     }
 
     private func buildStatusMenu() {
@@ -467,11 +471,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: 浮动面板
 
     private func buildPanel() {
+        panel = makePanel(engine: engine, title: "NotesCopilot")
+    }
+
+    private func makePanel(engine: ChatEngine, title: String) -> NSPanel {
         let height = min(760, max(640, (NSScreen.main?.visibleFrame.height ?? 810) - 50))
         let p = SelectionKeyPanel(contentRect: NSRect(x: 0, y: 0, width: 560, height: height),
                         styleMask: [.titled, .closable, .miniaturizable, .resizable],
                         backing: .buffered, defer: false)
-        p.title = "NotesCopilot"
+        p.title = title
         p.isFloatingPanel = true
         p.level = .floating
         p.hidesOnDeactivate = false
@@ -480,13 +488,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         p.contentViewController = NSHostingController(rootView: PanelView(engine: engine))
         p.acceptsKeyboard = true
-        p.performResultKey = { [weak self] action in self?.engine.performResultKey(action) == true }
-        p.performToolKey = { [weak self] key in
+        p.performResultKey = { [weak engine] action in engine?.performResultKey(action) == true }
+        p.performToolKey = { [weak engine] key in
             guard let action = key == "a" ? .insert : ResultWriteAction(rawValue: key) else { return false }
-            return self?.engine.performResultKey(action) == true
+            return engine?.performResultKey(action) == true
         }
         p.center()
-        panel = p
+        return p
+    }
+
+    func revealNotesCommandResults() {
+        if notesCommandPanel == nil {
+            notesCommandPanel = makePanel(engine: notesCommandEngine, title: L10n.text("Notes Command Result"))
+        }
+        guard let notesCommandPanel else { return }
+        #if NC_APP_TEST
+        if let presentNotesCommandPanelOffscreen { presentNotesCommandPanelOffscreen(notesCommandPanel); return }
+        #endif
+        present(notesCommandPanel)
+    }
+
+    var notesResultActionEngine: ChatEngine {
+        notesCommandPanel?.isVisible == true ? notesCommandEngine : engine
     }
 
     @objc func showPanel() {
@@ -533,15 +556,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func routeHostResult(_ action: ResultWriteAction, in app: NSRunningApplication,
                          isEventValid: @escaping () -> Bool) -> Bool {
-        guard panel?.isVisible == true, panel?.isKeyWindow != true, engine.canPerformResultKey(action),
-              let target = engine.outputWriteTarget, target.application.processIdentifier == app.processIdentifier,
-              target.canRouteHostShortcut() else { return false }
-        let generation = engine.operationGeneration
-        Task { @MainActor in
-            guard self.engine.operationGeneration == generation, isEventValid() else { return }
-            self.engine.performResultKey(action, isEventValid: isEventValid)
+        var candidates: [(NSPanel?, ChatEngine)] = [(panel, engine)]
+        if let notesCommandPanel { candidates.insert((notesCommandPanel, notesCommandEngine), at: 0) }
+        for (window, resultEngine) in candidates {
+            guard let window, window.isVisible, !window.isKeyWindow, resultEngine.canPerformResultKey(action),
+                  let target = resultEngine.outputWriteTarget, target.application.processIdentifier == app.processIdentifier,
+                  target.canRouteHostShortcut() else { continue }
+            let generation = resultEngine.operationGeneration
+            Task { @MainActor in
+                guard resultEngine.operationGeneration == generation, isEventValid() else { return }
+                resultEngine.performResultKey(action, isEventValid: isEventValid)
+            }
+            return true
         }
-        return true
+        return false
     }
 
     // MARK: 设置窗口
@@ -558,6 +586,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         startRegularFeaturesIfNeeded()
         // The floating AI panel would otherwise cover the normal settings window.
         panel?.orderOut(nil)
+        notesCommandPanel?.orderOut(nil)
         if settingsWindow == nil {
             let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 940, height: 640),
                              styleMask: [.titled, .closable, .miniaturizable, .resizable],

@@ -540,7 +540,12 @@ enum ChatSessionStore {
 @MainActor
 final class ChatEngine: ObservableObject {
     nonisolated static let historyMessageLimit = 12
-    init() { restoreSession() }
+    let storesConversation: Bool
+
+    init(storesConversation: Bool = true) {
+        self.storesConversation = storesConversation
+        if storesConversation { restoreSession() }
+    }
 
     /// 每次提交都发布，包括重复命令；面板草稿只在提交或新会话时同步。
     @Published private(set) var submittedPrompt = ""
@@ -572,10 +577,10 @@ final class ChatEngine: ObservableObject {
     @Published var history: [[String: Any]] = []
     @Published var continuous = Config.continuous {
         didSet {
-            Config.continuous = continuous
+            if storesConversation { Config.continuous = continuous }
             if !continuous {
                 history = []
-                ChatSessionStore.clear()
+                if storesConversation { ChatSessionStore.clear() }
                 clearDisplayConversation()
             }
         }
@@ -663,11 +668,11 @@ final class ChatEngine: ObservableObject {
     }
 
     var previousMemoryDraft: String? {
-        outputMayContainMemory && !output.isEmpty ? output : nil
+        notesCommandContextCount == nil && outputMayContainMemory && !output.isEmpty ? output : nil
     }
 
     private func historyForRequest(_ configuration: AIRequestConfiguration) -> [[String: Any]] {
-        guard continuous, !outputMayContainMemory,
+        guard continuous, notesCommandContextCount != nil || !outputMayContainMemory,
               sessionProfileIdentity == nil || sessionProfileIdentity == configuration.profileIdentity else { return [] }
         return Array(history.suffix(Self.historyMessageLimit))
     }
@@ -726,7 +731,7 @@ final class ChatEngine: ObservableObject {
 
     func stop() {
         operationGeneration = UUID()
-        TemplateRunner.cancelAll()
+        if storesConversation { TemplateRunner.cancelAll() }
         let wasBusy = busy
         currentRequestID = nil
         task?.cancel()
@@ -752,6 +757,26 @@ final class ChatEngine: ObservableObject {
     }
 
     var resultToWrite: String { pendingResult.isEmpty ? output : pendingResult }
+
+    @discardableResult
+    func applyOutputEdit(_ edited: String, replacing original: String, generation: UUID) -> Bool {
+        guard !busy, !writingOutput, operationGeneration == generation, output == original,
+              ResultWriteAction.hasOutput(edited) else { return false }
+        guard edited != original else { return true }
+        output = edited
+        if pendingReviewID != nil { pendingResult = edited }
+        if completedTurnIsCurrent, let index = completedDisplayTurns.indices.last {
+            completedDisplayTurns[index].answer = edited
+        }
+        if !outputMayContainMemory, notesCommandContextCount == nil,
+           completedTurnIsCurrent || responseState == .restored, let index = history.indices.last,
+           history[index]["role"] as? String == "assistant", history[index]["content"] as? String == original {
+            history[index]["content"] = edited
+        }
+        persistSession()
+        return true
+    }
+
     private var hasResultToWrite: Bool {
         !busy && !writingOutput && ResultWriteAction.hasOutput(resultToWrite)
     }
@@ -819,7 +844,7 @@ final class ChatEngine: ObservableObject {
     }
 
     private func persistSession() {
-        guard notesCommandContextCount == nil else { return }
+        guard storesConversation, notesCommandContextCount == nil else { return }
         guard continuous, !outputMayContainMemory, !history.isEmpty || !output.isEmpty else {
             ChatSessionStore.clear()
             return
@@ -879,7 +904,7 @@ final class ChatEngine: ObservableObject {
         tokensEstimated = false
         totalPromptTokens = 0
         totalCompletionTokens = 0
-        ChatSessionStore.clear()
+        if storesConversation { ChatSessionStore.clear() }
     }
 
     func setContext(_ text: String, source: String, noteID: String? = nil) {
@@ -1046,7 +1071,7 @@ final class ChatEngine: ObservableObject {
         }
         let context = (notesCommandContext ?? noteContext).trimmingCharacters(in: .whitespacesAndNewlines)
         let sentHistory = isNotesCommand ? [] : historyForRequest(configuration)
-        let priorWasPrivate = outputMayContainMemory
+        let priorWasPrivate = notesCommandContextCount == nil && outputMayContainMemory
         let originalContext = noteContext
         let originalSource = contextSource
         let originalContinuous = continuous
@@ -1094,9 +1119,9 @@ final class ChatEngine: ObservableObject {
                 guard isSourceCurrent?() != false else {
                     throw APIError(status: -1, message: L10n.text("The original note changed. Return to it or run the command again."))
                 }
-                if memory != nil {
+                if memory != nil && !isNotesCommand {
                     self.history = []
-                    ChatSessionStore.clear()
+                    if self.storesConversation { ChatSessionStore.clear() }
                 }
                 var references = sentHistory
                 if let draft = memory?.previousDraft, draft != continuationPrefix {
