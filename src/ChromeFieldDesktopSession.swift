@@ -92,7 +92,7 @@ final class ChromeFieldDesktopSession {
 
     private func start(channel: ChromeFieldChannel) {
         begin()
-        readChannel(channel.receive)
+        readChannel { try channel.receive() }
     }
 
     func readChannel(_ receive: @escaping @Sendable () throws -> Data?) {
