@@ -76,9 +76,14 @@ do {
 
 do {
     let previousTemplates = TemplateStore.templates
-    defer { TemplateStore.templates = previousTemplates }
+    let previousCommands = CustomAICommandStore.commands
+    defer {
+        TemplateStore.templates = previousTemplates
+        CustomAICommandStore.commands = previousCommands
+    }
     let staticPolish = TemplateNote(name: "polish", content: "synthetic static template")
     TemplateStore.templates = [staticPolish]
+    CustomAICommandStore.commands = (1...7).map { CustomAICommand(name: "polish\($0)", prompt: "synthetic \($0)") }
     let commands = buildSlashCommands()
     check(SlashQuery.isReservedTemplateName("polish", commands: commands) &&
           SlashQuery.isReservedTemplateName("po-lish", commands: commands) &&
@@ -89,9 +94,18 @@ do {
           AXSlashWatcher.activeSlashQuery("正文 /polish ") == "/polish ",
           "同名固定模板不能静默发送 AI，按空格后仍可显式选择")
     let rows = SlashSuggestPanel.buildRows(AXSlashWatcher.suggestCandidates(for: "/polish "))
-    check(SlashSuggestPanel.initialCmdRow(for: "/polish ", rows: rows) == nil &&
+    check(SlashSuggestPanel.initialCmdRow(for: "/polish ", rows: Array(rows.prefix(9)), commands: commands) == nil &&
           SlashQuery.requiresExplicitSelection("/pol", commands: commands),
-          "冲突建议没有默认执行行，前缀也要求显式选择")
+          "冲突建议用完整候选判断，截断界面不产生默认执行行")
+    for query in ["/polish", "/POLISH ", "/PoL", "/POL "] {
+        let choices = AXSlashWatcher.suggestCandidates(for: query)
+        check(choices.count == 9 && choices.contains { $0.group == .template },
+              "长菜单可滚动发现同名模板 \(query)")
+    }
+    check(AXSlashWatcher.matchAXSlashTail("正文 /POLISH\n") == nil &&
+          AXSlashWatcher.matchAXSlashTail("正文 /PoL\t") == nil &&
+          AXSlashWatcher.matchAXSlashTail("正文 /PoLiSh7 ")?.cmd.name == "polish7",
+          "大小写混用的空格和回车只直接触发唯一的精确命令")
     let template = AXSlashWatcher.suggestCandidates(for: "/templates polish").first
     if case .insertTemplate(let selected)? = template?.action {
         check(selected == staticPolish, "同名旧模板保留并能从模板分类显式选用")
@@ -225,7 +239,7 @@ do {
           && AXSlashWatcher.matchAXSlashTail("/templates\n") == nil,
           "分类名即使与模板重名也不会由空格或回车直接执行")
     let rows = SlashSuggestPanel.buildRows(category)
-    let initial = SlashSuggestPanel.initialCmdRow(for: "/templates", rows: rows)
+    let initial = SlashSuggestPanel.initialCmdRow(for: "/templates", rows: rows, commands: commands)
     check(initial == nil, "分类列表初始不选中模板，直接回车不执行首项")
     var cursor = initial
     var visited: [String] = []
@@ -236,8 +250,9 @@ do {
     check(visited == category.map(\.name), "分类列表下方向键可遍历全部十二个模板并跳过标题")
     let last = SlashSuggestPanel.nextCmdRow(from: initial, delta: -1, rows: rows)
     check(last == rows.count - 1, "未选中时上方向键可从最后一个模板开始导航")
-    check(SlashSuggestPanel.initialCmdRow(for: "/Entry", rows: rows) == 1,
-          "普通命令查询保持默认选中首项")
+    check(SlashSuggestPanel.initialCmdRow(for: "/Entry", rows: rows, commands: commands) == nil &&
+          SlashSuggestPanel.initialCmdRow(for: "/Entry-12", rows: rows, commands: commands) == 1,
+          "多个前缀项需要明确选择，唯一精确命令可保留默认选择")
 }
 
 do {

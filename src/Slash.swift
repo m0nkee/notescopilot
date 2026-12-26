@@ -203,15 +203,10 @@ enum SlashCommandCache {
 
     static func commands() -> [SlashCommand] {
         lock.lock()
-        if let cached {
-            lock.unlock()
-            return cached
-        }
-        lock.unlock()
+        defer { lock.unlock() }
+        if let cached { return cached }
         let commands = buildUncachedSlashCommands()
-        lock.lock()
-        if cached == nil { cached = commands }
-        lock.unlock()
+        cached = commands
         return commands
     }
 }
@@ -284,14 +279,9 @@ enum SlashQuery {
         guard !parsed.token.isEmpty else { return false }
         let exact = exactMatches(parsed.token, in: commands)
         if !exact.isEmpty { return exact.count > 1 }
-        var keys = Set<String>()
-        for command in commands {
-            let matchingKeys = Set([command.name.lowercased(), command.alias.lowercased()])
-                .filter { $0.hasPrefix(parsed.token) }
-            if !keys.isDisjoint(with: matchingKeys) { return true }
-            keys.formUnion(matchingKeys)
-        }
-        return false
+        return commands.lazy.filter { command in
+            command.name.lowercased().hasPrefix(parsed.token) || command.alias.lowercased().hasPrefix(parsed.token)
+        }.prefix(2).count > 1
     }
 
     static func isReservedTemplateName(_ name: String, commands: [SlashCommand]) -> Bool {
@@ -326,7 +316,9 @@ enum SlashQuery {
             !prefix.contains(where: { $0.id == command.id })
         }
         let matches = prefix + rest
-        guard parsed.group == nil, let limit else { return matches }
+        // Keep every ambiguous choice reachable in the scrolling menu. A row
+        // cap must never hide the template that makes a command ambiguous.
+        guard let limit, !requiresExplicitSelection(query, commands: commands) else { return matches }
         return Array(matches.prefix(max(0, limit)))
     }
 }
@@ -1159,8 +1151,13 @@ static func performGlobalSlash(_ cmd: SlashCommand, deleteCount: Int,
     let normalized = token.replacingOccurrences(of: "／", with: "/")
     guard normalized.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/"),
           expectedToken.map({ $0.replacingOccurrences(of: "／", with: "/") == normalized }) ?? true else { return }
+    let commands = buildSlashCommands()
+    guard commands.contains(where: { $0.id == cmd.id }),
+          isExplicitSelection || !SlashQuery.requiresExplicitSelection(normalized, commands: commands) else { return }
     #if NC_APP
-    let engine = (NSApp.delegate as? AppDelegate)?.engine
+    let delegate = NSApp.delegate as? AppDelegate
+    guard delegate?.isCheckingNotesTemplateCommands != true else { return }
+    let engine = delegate?.engine
     let failure: String?
     switch cmd.action {
     case .insertOutput:
@@ -1395,6 +1392,7 @@ final class AXSlashWatcher {
     private var lastAXOK: Date?
 
     private var pollDiagAt: Date?
+    private var commandTypedDuringScan: (target: NotesBridge.SelectionSnapshot, token: String)?
     private func poll() {
         UrlTitleLinker.cancelIfTargetChanged()
         // AX 始终独立工作；斜杠、Markdown、URL 各自读取实时开关。
@@ -1413,19 +1411,25 @@ final class AXSlashWatcher {
         }
 
         // 通道 0：/ 建议下拉（ProNotes 同款：输入 / 即弹命令菜单，持续输入过滤、点选执行）
+        #if NC_APP
+        let delegate = NSApp.delegate as? AppDelegate
+        if slashGlobal, let terminated = Self.terminatedSlashToken(tail) {
+            delegate?.ensureNotesTemplatesLoaded()
+            if delegate?.isCheckingNotesTemplateCommands == true, NotesBridge.shared.canIdentifyNoteWithoutPrompt,
+               let target = NotesBridge.shared.readTextSnapshot() {
+                commandTypedDuringScan = (target, String(tail.suffix(terminated.deleteCount)))
+            }
+        }
+        #endif
         if slashGlobal, let q = Self.activeSlashQuery(tail) {
             #if NC_APP
-            let delegate = NSApp.delegate as? AppDelegate
             delegate?.ensureNotesTemplatesLoaded()
-            let awaitingTemplateScan = delegate?.isCheckingNotesTemplateCommands == true
-            #else
-            let awaitingTemplateScan = false
             #endif
-            let items = Self.suggestCandidates(for: q)
-            SlashSuggestPanel.shared.update(items: items, query: q,
-                                            cursorRect: NotesBridge.shared.cursorScreenRect(),
-                                            awaitingTemplateScan: awaitingTemplateScan)
+            SlashSuggestPanel.shared.update(query: q, cursorRect: NotesBridge.shared.cursorScreenRect())
             pollDiagAt = nil
+        } else if slashGlobal, let deferred = commandTypedDuringScan, NotesBridge.shared.isCurrent(deferred.target) {
+            SlashSuggestPanel.shared.update(query: deferred.token, cursorRect: NotesBridge.shared.cursorScreenRect(),
+                                            requiresConfirmation: true)
         } else if SlashSuggestPanel.shared.isVisible {
             SlashSuggestPanel.shared.hide()
         }
@@ -1442,12 +1446,12 @@ final class AXSlashWatcher {
         // 唯一识别通道；与菜单点击通过 NotesCommandExecution 仲裁写入。
         if slashGlobal, let hit = Self.matchAXSlashTail(tail) {
             #if NC_APP
-            if let delegate = NSApp.delegate as? AppDelegate, delegate.isCheckingNotesTemplateCommands {
-                delegate.ensureNotesTemplatesLoaded()
-                return
-            }
+            delegate?.ensureNotesTemplatesLoaded()
+            guard delegate?.isCheckingNotesTemplateCommands != true else { return }
             #endif
             guard let target = NotesBridge.shared.readTextSnapshot() else { return }
+            guard commandTypedDuringScan?.target.matches(target) != true else { return }
+            commandTypedDuringScan = nil
             cooldown = true
             pollDiagAt = nil
             NCLog.log("AX 通道命中斜杠：\(String(tail.suffix(24))) → \(hit.cmd.name)")
@@ -1548,14 +1552,19 @@ final class AXSlashWatcher {
 
     /// 从光标前文本尾部匹配 “/命令 + 终止符”（全角 ／ 归一为半角）
     nonisolated static func matchAXSlashTail(_ tail: String) -> (cmd: SlashCommand, deleteCount: Int)? {
+        guard let token = terminatedSlashToken(tail), let command = matchSlashToken(token.query) else { return nil }
+        return (command, token.deleteCount)
+    }
+
+    nonisolated private static func terminatedSlashToken(_ tail: String) -> (query: String, deleteCount: Int)? {
         guard let last = tail.last, last == " " || last == "\n" || last == "\t" else { return nil }
         let body = String(tail.dropLast()).replacingOccurrences(of: "／", with: "/")
         guard let slashIdx = body.lastIndex(of: "/") else { return nil }
         let before = String(body[..<slashIdx])
         guard !before.hasSuffix(":"), !before.hasSuffix("/"), !slashBelongsToURL(before: before) else { return nil }
         let trigger = String(body[slashIdx...])
-        guard trigger.count > 1, let cmd = matchSlashToken(trigger) else { return nil }
-        return (cmd, trigger.count + 1)   // +1 = 终止符
+        guard trigger.count > 1, !trigger.contains(where: \.isWhitespace) else { return nil }
+        return (trigger, trigger.count + 1)
     }
 
     /// 行首 Markdown 匹配：光标前文本 = [<行首>]# + 空格，且行内只有 token 本身
@@ -1595,6 +1604,7 @@ final class AXSlashWatcher {
         guard !SlashQuery.isCategory(trigger) else { return nil }
         let token = String(trigger.dropFirst()).lowercased()
         let cmds = buildSlashCommands()
+        guard !SlashQuery.requiresExplicitSelection(trigger, commands: cmds) else { return nil }
         let matches = SlashQuery.exactMatches(token, in: cmds)
         // A template may share a name or normalized alias with a command. Only
         // an explicit menu choice can choose between the two.

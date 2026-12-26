@@ -79,7 +79,8 @@ enum LocalAIProbe {
 struct PromptTextView: NSViewRepresentable {
     @Binding var text: String
     var commands: () -> [SlashCommand]
-    var onSuggestions: ([SlashCommand], Int?) -> Void
+    var isScanningTemplates: () -> Bool = { false }
+    var onSuggestions: ([SlashCommand], Int?, ((SlashCommand) -> Void)?) -> Void
     var onMove: (Int) -> Void
     var onAccept: (SlashCommand) -> Void
     var canAcceptWithKey: (SlashCommand) -> Bool = { _ in true }
@@ -131,30 +132,39 @@ struct PromptTextView: NSViewRepresentable {
         var suggestions: [SlashCommand] = []
         var active = false
         var suggestionsDismissed = false
-        private var currentQuery: String?
+        private var presentedText: String?
+        private var presentedRange: NSRange?
+        private var presentedScan = false
+        private var presentedNeedsChoice = false
+        private var presentationID = UUID()
 
         init(_ p: PromptTextView) {
             parent = p
             super.init()
             NotificationCenter.default.addObserver(self, selector: #selector(templatesDidChange),
                                                   name: TemplateStore.notesChangedNotification, object: nil)
+            NotificationCenter.default.addObserver(self, selector: #selector(templatesDidChange),
+                                                  name: .init("nc.storeAvailable"), object: nil)
         }
 
         deinit { NotificationCenter.default.removeObserver(self) }
 
         @objc private func templatesDidChange() {
-            guard Thread.isMainThread else {
-                DispatchQueue.main.async { [weak self] in self?.templatesDidChange() }
-                return
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.suggestionsDismissed, let tv = self.textView else { return }
+                self.refreshSuggestions(tv)
             }
-            guard !suggestionsDismissed, let tv = textView else { return }
-            refreshSuggestions(tv)
         }
 
         func textDidChange(_ n: Notification) {
             guard let tv = textView else { return }
             parent.text = tv.string
             suggestionsDismissed = false
+            refreshSuggestions(tv)
+        }
+
+        func textViewDidChangeSelection(_ notification: Notification) {
+            guard !suggestionsDismissed, let tv = textView else { return }
             refreshSuggestions(tv)
         }
 
@@ -174,24 +184,37 @@ struct PromptTextView: NSViewRepresentable {
             let query = "/" + token
             let commands = parent.commands()
             let explicit = SlashQuery.requiresExplicitSelection(query, commands: commands)
+            let scanning = parent.isScanningTemplates()
+            let sameInput = presentedText == tv.string && presentedRange == range
+            let needsChoice = explicit || scanning || (sameInput && presentedNeedsChoice)
+            let hasTerminatedToken = token.hasSuffix(" ") &&
+                !token.trimmingCharacters(in: .whitespaces).contains(where: \.isWhitespace)
             guard !token.contains("\n"), !token.contains("\t"),
-                  explicit || !token.contains(where: { $0.isWhitespace }) else { close(); return }
+                  explicit || !token.contains(where: \.isWhitespace) || (needsChoice && hasTerminatedToken)
+            else { close(); return }
             let filtered = SlashQuery.candidates(for: query, commands: commands)
-            let sameRows = suggestions.count == filtered.count && zip(suggestions, filtered).allSatisfy {
-                $0.name == $1.name && $0.alias == $1.alias && $0.group == $1.group
-            }
-            let reset: Int? = currentQuery != query || !sameRows ? (explicit ? -1 : 0) : nil
-            currentQuery = query
+            let changed = !sameInput || presentedNeedsChoice != needsChoice ||
+                presentedScan != scanning || suggestions.map(\.id) != filtered.map(\.id)
+            if changed { presentationID = UUID() }
+            let presentation = presentationID
+            presentedText = tv.string
+            presentedRange = range
+            presentedScan = scanning
+            presentedNeedsChoice = needsChoice
             suggestions = filtered
             active = !filtered.isEmpty
-            parent.onSuggestions(filtered, reset)
+            parent.onSuggestions(filtered, changed ? (needsChoice ? -1 : 0) : nil) { [weak self] command in
+                self?.accept(command, presentation: presentation)
+            }
         }
 
         private func close() {
             active = false
-            currentQuery = nil
+            presentationID = UUID()
+            presentedText = nil
+            presentedRange = nil
             suggestions = []
-            parent.onSuggestions([], nil)
+            parent.onSuggestions([], nil, nil)
         }
 
         func textView(_ tv: NSTextView, doCommandBy selector: Selector) -> Bool {
@@ -199,10 +222,10 @@ struct PromptTextView: NSViewRepresentable {
             if active && !suggestions.isEmpty {
                 switch selector {
                 case #selector(NSResponder.moveUp(_:)):
-                    parent.onMove(-1)
+                    if !presentedScan && !parent.isScanningTemplates() { parent.onMove(-1) }
                     return true
                 case #selector(NSResponder.moveDown(_:)):
-                    parent.onMove(1)
+                    if !presentedScan && !parent.isScanningTemplates() { parent.onMove(1) }
                     return true
                 case #selector(NSResponder.insertTab(_:)):
                     return acceptCurrent()
@@ -233,11 +256,20 @@ struct PromptTextView: NSViewRepresentable {
             guard suggestions.indices.contains(idx) else { return true }
             let cmd = suggestions[idx]
             guard parent.canAcceptWithKey(cmd) else { return false }
+            accept(cmd, presentation: presentationID)
+            return true
+        }
+
+        private func accept(_ cmd: SlashCommand, presentation: UUID) {
+            guard active, presentation == presentationID, let tv = textView, !tv.hasMarkedText(),
+                  tv.string == presentedText, tv.selectedRange() == presentedRange,
+                  !presentedScan, !parent.isScanningTemplates(),
+                  suggestions.contains(where: { $0.id == cmd.id }),
+                  parent.commands().contains(where: { $0.id == cmd.id }), !parent.isScanningTemplates() else { return }
             suggestionsDismissed = true
             active = false
             suggestions = []
             parent.onAccept(cmd)
-            return true
         }
     }
 }
@@ -299,6 +331,7 @@ struct PanelView: View {
     @State private var prompt = ""
     @State private var notesAccessIssue: NotesAccessIssue?
     @State private var suggestions: [SlashCommand] = []
+    @State private var acceptSlash: ((SlashCommand) -> Void)?
     @State private var selectedIdx = 0
     /// 当前生效模型配置（设置页切换后经通知实时刷新）
     @State private var destination = ""
@@ -487,11 +520,12 @@ struct PanelView: View {
     // MARK: 斜杠命令建议菜单
 
     private var suggestionsMenu: some View {
-        ScrollViewReader { proxy in
+        let accept = acceptSlash
+        return ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(suggestions.enumerated()), id: \.offset) { i, cmd in
-                        Button { perform(cmd) } label: {
+                        Button { accept?(cmd) } label: {
                             HStack(spacing: 8) {
                                 Text(cmd.displayName)
                                     .font(.system(size: 12, weight: .medium))
@@ -536,11 +570,21 @@ struct PanelView: View {
                 ZStack(alignment: .topLeading) {
                 PromptTextView(text: $prompt,
                                commands: {
+                                   #if NC_APP
                                    (NSApp.delegate as? AppDelegate)?.ensureNotesTemplatesLoaded()
+                                   #endif
                                    return buildSlashCommands()
                                },
-                               onSuggestions: { list, reset in
+                               isScanningTemplates: {
+                                   #if NC_APP
+                                   (NSApp.delegate as? AppDelegate)?.isCheckingNotesTemplateCommands == true
+                                   #else
+                                   false
+                                   #endif
+                               },
+                               onSuggestions: { list, reset, accept in
                                    suggestions = list
+                                   acceptSlash = accept
                                    if let reset { selectedIdx = reset }
                                },
                                onMove: { delta in
