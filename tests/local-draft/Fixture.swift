@@ -74,6 +74,28 @@ struct Fixture {
     private static let source = "We can ship 300 units by Jan 12 if artwork is approved by Jan 5. Freight is not included."
 
     static func main() async {
+        #if NC_CHROME_FIELD_DEVELOPMENT
+        if BrowserLocalDraftWindow.isRequested {
+            let text = BrowserLocalDraftWindow.receiveSource()
+            guard text == source, let root = ProcessInfo.processInfo.environment["NC_BROWSER_DRAFT_FIXTURE"] else { exit(2) }
+            let directory = URL(fileURLWithPath: root)
+            do {
+                try Data("independent".utf8).write(to: directory.appendingPathComponent("started"))
+                for _ in 0..<150 {
+                    if FileManager.default.fileExists(atPath: directory.appendingPathComponent("port-closed").path) {
+                        try Data("source received".utf8).write(to: directory.appendingPathComponent("survived"))
+                        return
+                    }
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+            } catch { exit(2) }
+            exit(2)
+        }
+        if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--browser-draft-parent" {
+            setenv("NC_BROWSER_DRAFT_FIXTURE", CommandLine.arguments[2], 1)
+            exit(BrowserLocalDraftWindow.spawn(source) == nil ? 2 : 0)
+        }
+        #endif
         do { try await run() } catch {
             fputs("Local draft fixture: \(error)\n", stderr)
             exit(1)
@@ -101,6 +123,24 @@ struct Fixture {
         try await state(store: store, mapping: mapping, port: port, output: output, work: work)
         try await browserRecovery(store: store, output: output)
         try await serviceRecoveryAndRevision(store: store, independent: LocalMemoryStore(directory: directory, key: { try key.use($0) }))
+        #if NC_CHROME_FIELD_DEVELOPMENT
+        let handoff = work.appendingPathComponent("process-handoff")
+        try FileManager.default.createDirectory(at: handoff, withIntermediateDirectories: false)
+        let parent = Process()
+        parent.executableURL = Bundle.main.executableURL
+        parent.arguments = ["--browser-draft-parent", handoff.path]
+        try parent.run()
+        parent.waitUntilExit()
+        try check(parent.terminationStatus == 0, "Chrome draft process did not start")
+        try await eventually("independent draft received source") {
+            FileManager.default.fileExists(atPath: handoff.appendingPathComponent("started").path)
+        }
+        try Data().write(to: handoff.appendingPathComponent("port-closed"))
+        try await eventually("draft owner survived native host exit") {
+            FileManager.default.fileExists(atPath: handoff.appendingPathComponent("survived").path)
+        }
+        print("Chrome development host: opted-in draft child received source over a private socket and survived native host process exit")
+        #endif
         print("Native fixture passed T01–T10 synthetic coverage. Physical foreground and real inference are separate.")
     }
 
