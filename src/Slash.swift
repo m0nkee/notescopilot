@@ -1202,16 +1202,11 @@ private static func executeGlobalSlash(_ cmd: SlashCommand, target: NotesBridge.
     case .run(let instruction):
         #if NC_APP
         guard let delegate = NSApp.delegate as? AppDelegate else { return }
-        let engine = delegate.engine
-        let context = NotesBridge.shared.readContextAroundCursor()
-        engine.setContext(context?.text ?? "", source: context?.source ?? "", noteID: target.noteID)
-        engine.autoInsertNext = true
         let writeTarget = NSWorkspace.shared.frontmostApplication.flatMap {
             SelectionScope.allowsResultWrite(in: $0) ? InstructionInsertionTarget.capture(in: $0, notesSelection: target) : nil
         }
-        engine.nextWriteTarget = writeTarget
         delegate.revealPanel(captureContext: false)
-        engine.run(prompt: instruction.prompt(for: engine.noteContext), writebackTarget: target, resultTarget: writeTarget)
+        delegate.engine.runNotesCommand(instruction, target: target, resultTarget: writeTarget)
         #endif
     case .insertTemplate:
         break // 模板已在删除命令之前绑定原始目标并执行。

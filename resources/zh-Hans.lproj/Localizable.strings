@@ -728,3 +728,5 @@
 "Chrome Web Fields: NotesCopilot was updated or moved. Repair the Chrome connection in Settings." = "Chrome 网页字段：NotesCopilot 已更新或移动，请在设置中修复 Chrome 连接。";
 "Chrome Web Fields: Another Chrome host registration uses this name. Review it before enabling." = "Chrome 网页字段：已有其他同名 Chrome 宿主注册，请先核查其来源。";
 "Chrome Web Fields: The Chrome host registration folder is unavailable. Check its permissions." = "Chrome 网页字段：Chrome 宿主注册目录不可访问，请检查路径与权限。";
+
+"Notes slash command · instruction and %lld source characters" = "备忘录斜杠命令 · 指令及 %lld 字原稿";

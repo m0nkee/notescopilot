@@ -499,6 +499,7 @@ final class ChatEngine: ObservableObject {
     var sessionNotice: String? { sessionChange?.label }
     @Published private(set) var canRetry = false
     @Published private(set) var canContinue = false
+    @Published private(set) var notesCommandContextCount: Int?
 
     private var contextNoteID: String?
     private var sessionProfileIdentity: String?
@@ -511,6 +512,7 @@ final class ChatEngine: ObservableObject {
         let target: NotesBridge.SelectionSnapshot?
         let resultTarget: InstructionInsertionTarget?
         let review: Bool
+        let isolatedNotesCommand: Bool
         let profileIdentity: String
     }
     private var lastRequest: LastRequest?
@@ -679,6 +681,7 @@ final class ChatEngine: ObservableObject {
     }
 
     private func persistSession() {
+        guard notesCommandContextCount == nil else { return }
         guard continuous, !history.isEmpty || !output.isEmpty else { ChatSessionStore.clear(); return }
         let record = ChatSessionRecord(
             history: history.compactMap { message in
@@ -726,6 +729,7 @@ final class ChatEngine: ObservableObject {
         canRetry = false
         canContinue = false
         responseState = nil
+        notesCommandContextCount = nil
         sessionChange = nil
         promptTokens = 0
         completionTokens = 0
@@ -783,6 +787,12 @@ final class ChatEngine: ObservableObject {
             }
         } catch { lastError = error.localizedDescription; return }
         let prefix = continuing ? output : ""
+        if previous.isolatedNotesCommand {
+            start(prompt: previous.prompt, writebackTarget: previous.target,
+                  resultTarget: previous.resultTarget, continuationPrefix: prefix,
+                  notesCommandContext: previous.context)
+            return
+        }
         noteContext = previous.context
         contextSource = previous.source
         contextNoteID = previous.noteID
@@ -818,27 +828,43 @@ final class ChatEngine: ObservableObject {
               resultTarget: resultTarget ?? nextWriteTarget, continuationPrefix: "")
     }
 
+    /// A command typed in Notes uses the verified note snapshot. Unsent panel
+    /// input, attachments and conversation history belong to the panel's next turn.
+    func runNotesCommand(_ instruction: WritingInstruction, target: NotesBridge.SelectionSnapshot,
+                         resultTarget: InstructionInsertionTarget? = nil) {
+        let context = NotesBridge.context(in: target)?.text ?? ""
+        start(prompt: instruction.prompt(for: context), writebackTarget: target,
+              resultTarget: resultTarget, continuationPrefix: "", notesCommandContext: context)
+    }
+
     private func start(prompt raw: String, writebackTarget: NotesBridge.SelectionSnapshot?,
-                       resultTarget: InstructionInsertionTarget?, continuationPrefix: String) {
+                       resultTarget: InstructionInsertionTarget?, continuationPrefix: String,
+                       notesCommandContext: String? = nil) {
         let prompt = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return }
-        submittedPrompt = prompt
-        let reviewOnCompletion = autoInsertNext
+        let isNotesCommand = notesCommandContext != nil
+        if !isNotesCommand { submittedPrompt = prompt }
+        let reviewOnCompletion = isNotesCommand || autoInsertNext
         stop()
         outputWriteTarget = nil
         let configuration: AIRequestConfiguration
         do { configuration = try AIRequestConfiguration.current() }
         catch { lastError = error.localizedDescription; responseState = .invalidConfiguration; return }
-        guard images.count <= ImageAttachment.maximumCount else {
+        let sentImages = isNotesCommand ? [] : images
+        guard sentImages.count <= ImageAttachment.maximumCount else {
             lastError = L10n.format("You can attach up to %lld images per request.", ImageAttachment.maximumCount); return
         }
-        if let previous = sessionProfileIdentity, previous != configuration.profileIdentity {
-            history = []
-            totalPromptTokens = 0
-            totalCompletionTokens = 0
-            sessionChange = .profile
+        if !isNotesCommand {
+            if let previous = sessionProfileIdentity, previous != configuration.profileIdentity {
+                history = []
+                totalPromptTokens = 0
+                totalCompletionTokens = 0
+                sessionChange = .profile
+            }
+            sessionProfileIdentity = configuration.profileIdentity
         }
-        sessionProfileIdentity = configuration.profileIdentity
+        let context = (notesCommandContext ?? noteContext).trimmingCharacters(in: .whitespacesAndNewlines)
+        notesCommandContextCount = isNotesCommand ? context.count : nil
         output = continuationPrefix
         lastError = nil
         busy = true
@@ -849,17 +875,17 @@ final class ChatEngine: ObservableObject {
         completionTokens = 0
         tokensEstimated = false
 
-        let context = noteContext.trimmingCharacters(in: .whitespacesAndNewlines)
         var user = prompt
         if !context.isEmpty { user = "【笔记上下文】\n\(context)\n\n【任务】\n\(prompt)" }
-        let images = self.images
+        let images = sentImages
         var userForHistory = user
         if !images.isEmpty { userForHistory += "\n[本轮附带 \(images.count) 张图片]" }
-        lastRequest = LastRequest(prompt: prompt, context: noteContext, source: contextSource,
-            noteID: contextNoteID, images: images, target: writebackTarget, resultTarget: resultTarget, review: reviewOnCompletion,
-            profileIdentity: configuration.profileIdentity)
-        let requestHistory = history
-        let requestContinuous = continuous
+        lastRequest = LastRequest(prompt: prompt, context: isNotesCommand ? context : noteContext,
+            source: isNotesCommand ? "" : contextSource, noteID: isNotesCommand ? nil : contextNoteID,
+            images: images, target: writebackTarget, resultTarget: resultTarget, review: reviewOnCompletion,
+            isolatedNotesCommand: isNotesCommand, profileIdentity: configuration.profileIdentity)
+        let requestHistory = isNotesCommand ? [] : history
+        let requestContinuous = !isNotesCommand && continuous
         var messages = Self.buildMessages(system: configuration.systemPrompt, history: requestHistory,
             userText: user, images: images, continuous: requestContinuous)
         if !continuationPrefix.isEmpty {
@@ -894,8 +920,10 @@ final class ChatEngine: ObservableObject {
                 self.promptTokens = result.promptTokens == 0 ? promptEstimate : result.promptTokens
                 self.completionTokens = result.completionTokens == 0 ? TokenMath.estimate(String(result.output.dropFirst(continuationPrefix.count))) : result.completionTokens
                 self.tokensEstimated = result.promptTokens == 0 || result.completionTokens == 0
-                self.totalPromptTokens += self.promptTokens
-                self.totalCompletionTokens += self.completionTokens
+                if !isNotesCommand {
+                    self.totalPromptTokens += self.promptTokens
+                    self.totalCompletionTokens += self.completionTokens
+                }
             }
             // 不完整结果保留附件供重试，不能进入正式历史或写回 review。
             if completed {

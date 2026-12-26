@@ -683,6 +683,10 @@ struct PanelView: View {
 
     private var outputSection: some View {
         VStack(alignment: .leading, spacing: 6) {
+            if let count = engine.notesCommandContextCount {
+                Text(L10n.format("Notes slash command · instruction and %lld source characters", Int64(count)))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             HStack(spacing: 8) {
                 Text(engine.responseStatus.isEmpty ? L10n.text("Result") : engine.responseStatus)
                     .font(.caption).foregroundColor(.secondary)
