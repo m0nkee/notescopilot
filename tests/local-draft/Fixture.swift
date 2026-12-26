@@ -1179,6 +1179,10 @@ struct Fixture {
         try check(session.duplicate == nil && session.visibleRecords.contains { $0.text == saved } &&
             session.visibleRecords.contains { $0.text == disallowed }, "Literal lookup did not surface both separately saved notes")
         try snapshot(tools, size: narrow, "13-local-memory-conflict-zh", output)
+        session.query = "PRJ42 联系人 验收"
+        try check(session.visibleRecords.contains { $0.text == saved } &&
+            session.visibleRecords.contains { $0.text == disallowed }, "Neutral fuzzy lookup excluded one polarity")
+        try snapshot(tools, size: narrow, "14-local-memory-neutral-zh", output)
         try check(session.checked.isEmpty && session.snapshot?.items.contains(topicRecord) == true &&
             packets().count == initialRequests + 2, "Duplicate actions altered an unrelated record or generated a draft")
         session.invalidateSelection()

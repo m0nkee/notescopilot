@@ -58,6 +58,10 @@ enum LocalMemoryMatching {
         "has", "into", "just", "may", "must", "off", "onto", "out", "per", "than", "too", "upon", "via", "was", "were"]
     private static let codePunctuation = CharacterSet(charactersIn: "`[]{}<>=_*^&|\\")
 
+    // Preserve punctuation between digits. Changing it can change a value.
+    private static let clausePunctuation = try! NSRegularExpression(pattern: #"(?<!\d)[,:;、]|[,:;、](?!\d)"#)
+    private static let currencySpacing = try! NSRegularExpression(pattern: #"\s+(?=[$€£¥])|(?<=[$€£¥])\s+(?=[0-9])"#)
+
     /// Derived only from the currently open snapshot and shared by browsing and recall.
     struct Library {
         private let entries: [(record: LocalMemoryRecord, folded: String, profile: Profile)]
@@ -97,9 +101,11 @@ enum LocalMemoryMatching {
 
         func suggest(selection: String, intent: String?, skill: String?) -> [Suggestion] {
             let selected = Profile(selection)
+            let selectedRelations = LocalMemoryRelations(selected.folded)
             let intent = intent.map(Profile.init)
             let explicitRelations = intent.map { LocalMemoryRelations($0.folded) }
-            var queries: [(Source, Profile, LocalMemoryRelations)] = [(.selection, selected, LocalMemoryRelations(selected.folded))]
+            let changesProject = intent?.signals.changesProject(from: selected.signals) == true
+            var queries: [(Source, Profile, LocalMemoryRelations)] = changesProject ? [] : [(.selection, selected, selectedRelations)]
             if let intent, let explicitRelations { queries.append((.intent, intent, explicitRelations)) }
             if let skill {
                 let profile = Profile(skill)
@@ -107,17 +113,31 @@ enum LocalMemoryMatching {
             }
             var matches: [(suggestion: Suggestion, score: Int, directIntent: Bool, order: Int)] = []
             for (order, entry) in entries.enumerated() {
-                if let intent, intent.signals.conflicts(with: entry.profile.signals, fallback: selected.signals) { continue }
+                if let intent {
+                    let context = entry.profile.signals
+                    if intent.signals.conflicts(with: context, fallback: selected.signals) { continue }
+                    if changesProject, intent.signals.projects.isDisjoint(with: context.projects),
+                       intent.signals.identifiers.isDisjoint(with: context.identifiers) { continue }
+                }
+                var cached: LocalMemoryRelations?
+                func candidateRelations() -> LocalMemoryRelations {
+                    if let cached { return cached }
+                    let parsed = LocalMemoryRelations(entry.profile.folded)
+                    cached = parsed
+                    return parsed
+                }
                 var best: (source: Source, terms: [String], score: Int)?
                 for (source, query, relations) in queries {
+                    let fallback = source == .selection ? nil : (changesProject ? intent?.signals : selected.signals)
                     guard let match = evidence(in: entry.profile, for: query, relations: relations,
-                                               fallback: source == .selection ? nil : selected.signals) else { continue }
+                                               fallback: fallback, candidateRelations: candidateRelations) else { continue }
                     if best?.source == .intent { continue }
                     if source != .intent, let best, (best.score, best.source.rawValue) >= (match.score, source.rawValue) { continue }
                     best = (source, match.terms, match.score)
                 }
                 if let best {
-                    if best.source != .intent && explicitRelations?.conflicts(withText: entry.profile.folded) == true { continue }
+                    if best.source != .intent && explicitRelations?.conflicts(with: candidateRelations()) == true { continue }
+                    if best.source != .selection && !changesProject && selectedRelations.conflicts(with: candidateRelations()) { continue }
                     matches.append((Suggestion(record: entry.record, source: best.source, terms: best.terms),
                                     best.score, best.source == .intent, order))
                 }
@@ -129,7 +149,8 @@ enum LocalMemoryMatching {
         }
 
         private func evidence(in snippet: Profile, for query: Profile, relations: LocalMemoryRelations,
-                              fallback: LocalMemorySignals? = nil) -> (terms: [String], score: Int)? {
+                              fallback: LocalMemorySignals? = nil,
+                              candidateRelations: (() -> LocalMemoryRelations)? = nil) -> (terms: [String], score: Int)? {
             guard !query.signals.conflicts(with: snippet.signals, fallback: fallback) else { return nil }
             let identifiers = query.signals.identifiers.intersection(snippet.signals.identifiers).sorted()
             let projects = query.signals.projects.intersection(snippet.signals.projects).sorted()
@@ -153,18 +174,20 @@ enum LocalMemoryMatching {
             let anchorScore = (identifiers.isEmpty ? 0 : 7) + (projects.isEmpty ? 0 : 4)
                 + (matchedVersion ? 3 : 0) + (matchedEnvironment ? 3 : 0)
             if query.terms.isEmpty, !anchors.isEmpty {
-                return relations.conflicts(withText: snippet.folded) ? nil : (Array(anchors.prefix(2)), anchorScore)
+                return relations.conflicts(with: candidateRelations?() ?? LocalMemoryRelations(snippet.folded))
+                    ? nil : (Array(anchors.prefix(2)), anchorScore)
             }
             let hasContext = !anchors.isEmpty
             let coverage = shared.reduce(0) { $0 + $1.coverageWeight }
             let rarePhrase = coverage * 2 >= query.coverageWeight
                 && focus.contains { $0.han && $0.text.count >= 4 && frequency[$0, default: 0] <= 2 }
             let distinctTerms = focus.count >= 2 && focusScore >= 5 && coverage * 3 >= query.coverageWeight
-            guard distinctTerms || rarePhrase || (hasContext && focusScore >= 3) else { return nil }
+            let shortModelQuery = !identifiers.isEmpty && focusScore >= 2 && query.coverageWeight <= 2
+            guard distinctTerms || rarePhrase || (hasContext && focusScore >= 3) || shortModelQuery else { return nil }
             // Without a name or ID, a widely repeated piece of boilerplate cannot
             // supply all of the evidence for every match.
             guard hasContext || focus.contains(where: { frequency[$0, default: 0] <= max(2, entries.count / 5) }) else { return nil }
-            guard !relations.conflicts(withText: snippet.folded) else { return nil }
+            guard !relations.conflicts(with: candidateRelations?() ?? LocalMemoryRelations(snippet.folded)) else { return nil }
             let reasons = Array((Array(focus.prefix(1)).map(\.text) + anchors + focus.dropFirst().map(\.text)).prefix(2))
             return (reasons, focusScore * 3 + anchorScore)
         }
@@ -379,9 +402,15 @@ enum LocalMemoryMatching {
         }
     }
 
-    /// Very short phrases can still have a narrow cosmetic match.
+    /// Preserve word order and numeric meaning while normalizing presentation.
     private static func variant(_ text: String) -> String? {
-        var phrase = text
+        var phrase = text.folding(options: .widthInsensitive, locale: Locale(identifier: "en_US_POSIX"))
+        phrase = LocalMemoryRelations.canonicalScalars(phrase)
+        phrase = LocalMemorySignals.replacing(clausePunctuation, in: phrase, with: ",")
+        phrase = LocalMemorySignals.replacing(currencySpacing, in: phrase, with: "")
+        if let courtesy = ["请帮忙", "请", "麻烦"].first(where: { phrase.hasPrefix($0) }) {
+            phrase = String(phrase.dropFirst(courtesy.count)).trimmingCharacters(in: .whitespaces)
+        }
         if phrase.last == "。" || phrase.last == "！" || phrase.last == "？" {
             phrase.removeLast()
         }

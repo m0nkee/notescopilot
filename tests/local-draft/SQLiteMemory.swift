@@ -49,8 +49,75 @@ struct SQLiteMemoryFixture {
         try await migrationErrors(root)
         matchingQuality()
         relationalMatching()
+        typedMatching()
         matching()
         print("SQLite memory: fresh install, row CRUD, integrity, locking, migration and interruption recovery passed")
+    }
+
+    private static func typedMatching() {
+        let invoice = LocalMemoryRecord(text: "松谷项目 MR24 的运输费为 350 元，搬运费未含税。")
+        let foreign = LocalMemoryRecord(text: "浅石项目 SD77 的运输费为 350 元，搬运费未含税。")
+        let otherCount = LocalMemoryRecord(text: "松谷项目 MR24 订购18台时运输费另计。")
+        let sameCount = LocalMemoryRecord(text: "松谷项目 MR24 订购12台时运输费另计。")
+        let library = LocalMemoryMatching.Library([foreign, otherCount, invoice, sameCount])
+        let order = "松谷项目 MR24 订购12台，运输费怎么算？"
+        for matches in [library.suggest(selection: order, intent: nil, skill: nil).map(\.record),
+                        library.suggest(selection: order, intent: "运输费怎么算", skill: nil).map(\.record),
+                        library.search(order)] {
+            precondition(matches.contains(invoice) && matches.contains(sameCount), "A missing or complementary field hid a valid result")
+            precondition(!matches.contains(otherCount) && !matches.contains(foreign), "A conflicting count or project was returned")
+        }
+        let monetary = "松谷项目 MR24 的运输费为 360 元"
+        precondition(!library.search(monetary).contains(invoice), "Different prices of the same charge must be distinguished")
+        let neutral = "松谷项目 MR24 搬运费税费"
+        precondition(library.search(neutral).contains(invoice), "Neutral lookup hid the tax exclusion")
+        let short = LocalMemoryRecord(text: "松谷项目 MR24 的运费未含税。")
+        precondition(LocalMemoryMatching.Library([short]).search("松谷项目 MR24 运费") == [short])
+        let noAutomatic = LocalMemoryRecord(text: "生产环境禁止自动重启数据库，仍可手动检查。")
+        let automatic = LocalMemoryRecord(text: "生产环境允许自动重启数据库，仍可手动检查。")
+        let operations = LocalMemoryMatching.Library([automatic, noAutomatic])
+        precondition(operations.search("生产环境 自动重启数据库").contains(noAutomatic))
+        precondition(operations.suggest(selection: noAutomatic.text, intent: "重启数据库的规则", skill: nil).map(\.record) == [noAutomatic],
+                     "Neutral intent discarded the selected prohibition")
+        let limited = "生产环境只允许手动重启数据库。"
+        precondition(!operations.suggest(selection: limited, intent: "梳理重启数据库流程", skill: nil)
+            .contains { $0.record == automatic }, "Implicit project continuity discarded the selected limit")
+        let prohibited = LocalMemoryRecord(text: "生产环境禁止手动执行回滚数据库。")
+        let protected = LocalMemoryMatching.Library([prohibited])
+        precondition(protected.search("生产环境 手动执行 回滚数据库") == [prohibited])
+        precondition(protected.search("生产环境允许手动回滚数据库。").isEmpty, "Explicit opposing permissions passed")
+        let english = LocalMemoryRecord(text: "Project Haven XT7 freight is USD 450 and excludes unloading.")
+        let englishLibrary = LocalMemoryMatching.Library([english])
+        precondition(englishLibrary.search("Project Haven XT7 order 18 units freight") == [english],
+                     "A currency prefix looked like a second model")
+        let quoted = LocalMemoryRecord(text: "Project Haven XT7 freight is USD 450.")
+        let itsLibrary = LocalMemoryMatching.Library([quoted])
+        precondition(itsLibrary.search("Project Haven XT7 freight is 450.00 USD") == [quoted])
+        precondition(itsLibrary.search("Project Haven XT7 freight is 470 USD").isEmpty)
+        let switchProject = LocalMemoryRecord(text: "榆桥项目 HX25 允许重启数据库。")
+        let oldTopic = LocalMemoryRecord(text: "禁止重启数据库时请留存交接记录。")
+        let switchLibrary = LocalMemoryMatching.Library([switchProject, oldTopic])
+        precondition(switchLibrary.suggest(selection: "雪岭项目 EH37 禁止重启数据库。", intent: "榆桥项目 HX25 的重启数据库规则",
+                                          skill: nil).map(\.record) == [switchProject],
+                     "An explicit project change inherited an unrelated restriction")
+
+        let receipt = LocalMemoryRecord(text: "冷杉器材约在 2027-03-16 从南门寄出，保留纸质运单和装箱清单。")
+        for date in ["2027-03-16", "2027/03/16", "2027.3.16", "2027年3月16日"] {
+            let conflict = LocalMemoryMatching.duplicate(of: "冷杉器材约在 \(date) 由南门签收，保留纸质运单和装箱清单。",
+                                                         in: [receipt], excluding: nil)
+            let equivalent = LocalMemoryMatching.duplicate(of: "冷杉器材约在 \(date) 从南门寄出，保留纸质运单和装箱清单。",
+                                                           in: [receipt], excluding: nil)
+            precondition(conflict == nil, "ISO-style date was not bound to the event")
+            precondition(equivalent != nil, "An equivalent written date changed the fact")
+        }
+        let price = LocalMemoryRecord(text: "运费为 ¥320，不含上楼搬运费。")
+        precondition(LocalMemoryMatching.duplicate(of: "运费为￥３２０；不含上楼搬运费。",
+                                                  in: [price], excluding: nil)?.exact == false)
+        precondition(LocalMemoryMatching.duplicate(of: "运费为￥３３０；不含上楼搬运费。",
+                                                  in: [price], excluding: nil) == nil)
+        let clean = LocalMemoryRecord(text: "洗滤网。")
+        precondition(LocalMemoryMatching.duplicate(of: "请帮忙洗滤网。", in: [clean], excluding: nil)?.exact == false)
+        print("Typed relations: complementary prices and quantities, neutral lookup, inherited restrictions, ISO date roles and typography checked")
     }
 
     private static func relationalMatching() {
@@ -69,9 +136,15 @@ struct SQLiteMemoryFixture {
             let library = LocalMemoryMatching.Library([record])
             precondition(LocalMemoryMatching.duplicate(of: proposed, in: [record], excluding: nil) == nil,
                          "Conflicting relation offered for replacement: \(proposed)")
+            precondition(library.search(old) == [record], "Literal lookup lost: \(old)")
+        }
+        // Retrieval can reference a complementary event at the same date or a
+        // stricter rule. Assertions, reversed roles/order and incompatible
+        // limits about the same task are still rejected.
+        for (old, proposed) in [conflicts[2], conflicts[3], conflicts[4], conflicts[5], conflicts[7]] {
+            let library = LocalMemoryMatching.Library([LocalMemoryRecord(text: old)])
             precondition(library.suggest(selection: proposed, intent: nil, skill: nil).isEmpty
                          && library.search(proposed).isEmpty, "Conflicting relation passed retrieval: \(proposed)")
-            precondition(library.search(old) == [record], "Literal lookup lost: \(old)")
         }
         let rewordings = [
             ("周三将备用钥匙交给值班室，请留存纸质回执。", "备用钥匙请在周三交给值班室，纸质回执请留存。"),
@@ -130,7 +203,7 @@ struct SQLiteMemoryFixture {
             "Send the signed audit checklist to Iris in production."
         ].map { LocalMemoryRecord(text: $0) }
         let operations = LocalMemoryMatching.Library(operational)
-        precondition(operations.search("production audit checklist send").map(\.id) == [operational[2].id])
+        precondition(Set(operations.search("production audit checklist send").map(\.id)) == Set(operational.dropFirst().map(\.id)))
         precondition(operations.search("Never send") == [operational[1]])
         let broad = (1...5).map { LocalMemoryRecord(text: "Invoice for synthetic supplier \($0) - cash payment") }
         precondition(LocalMemoryMatching.Library(broad).suggest(selection: "Inspect invoice printer drivers", intent: nil, skill: nil).isEmpty)

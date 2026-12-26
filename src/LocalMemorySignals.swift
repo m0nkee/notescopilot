@@ -9,7 +9,6 @@ struct LocalMemorySignals {
     let environments: Set<String>
     let negative: Bool
     let reversingAction: Bool
-    let openQuestion: Bool
     let focusText: String
     private let orderedVersions: [String]
     private let orderedEnvironments: [String]
@@ -26,8 +25,6 @@ struct LocalMemorySignals {
         #"不(?!锈钢|干胶)|未(?!来)|勿|禁止|无须|无需|拒绝|\bno\b(?!\s*\.?\s*\d)|\b(?:not|never|cannot|without|don't|doesn't|mustn't|can't)\b"#)
     private static let reverseActionPattern = try! NSRegularExpression(pattern:
         #"关闭|禁用|停用|撤销|撤回|\b(?:disable|disabled|deactivate|deactivated|revoke|revoked)\b"#)
-    private static let openQuestionPattern = try! NSRegularExpression(pattern:
-        #"是否|能不能|要不要|有没有|可不可以|\bwhether\b|\b(?:can|should|do|does)\s+(?:i|we|it|this)\b"#)
     private static let materialPattern = try! NSRegularExpression(pattern:
         #"(?:[$€£¥￥]\s*|\b(?:usd|eur|cny|rmb|gbp|jpy)\s*)?[+−-]?\d+(?:[.,:/-]\d+)*(?:\s*(?:%|‰|°[cf]|公斤|千克|毫克|毫升|分钟|小时|天|个月|年|月|日|秒|吨|克|升|米|元|美元|英镑|欧元|人民币|件|台|箱|人|次|\b(?:kg|mg|g|ml|l|mm|cm|km|m|ms|s|h|hr|hours?|minutes?|days?|units?|lbs?|oz|usd|eur|cny|rmb|gbp|jpy)\b))?|(?:下|上|本|这)?(?:星期|礼拜|周)[一二三四五六日天]|(?:今|明|昨|后)天"#)
     private static let recipientPattern = try! NSRegularExpression(pattern:
@@ -64,9 +61,10 @@ struct LocalMemorySignals {
             focus.replaceSubrange(range, with: " ")
         }
         projects = names
-        orderedVersions = Self.fragments(Self.versionPattern, in: folded).map(Self.versionKey)
+        let withoutScalars = LocalMemoryRelations.withoutScalars(folded)
+        orderedVersions = Self.fragments(Self.versionPattern, in: withoutScalars).map(Self.versionKey)
         versions = Set(orderedVersions)
-        let unversioned = Self.replacing(Self.versionPattern, in: folded, with: " ")
+        let unversioned = versions.isEmpty ? withoutScalars : Self.replacing(Self.versionPattern, in: withoutScalars, with: " ")
         var models: [String: Set<String>] = [:]
         for match in Self.matches(Self.identifierPattern, in: unversioned) {
             guard let span = Range(match.range, in: unversioned) else { continue }
@@ -89,32 +87,32 @@ struct LocalMemorySignals {
         }
         identifiers = Set(models.keys)
         modelSubjects = models
-        focusText = Self.replacing(Self.versionPattern, in: focus, with: " ")
+        focusText = versions.isEmpty ? focus : Self.replacing(Self.versionPattern, in: focus, with: " ")
         orderedEnvironments = Self.fragments(Self.environmentPattern, in: folded).map(Self.environmentKey)
         environments = Set(orderedEnvironments)
         negative = !Self.matches(Self.negativePattern, in: folded).isEmpty
         reversingAction = !Self.matches(Self.reverseActionPattern, in: folded).isEmpty
-        openQuestion = !Self.matches(Self.openQuestionPattern, in: folded).isEmpty
+    }
+
+    private static func disjoint(_ left: Set<String>, _ right: Set<String>) -> Bool {
+        !left.isEmpty && !right.isEmpty && left.isDisjoint(with: right)
+    }
+
+    func changesProject(from previous: Self) -> Bool {
+        Self.disjoint(projects, previous.projects) || Self.disjoint(identifiers, previous.identifiers) || contradictsModels(previous)
     }
 
     func conflicts(with candidate: Self, fallback: Self? = nil) -> Bool {
-        func contradicts(_ values: Set<String>, _ other: Set<String>) -> Bool {
-            !values.isEmpty && !other.isEmpty && values.isDisjoint(with: other)
-        }
-        let switchesProject = fallback.map {
-            contradicts(projects, $0.projects) || contradicts(identifiers, $0.identifiers) || contradictsModels($0)
-        } ?? false
+        let switchesProject = fallback.map { changesProject(from: $0) } ?? false
         let inherited = switchesProject ? nil : fallback
         let project = projects.isEmpty ? inherited?.projects ?? [] : projects
         let code = identifiers.isEmpty ? inherited?.identifiers ?? [] : identifiers
         let version = versions.isEmpty ? inherited?.versions ?? [] : versions
         let environment = environments.isEmpty ? inherited?.environments ?? [] : environments
-        return contradicts(project, candidate.projects) || contradicts(code, candidate.identifiers)
-            || contradicts(version, candidate.versions) || contradicts(environment, candidate.environments)
+        return Self.disjoint(project, candidate.projects) || Self.disjoint(code, candidate.identifiers)
+            || Self.disjoint(version, candidate.versions) || Self.disjoint(environment, candidate.environments)
             || contradictsModels(candidate) || (modelSubjects.values.allSatisfy(\.isEmpty)
                 && inherited?.contradictsModels(candidate) == true)
-            || (!openQuestion && !candidate.openQuestion
-                && (negative != candidate.negative || reversingAction != candidate.reversingAction))
     }
 
     private func contradictsModels(_ other: Self) -> Bool {
@@ -145,11 +143,12 @@ struct LocalMemorySignals {
     private static func facts(in text: String) -> Facts {
         // Keep literal identifier case and bind numeric quantities to their units.
         let widthFolded = text.folding(options: .widthInsensitive, locale: Locale(identifier: "en_US_POSIX"))
-        let versionless = replacing(versionPattern, in: widthFolded.lowercased(), with: " ")
+        let dated = LocalMemoryRelations.canonicalScalars(widthFolded.lowercased())
+        let versionless = replacing(versionPattern, in: dated, with: " ")
         let measures = fragments(materialPattern, in: versionless).map { replacing(whitespace, in: $0, with: "") }
         let hanMeasures = fragments(hanQuantityPattern, in: text).map { replacing(whitespace, in: $0, with: "") }
         let dates = fragments(englishDatePattern, in: versionless) + fragments(relativeDatePattern, in: text)
-        let originalIDs = fragments(identifierPattern, in: widthFolded).filter { !$0.contains(" ") }
+        let originalIDs = fragments(identifierPattern, in: LocalMemoryRelations.withoutScalars(widthFolded)).filter { !$0.contains(" ") }
         return Facts(measures: measures + hanMeasures, dates: dates, identifiers: originalIDs.sorted())
     }
 

@@ -3,10 +3,15 @@ import Foundation
 /// Keep written constraints attached to nearby text. Comparison requires
 /// evidence for the same binding. Retrieval can also use an unqualified note.
 struct LocalMemoryRelations {
+    private enum Kind: String, CaseIterable {
+        case date, clock, money, count, mass, volume, duration, rate, permission, assertion, state, role
+    }
+
     private struct Binding {
-        let kind: String
+        let kind: Kind
         let value: String
         let scope: String
+        let leadingScope: String
     }
 
     private struct Order {
@@ -15,23 +20,42 @@ struct LocalMemoryRelations {
         let explicit: Bool
     }
 
-    private static let calendar = #"(?:(?:[0-9]{4}年)?[0-9]{1,2}月[0-9]{1,2}[日号]|(?:上|下|本|这)?(?:星期|礼拜|周)[一二三四五六日天]|(?:今|明|昨|后)天|(?<![0-9])[0-9]{1,2}(?:[:：][0-9]{2}|[时点](?:半|[0-9]{1,2}分)?)|\b(?:(?:next|last|this)\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|today|tomorrow|yesterday)\b)"#
-    private static let date = try! NSRegularExpression(pattern: calendar)
+    private static let absolute = #"(?<![a-z0-9.])(?<!版本)(?<!版本[ :：])(?<!构建号)(?<!构建号[ :：])(?<!version )(?<!release )(?<!build )(?<!v )(?:(?:[0-9]{4}[-/.][0-9]{1,2}[-/.][0-9]{1,2})|[0-9]{4}年[0-9]{1,2}月[0-9]{1,2}[日号])(?![0-9.])"#
+    private static let relative = #"[0-9]{1,2}月[0-9]{1,2}[日号]|(?:上|下|本|这)?(?:星期|礼拜|周)[一二三四五六日天]|(?:今|明|昨|后)天|\b(?:(?:next|last|this)\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|today|tomorrow|yesterday)\b"#
+    private static let absoluteDate = try! NSRegularExpression(pattern: absolute)
+    private static let number = #"[-+−]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"#
+    private static let measure = #"(?<![a-z0-9])"# + number + #"\s*"#
+    private static let currency = #"(?:[$€£¥]|(?<![a-z0-9])(?:usd|eur|gbp|rmb|cny|jpy))"#
+    private static let scalars = [
+        "(?<date>" + absolute + "|" + relative + ")",
+        #"(?<clock>(?<![a-z0-9])[0-9]{1,2}(?:[:：][0-9]{2}|[时点](?:半|[0-9]{1,2}分)?))"#,
+        "(?<money>" + currency + #"\s*"# + number + "|" + measure
+            + #"(?:人民币|美元|欧元|英镑|日元|万元|元|(?:usd|eur|gbp|rmb|cny|jpy)(?![a-z0-9])))"#,
+        "(?<count>" + measure + #"(?:件|台|箱|份|套|支|包|张|人|次|(?:units?|pcs?)(?![a-z0-9])))"#,
+        "(?<mass>" + measure + #"(?:千克|公斤|毫克|克|吨|(?:kg|mg|g|lbs?|oz)(?![a-z0-9])))"#,
+        "(?<volume>" + measure + #"(?:毫升|升|(?:ml|l)(?![a-z0-9])))"#,
+        "(?<duration>" + measure + #"(?:小时|分钟|秒|天|(?:hours?|hrs?|minutes?|days?|ms)(?![a-z0-9])))"#,
+        "(?<rate>" + measure + "(?:%|‰))"
+    ].joined(separator: "|")
+    private static let scalarPattern = try! NSRegularExpression(pattern: scalars, options: [.caseInsensitive])
+    private static let numberToken = try! NSRegularExpression(pattern: number)
     private static let place = try! NSRegularExpression(pattern:
         #"(?:地点[：:]\s*|(?:^|[，,；;\s])(?:在|到|于)?)[\p{Han}]{2,8}(?:广场|公园|车站|机场|大厅|校门|南门|北门|东门|西门)(?=集合|见面|碰面|[，。；：,;\s]|$)"#)
-    private static let permission = #"尚未(?:获得|得到)?(?:获准|获批|批准|授权|许可)|未(?:经|获|被)(?:准许|准|批准|批|授权|许可)|(?:须经|待|需要)(?:批准|授权|许可)|禁止|不(?:得|准|允许|可以)|必须|仅限|已(?:获准|获批|批准|授权)|允许|准许|可以|获准|\b(?:not yet approved|must not|may not|not allowed|may|must|permitted|authorized)\b"#
-    private static let constraint = try! NSRegularExpression(pattern:
-        "(?<date>" + calendar + ")|(?<permission>" + permission + ")" +
-        #"|(?<amount>[$€£¥]\s*\d+(?:[.,]\d+)*|(?<![a-z0-9])\d+(?:[.,]\d+)*\s*(?:人民币|公斤|千克|毫升|小时|分钟|美元|元|件|台|箱|%|\b(?:kg|g|lb|ml|usd|eur|days?|hours?)\b))"#)
+    private static let permission = #"尚未(?:获得|得到)?(?:获准|获批|批准|授权|许可)|未(?:经|获|被)(?:准许|准|批准|批|授权|许可)|(?:须经|待|需要)(?:批准|授权|许可)|禁止|不(?:得|准|允许|可以)|必须|仅限|(?:仅|只)(?:允许|可|能)|已(?:获准|获批|批准|授权)|允许|准许|可以|获准|\b(?:not yet approved|must not|may not|not allowed|may|must|permitted|authorized|approved)\b"#
+    private static let constraint = try! NSRegularExpression(pattern: scalars + "|(?<permission>" + permission + ")" +
+        #"|(?<assertion>(?:暂时|已经|确已|明确)?不(?=确认|执行|提交|发出|发送|启用|签收)|(?:暂时|已经|确已|明确)(?=确认|执行|提交|发出|发送|启用|签收))"#
+        + #"|(?<state>启用|停用|开启|禁用|\b(?:enable|disable|re-enable|activate|deactivate)\b)"#)
     private static let compact = try! NSRegularExpression(pattern:
-        #"请帮忙|请将|请把|麻烦|务必|安排在|定于|请|[的在于把将]|\b(?:please|the|a|at|on|in|of|for|to)\b|[\p{P}\p{Z}\s]+"#)
+        #"请帮忙|请将|请把|麻烦|务必|安排在|定于|(?<=手动|自动)执行|请|[的在于把将]|\b(?:please|the|a|at|on|in|of|for|to)\b|[\p{P}\p{Z}\s]+"#)
     private static let englishWords = try! NSRegularExpression(pattern: #"[a-z]+"#)
+    private static let mode = try! NSRegularExpression(pattern: #"(?<manual>手动(?:执行)?|manually|manual)|(?<automatic>自动(?:执行)?|automatically|automatic)"#)
     private static let role = try! NSRegularExpression(pattern:
         #"^(?:由)?([\p{Han}]{1,8})(?:负责|承担|经办)[：:]?|^(?:由)?([甲乙丙丁](?:方)?)[：:\s]?"#)
     private static let forward = try! NSRegularExpression(pattern: #"先(.+?)(?:然后|随后|后再|再)(.+)"#)
     private static let inverse = try! NSRegularExpression(pattern: #"^(.+?)(?:之前|前)[，,\s]*(?:请)?先(.+)"#)
     private static let relativeOrder = try! NSRegularExpression(pattern: #"^(.{2,}?)(之前|之后|以后|前|后)[，,\s]*(.{2,})$"#)
     private static let boundary = CharacterSet(charactersIn: "，,。；;！？!?\n")
+    private static let groupingComma = try! NSRegularExpression(pattern: #"(?<=\d),(?=\d{3}(?:\D|$))"#)
     private static let sentenceBreak = CharacterSet(charactersIn: "。；;！？!?\n")
     private static let edgeWords: Set<String> = ["完成", "集合", "开始", "结束", "发生", "为准", "进行", "左右", "以上", "以下",
         "日期", "日期为", "时间", "时间为", "安排", "暂定", "约定"]
@@ -40,18 +64,21 @@ struct LocalMemoryRelations {
     private var order: [Order] = []
 
     init(_ text: String) {
+        let text = text.contains(",") ? LocalMemorySignals.replacing(Self.groupingComma, in: text, with: "") : text
         // The short record limit usually makes this a single clause. Skip the
         // relationship patterns when the record has no possible marker.
         if text.rangeOfCharacter(from: .decimalDigits) != nil || text.contains("day") || text.contains("tomorrow")
             || text.contains("负责") || text.contains("承担") || text.contains("经办")
             || ["周", "星期", "礼拜", "天", "甲", "乙", "丙", "丁", "准", "批", "授权", "许可", "允许", "可以",
-                "必须", "仅限", "不得", "禁止", "may", "must", "authorized", "approved", "permitted", "allowed"]
+                "必须", "仅限", "不得", "禁止", "不", "暂时", "已经", "启用", "停用", "开启", "禁用",
+                "enable", "disable", "may", "must", "authorized", "approved", "permitted", "allowed"]
                 .contains(where: text.contains) {
             for sentence in text.components(separatedBy: Self.sentenceBreak) {
                 let clauses = sentence.components(separatedBy: Self.boundary)
                 for (index, clause) in clauses.enumerated() {
                     let next = index + 1 < clauses.count ? clauses[index + 1] : ""
-                    addBindings(clause.trimmingCharacters(in: .whitespacesAndNewlines), next: next)
+                    let previous = index > 0 ? clauses[index - 1] : ""
+                    addBindings(clause.trimmingCharacters(in: .whitespacesAndNewlines), previous: previous, next: next)
                 }
             }
         }
@@ -63,37 +90,68 @@ struct LocalMemoryRelations {
     }
 
     static func focusText(_ text: String) -> String {
-        var focus = LocalMemorySignals.replacing(date, in: text, with: " ")
+        var focus = withoutScalars(text)
         if text.contains("集合") || text.contains("地点") || text.contains("见面") {
             focus = LocalMemorySignals.replacing(place, in: focus, with: " ")
         }
         return focus
     }
 
-    private mutating func addBindings(_ clause: String, next: String) {
+    static func withoutScalars(_ text: String) -> String {
+        LocalMemorySignals.replacing(scalarPattern, in: text, with: " ")
+    }
+
+    static func canonicalScalars(_ text: String) -> String {
+        var result = text
+        for match in LocalMemorySignals.matches(scalarPattern, in: text).reversed() {
+            guard let range = Range(match.range, in: result), let kind = kind(of: match) else { continue }
+            // Only rewrite standalone dates, leaving weekdays and their grammar intact.
+            if kind == .date {
+                if !LocalMemorySignals.matches(absoluteDate, in: String(result[range])).isEmpty {
+                    result.replaceSubrange(range, with: dateValue(result[range]))
+                }
+            } else if kind != .clock {
+                result.replaceSubrange(range, with: numericValue(result[range]))
+            }
+        }
+        return result
+    }
+
+    private static func kind(of match: NSTextCheckingResult) -> Kind? {
+        Kind.allCases.first { $0 != .role && match.range(withName: $0.rawValue).location != NSNotFound }
+    }
+
+    private mutating func addBindings(_ clause: String, previous: String, next: String) {
         if let match = LocalMemorySignals.matches(Self.role, in: clause).first,
            let full = Range(match.range, in: clause),
            let key = (1..<match.numberOfRanges).compactMap({ Range(match.range(at: $0), in: clause) }).first {
-            bindings.append(Binding(kind: "role", value: Self.context(clause[key]), scope: Self.context(clause[full.upperBound...])))
+            bindings.append(Binding(kind: .role, value: Self.context(clause[key]),
+                                    scope: Self.context(clause[full.upperBound...]), leadingScope: ""))
         }
-        let located = LocalMemorySignals.matches(Self.constraint, in: clause).compactMap { match -> (String, Range<String.Index>)? in
-            for kind in ["date", "amount", "permission"] {
-                if let span = Range(match.range(withName: kind), in: clause) { return (kind, span) }
-            }
-            return nil
+        let located = LocalMemorySignals.matches(Self.constraint, in: clause).compactMap { match -> (Kind, Range<String.Index>)? in
+            guard let kind = Self.kind(of: match), let span = Range(match.range, in: clause) else { return nil }
+            return (kind, span)
         }
         for (index, match) in located.enumerated() {
             let (kind, span) = match
             let right = index + 1 == located.count ? clause.endIndex : located[index + 1].1.lowerBound
             let left = index == 0 ? clause.startIndex : located[index - 1].1.upperBound
             var suffix = clause[span.upperBound..<right].drop(while: \.isWhitespace)
-            let timeBound = kind == "date" ? Self.dateBound(&suffix) : ""
-            let after = Self.context(suffix, quantity: kind == "amount", leading: true)
-            let before = Self.context(clause[left..<span.lowerBound], quantity: kind == "amount", leading: false)
+            let timeBound = kind == .date || kind == .clock ? Self.dateBound(&suffix) : ""
+            let numeric = [.money, .count, .mass, .volume, .duration, .rate].contains(kind)
+            let after = Self.context(suffix, quantity: numeric, leading: true)
+            let before = Self.context(clause[left..<span.lowerBound], quantity: numeric, leading: false)
             let value = Self.value(clause[span], kind: kind) + timeBound
             let scope = after.isEmpty ? before : after
-            let following = scope.isEmpty && kind == "date" ? Self.context(next[...]) : scope
-            bindings.append(Binding(kind: kind, value: value, scope: following))
+            let following: String
+            if scope.isEmpty && kind == .date {
+                following = Self.context(next[...])
+            } else if scope.isEmpty && (kind == .permission || kind == .assertion) {
+                following = Self.context(previous[...])
+            } else {
+                following = scope
+            }
+            bindings.append(Binding(kind: kind, value: value, scope: following, leadingScope: numeric ? before : ""))
         }
     }
 
@@ -107,8 +165,38 @@ struct LocalMemoryRelations {
         return ""
     }
 
-    private static func value(_ text: Substring, kind: String) -> String {
-        if kind == "permission" {
+    private static func dateValue(_ text: Substring) -> String {
+        let parts = text.split { !$0.isASCII || !$0.isNumber }
+        if parts.count == 3, parts[0].count == 4 {
+            return parts.compactMap { Int($0).map(String.init) }.joined(separator: "-")
+        }
+        return String(text.filter { !$0.isWhitespace }).replacingOccurrences(of: "星期", with: "周")
+            .replacingOccurrences(of: "礼拜", with: "周")
+    }
+
+    private static func numericValue(_ text: Substring, unitLast: Bool = false) -> String {
+        let compact = String(text.filter { !$0.isWhitespace })
+        guard let match = LocalMemorySignals.matches(numberToken, in: compact).first,
+              let number = Range(match.range, in: compact) else { return compact }
+        let digits = compact[number].replacingOccurrences(of: ",", with: "")
+        let unit = compact[..<number.lowerBound] + compact[number.upperBound...]
+        // Keep value precision. Decimal conversion could round long identifiers.
+        let parts = digits.drop(while: { "+−-".contains($0) }).split(separator: ".", omittingEmptySubsequences: false)
+        let integral = parts.first?.drop(while: { $0 == "0" }) ?? ""
+        let fraction = parts.count > 1 ? String(parts[1].reversed().drop(while: { $0 == "0" }).reversed()) : ""
+        let sign = digits.hasPrefix("-") || digits.hasPrefix("−") ? "-" : ""
+        let value = sign + (integral.isEmpty ? "0" : String(integral)) + (fraction.isEmpty ? "" : "." + fraction)
+        // Currency signs and letter codes stay ahead of digits so a second
+        // reading recognizes the same dimension instead of an identifier.
+        if !unitLast, let first = compact.first, first.isLetter || "$€£¥".contains(first) { return unit + value }
+        return value + unit
+    }
+
+    private static func value(_ text: Substring, kind: Kind) -> String {
+        if kind == .date { return dateValue(text) }
+        if kind == .assertion { return text.contains("不") ? "negative" : "affirmed" }
+        if kind == .state { return ["停用", "禁用", "disable", "deactivate"].contains(text) ? "inactive" : "active" }
+        if kind == .permission {
             if ["不得", "不准", "不允许", "不可以", "禁止", "must not", "may not", "not allowed"].contains(text) {
                 return "prohibited"
             }
@@ -116,11 +204,11 @@ struct LocalMemoryRelations {
                 return "pending"
             }
             if text.hasPrefix("须经") || text.hasPrefix("需要") || text == "必须" || text == "must" { return "required" }
-            if text == "仅限" { return "restricted" }
+            if text.hasPrefix("仅") || text.hasPrefix("只") { return "restricted" }
             return "allowed"
         }
-        return String(text.filter { !$0.isWhitespace }).replacingOccurrences(of: "星期", with: "周")
-            .replacingOccurrences(of: "礼拜", with: "周")
+        if kind == .clock { return String(text.filter { !$0.isWhitespace }) }
+        return numericValue(text, unitLast: true)
     }
 
     private static func context(_ text: Substring, quantity: Bool = false, leading: Bool = true) -> String {
@@ -174,15 +262,57 @@ struct LocalMemoryRelations {
         return preservesExplicitOrder(order, in: other.order) && preservesExplicitOrder(other.order, in: order)
     }
 
-    func conflicts(withText text: String) -> Bool {
+    func conflicts(with candidate: @autoclosure () -> Self) -> Bool {
         guard !bindings.isEmpty || !order.isEmpty else { return false }
-        let other = Self(text)
+        let other = candidate()
         for binding in bindings {
-            let peers = other.bindings.filter { $0.kind == binding.kind }
-            guard !peers.isEmpty else { continue }
-            if !peers.contains(where: { $0.value == binding.value && Self.sameScope($0.scope, binding.scope) }) { return true }
+            guard !binding.scope.isEmpty else { continue }
+            if binding.kind == .permission && other.bindings.contains(where: { Self.opposesExclusiveMode(binding, $0) }) { return true }
+            let peers = other.bindings.filter {
+                $0.kind == binding.kind && (Self.sameScope($0.scope, binding.scope)
+                    || (!binding.leadingScope.isEmpty && Self.sameScope($0.leadingScope, binding.leadingScope)))
+            }
+            if !peers.isEmpty && peers.allSatisfy({ Self.incompatible(binding, $0) }) { return true }
         }
         return reversesOrder(other)
+    }
+
+    private static func incompatible(_ lhs: Binding, _ rhs: Binding) -> Bool {
+        guard lhs.value != rhs.value else { return false }
+        switch lhs.kind {
+        case .permission:
+            let accepted = ["allowed", "required"]
+            let unavailable = ["pending", "prohibited"]
+            return (accepted.contains(lhs.value) && unavailable.contains(rhs.value))
+                || (accepted.contains(rhs.value) && unavailable.contains(lhs.value))
+        case .date:
+            func family(_ value: String) -> Int {
+                if value.contains("-") { return 1 }
+                if value.contains("月") { return 2 }
+                if value.contains("周") { return 3 }
+                return 4
+            }
+            return family(lhs.value) == family(rhs.value)
+        case .clock, .assertion, .state, .role: return true
+        default:
+            let unit: (String) -> String = { $0.filter { !$0.isNumber && !"-,.−+".contains($0) } }
+            return unit(lhs.value) == unit(rhs.value)
+        }
+    }
+
+    private static func opposesExclusiveMode(_ first: Binding, _ second: Binding) -> Bool {
+        guard second.kind == .permission, !second.scope.isEmpty else { return false }
+        let values = Set([first.value, second.value])
+        guard values == ["restricted", "allowed"] || values == ["restricted", "required"] else { return false }
+        func extraction(_ scope: String) -> Bool? {
+            let matches = LocalMemorySignals.matches(mode, in: scope)
+            guard matches.count == 1, let match = matches.first else { return nil }
+            return match.range(withName: "manual").location != NSNotFound
+        }
+        guard let lhs = extraction(first.scope), let rhs = extraction(second.scope), lhs != rhs else { return false }
+        let firstAction = LocalMemorySignals.replacing(mode, in: first.scope, with: "")
+        let secondAction = LocalMemorySignals.replacing(mode, in: second.scope, with: "")
+        return !firstAction.isEmpty && !secondAction.isEmpty && sameScope(firstAction, secondAction)
     }
 
     private func reversesOrder(_ other: Self) -> Bool {
