@@ -270,8 +270,10 @@ enum SlashAcceptance {
                 else { menu.hide() }
             }, dispatch: { command, _, target, token in execute(command, target: target, token: token, explicit: false) })
         }
-        func arm(_ before: NotesBridge.SelectionSnapshot) {
-            poller.recordForwardedDelimiter(" ", in: before, now: time)
+        func arm(_ before: NotesBridge.SelectionSnapshot) throws {
+            guard let space = CGEvent(keyboardEventSource: nil, virtualKey: 49, keyDown: true),
+                  let delimiter = AXSlashWatcher.forwardedSlashDelimiter(space) else { throw Failure("missing space event") }
+            poller.recordForwardedDelimiter(delimiter, in: before, now: time)
         }
         func insertSpace(after before: NotesBridge.SelectionSnapshot) -> NotesBridge.SelectionSnapshot {
             let document = (before.documentText as NSString).replacingCharacters(
@@ -281,7 +283,7 @@ enum SlashAcceptance {
         let baseline = bodies().count
         let duringScan = snapshot("Previous paragraph\nscan-marker /summarize")
         scanning = true
-        arm(duringScan)
+        try arm(duringScan)
         current = insertSpace(after: duringScan)
         try require(!poll() && menu.routeKeyIfVisible(36), "scanner allowed a registered terminator to dispatch")
         scanning = false
@@ -300,7 +302,7 @@ enum SlashAcceptance {
         let twoTokens = "first /summarize\nsecond " + token
         let firstCaret = (twoTokens as NSString).range(of: "/summarize").upperBound
         let first = snapshot(twoTokens, at: firstCaret)
-        arm(first)
+        try arm(first)
         let insertedAtFirst = insertSpace(after: first)
         current = snapshot(insertedAtFirst.documentText)
         try require(!poll(), "an event at the first of two tokens dispatched the second token")
@@ -308,18 +310,18 @@ enum SlashAcceptance {
         try require(!poll(), "revisiting the first token recycled its consumed key evidence")
 
         let switchBefore = snapshot("focus-marker /summarize")
-        arm(switchBefore)
+        try arm(switchBefore)
         poller.invalidateSlashInput()
         menu.hide()
         current = insertSpace(after: switchBefore)
         try require(!poll(), "focus loss and return dispatched a stale key")
-        arm(switchBefore)
+        try arm(switchBefore)
         current = snapshot("focus-marker " + token, window: AXUIElementCreateApplication(getpid() + 2))
         try require(!poll(), "a key from an old window dispatched in a different window")
-        arm(switchBefore)
+        try arm(switchBefore)
         current = snapshot("retyped-text " + token)
         try require(!poll(), "a different resulting document passed the single-insertion check")
-        arm(switchBefore)
+        try arm(switchBefore)
         current = insertSpace(after: switchBefore)
         time += 1
         try require(!poll(), "old key evidence did not expire")
@@ -328,7 +330,7 @@ enum SlashAcceptance {
         let fresh = snapshot("fresh-notes-key-marker /summarize")
         current = fresh
         try require(!poll(), "an unfinished token dispatched before a delimiter")
-        arm(fresh)
+        try arm(fresh)
         _ = poll() // An AX poll may run before Notes has applied the key.
         current = insertSpace(after: fresh)
         try require(poll() && writes == [token], "a freshly typed, verified space did not remove exactly its own command")

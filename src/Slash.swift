@@ -1439,21 +1439,24 @@ final class AXSlashWatcher {
 
     func invalidateSlashInput() { forwardedSlashInput = nil }
 
+    nonisolated static func forwardedSlashDelimiter(_ event: CGEvent) -> Character? {
+        guard event.type == .keyDown,
+              event.flags.intersection([.maskCommand, .maskAlternate, .maskControl, .maskShift, .maskSecondaryFn]).isEmpty,
+              event.getIntegerValueField(.keyboardEventAutorepeat) == 0 else { return nil }
+        switch event.getIntegerValueField(.keyboardEventKeycode) {
+        case 49: return " "
+        case 36, 76: return "\n"
+        case 48: return "\t"
+        default: return nil
+        }
+    }
+
     #if NC_APP
     func observeForwardedSlashKey(_ event: CGEvent) {
-        guard slashGlobal, !IsSecureEventInputEnabled(),
-              event.flags.intersection([.maskCommand, .maskAlternate, .maskControl, .maskShift, .maskSecondaryFn]).isEmpty,
-              event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
+        guard let delimiter = Self.forwardedSlashDelimiter(event), slashGlobal, !IsSecureEventInputEnabled(),
               let app = NSWorkspace.shared.frontmostApplication, NotesBridge.isFrontmostNotes() else { return }
         let targetPID = event.getIntegerValueField(.eventTargetUnixProcessID)
         guard targetPID == 0 || targetPID == Int64(app.processIdentifier) else { return }
-        let delimiter: Character
-        switch event.getIntegerValueField(.keyboardEventKeycode) {
-        case 49: delimiter = " "
-        case 36, 76: delimiter = "\n"
-        case 48: delimiter = "\t"
-        default: return
-        }
         guard (NSApp.delegate as? AppDelegate)?.isCheckingNotesTemplateCommands != true,
               let anchor = SlashSuggestPanel.shared.verifiedInputAnchor,
               !SlashSuggestPanel.isIMEComposing,
