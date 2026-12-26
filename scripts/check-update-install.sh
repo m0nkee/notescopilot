@@ -206,12 +206,13 @@ touch "$OUT/recovery/stop"
 RECEIPT_FAILURE="$OUT/receipt-failure/NotesCopilot.app"
 RECEIPT_NEW="$OUT/packages/receipt-failure/NotesCopilot.app"
 make_app "$RECEIPT_FAILURE" 2.13.0 "$NAMESPACE.receipt"
+RECEIPT_ORIGINAL_HASH="$(bundle_hash "$RECEIPT_FAILURE")"
 make_app "$RECEIPT_NEW" 2.13.1 "$NAMESPACE.receipt"
 make_dmg "$RECEIPT_NEW" "$OUT/packages/receipt-failure.dmg"
 touch "$OUT/receipt-failure/block-receipt"
 check_restart "$RECEIPT_FAILURE" "$OUT/packages/receipt-failure.dmg" 2.13.0
 grep -Eq '^startup-denied 2\.13\.1 [0-9]+ ' "$OUT/receipt-failure/startup-denied"
-test "$(bundle_hash "$RECEIPT_FAILURE")" = "$OLD_EXECUTABLE_HASH"
+test "$(bundle_hash "$RECEIPT_FAILURE")" = "$RECEIPT_ORIGINAL_HASH"
 echo "PASS  Failed startup receipt prevents startup and rolls back to the original signed app"
 
 if [ "${NC_TEST_APPLICATIONS_INSTALL:-0}" = 1 ]; then
