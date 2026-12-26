@@ -172,14 +172,15 @@ struct PromptTextView: NSViewRepresentable {
             }
             let token = String(before[before.index(after: slashIdx)...])
             let query = "/" + token
-            let category = SlashQuery.isCategory(query)
+            let commands = parent.commands()
+            let explicit = SlashQuery.requiresExplicitSelection(query, commands: commands)
             guard !token.contains("\n"), !token.contains("\t"),
-                  category || !token.contains(where: { $0.isWhitespace }) else { close(); return }
-            let filtered = SlashQuery.candidates(for: query, commands: parent.commands())
+                  explicit || !token.contains(where: { $0.isWhitespace }) else { close(); return }
+            let filtered = SlashQuery.candidates(for: query, commands: commands)
             let sameRows = suggestions.count == filtered.count && zip(suggestions, filtered).allSatisfy {
                 $0.name == $1.name && $0.alias == $1.alias && $0.group == $1.group
             }
-            let reset: Int? = currentQuery != query || !sameRows ? (category ? -1 : 0) : nil
+            let reset: Int? = currentQuery != query || !sameRows ? (explicit ? -1 : 0) : nil
             currentQuery = query
             suggestions = filtered
             active = !filtered.isEmpty
@@ -725,6 +726,10 @@ struct PanelView: View {
 
     private var outputSection: some View {
         VStack(alignment: .leading, spacing: 6) {
+            if let count = engine.notesCommandContextCount {
+                Text(L10n.format("Notes slash command · instruction and %lld source characters", Int64(count)))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             HStack(spacing: 8) {
                 Text(engine.responseStatus.isEmpty ? L10n.text("Result") : engine.responseStatus)
                     .font(.caption).foregroundColor(.secondary)
@@ -1982,6 +1987,10 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     TextField(L10n.text("Name (used as the slash command)"), text: $newTplName)
                         .textFieldStyle(.roundedBorder)
+                    if SlashQuery.isReservedTemplateName(newTplName, commands: buildSlashCommands()) {
+                        Text(L10n.text("This name is reserved by a slash command. Choose a different name."))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     TextField(L10n.text("Template content, e.g. {{date}}, {{selection}}, {{ask:question}}, or {{ai:instruction}}"),
                               text: $newTplContent, axis: .vertical)
                         .lineLimit(2...4)
@@ -1994,7 +2003,8 @@ struct SettingsView: View {
                         Button {
                             let n = newTplName.trimmingCharacters(in: .whitespaces)
                             let c = newTplContent
-                            guard !n.isEmpty, !c.isEmpty else { return }
+                            guard !n.isEmpty, !c.isEmpty,
+                                  !SlashQuery.isReservedTemplateName(n, commands: buildSlashCommands()) else { return }
                             templates.append(TemplateNote(name: n, content: c))
                             newTplName = ""
                             newTplContent = ""
@@ -2062,8 +2072,11 @@ struct SettingsView: View {
     private func templateAvailability(_ template: TemplateNote) -> String {
         let winner = TemplateStore.winner(for: template, notes: notesTemplates, local: templates)
         let state: String
-        if winner?.id == template.id { state = L10n.text("In Use") }
-        else if winner?.isFromNotes == true {
+        if winner?.id == template.id {
+            state = SlashQuery.isReservedTemplateName(template.name, commands: buildSlashCommands())
+                ? L10n.text("Name reserved. Choose this template explicitly in /templates.")
+                : L10n.text("In Use")
+        } else if winner?.isFromNotes == true {
             state = L10n.text("Kept · Available when the matching Notes template is removed")
         } else {
             state = L10n.text("Kept · Another template uses this name")

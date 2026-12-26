@@ -117,6 +117,65 @@ private final class ChatTests {
         ], forName: UserDefaults.argumentDomain)
     }
 
+    func notesCommandUsesOnlyItsBoundSource() async {
+        configure()
+        ChatTestProtocol.reset()
+        let engine = ChatEngine()
+        engine.resetSession()
+        engine.continuous = true
+        engine.setContext("ordinary-panel-context", source: "手动输入", noteID: "notes-scope-fixture")
+        engine.run(prompt: "previous panel instruction")
+        await wait("previous panel request") { ChatTestProtocol.count == 1 }
+        ChatTestProtocol.respond(0, body: "data: {\"choices\":[{\"delta\":{\"content\":\"previous panel response\"},\"finish_reason\":\"stop\"}]}\n\n")
+        await wait("previous panel response") { !engine.busy }
+        let previousHistory = engine.history.map { $0["content"] as? String }
+        let image = ImageAttachment(image: NSImage(size: NSSize(width: 1, height: 1)),
+                                    dataURL: "data:image/png;base64,c3ludGhldGlj")
+        engine.images = [image]
+        let text = "verified slash source"
+        let target = NotesBridge.SelectionSnapshot(element: AXUIElementCreateSystemWide(),
+            range: CFRange(location: text.utf16.count, length: 0), text: "",
+            bounds: .zero, noteID: "notes-scope-fixture", documentText: text)
+        let saved = ChatSessionStore.load()
+        var promptUpdates: [String] = []
+        let subscription = engine.$submittedPrompt.dropFirst().sink { promptUpdates.append($0) }
+        defer { subscription.cancel(); engine.resetSession() }
+
+        func requestBody(_ index: Int) -> [[String: Any]]? {
+            guard let data = ChatTestProtocol.capturedRequest(index)?.httpBody else { return nil }
+            return (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["messages"] as? [[String: Any]]
+        }
+        engine.runNotesCommand(.text("Polish this fixture"), target: target)
+        await wait("isolated Notes command") { ChatTestProtocol.count == 2 }
+        let slash = requestBody(1)
+        check(slash?.count == 2 && slash?.last?["content"] as? String ==
+              "【笔记上下文】\nverified slash source\n\n【任务】\nPolish this fixture",
+              "Notes slash command sends system and the bound source with no pending image or panel history")
+        check(engine.notesCommandContextCount == text.count && promptUpdates.isEmpty && engine.images.map(\.id) == [image.id],
+              "Notes command reports actual source size and leaves the unsent panel input and image intact")
+        ChatTestProtocol.respond(1, status: 503, body: "synthetic unavailable")
+        await wait("isolated failure") { !engine.busy && engine.canRetry }
+        engine.retryLastRequest()
+        await wait("isolated retry") { ChatTestProtocol.count == 3 }
+        check(requestBody(2)?.last?["content"] as? String == slash?.last?["content"] as? String && requestBody(2)?.count == 2,
+              "Notes command retry keeps the isolated material boundary")
+        ChatTestProtocol.respond(2, body: "data: {\"choices\":[{\"delta\":{\"content\":\"isolated result\"},\"finish_reason\":\"stop\"}]}\n\n")
+        await wait("isolated result") { !engine.busy }
+        check(engine.pendingResult == "isolated result" && engine.history.map { $0["content"] as? String } == previousHistory &&
+              engine.noteContext == "ordinary-panel-context" && engine.images.map(\.id) == [image.id] && promptUpdates.isEmpty,
+              "reviewing a Notes result preserves the main panel's context, history, draft, and attachments")
+        engine.stop()
+        check(ChatSessionStore.load()?.output == saved?.output && ChatSessionStore.load()?.submittedPrompt == saved?.submittedPrompt,
+              "a Notes slash result never replaces persistent ordinary conversation state")
+        engine.run(prompt: "next explicit panel task")
+        await wait("explicit panel submission") { ChatTestProtocol.count == 4 }
+        let panel = requestBody(3)
+        let parts = panel?.last?["content"] as? [[String: Any]]
+        check(panel?.count == 4 && parts?.contains(where: { $0["type"] as? String == "image_url" }) == true &&
+              engine.notesCommandContextCount == nil,
+              "explicit panel Generate still sends its pending image and ordinary history")
+    }
+
     func replacingRequestKeepsNewRequestBusy() async {
         configure()
         ChatTestProtocol.reset()
@@ -874,6 +933,7 @@ private final class ChatTests {
     }
 
     func run() async {
+        await notesCommandUsesOnlyItsBoundSource()
         await replacingRequestKeepsNewRequestBusy()
         await resettingSessionCancelsAndClearsState()
         await stoppingPreservesPartialOutputWithoutSettlement()
