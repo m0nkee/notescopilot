@@ -172,14 +172,15 @@ struct PromptTextView: NSViewRepresentable {
             }
             let token = String(before[before.index(after: slashIdx)...])
             let query = "/" + token
-            let category = SlashQuery.isCategory(query)
+            let commands = parent.commands()
+            let explicit = SlashQuery.requiresExplicitSelection(query, commands: commands)
             guard !token.contains("\n"), !token.contains("\t"),
-                  category || !token.contains(where: { $0.isWhitespace }) else { close(); return }
-            let filtered = SlashQuery.candidates(for: query, commands: parent.commands())
+                  explicit || !token.contains(where: { $0.isWhitespace }) else { close(); return }
+            let filtered = SlashQuery.candidates(for: query, commands: commands)
             let sameRows = suggestions.count == filtered.count && zip(suggestions, filtered).allSatisfy {
                 $0.name == $1.name && $0.alias == $1.alias && $0.group == $1.group
             }
-            let reset: Int? = currentQuery != query || !sameRows ? (category ? -1 : 0) : nil
+            let reset: Int? = currentQuery != query || !sameRows ? (explicit ? -1 : 0) : nil
             currentQuery = query
             suggestions = filtered
             active = !filtered.isEmpty
@@ -1804,6 +1805,7 @@ struct SettingsView: View {
                                 .foregroundStyle(Color.accentColor)
                             varBadges(TemplateEngine.specs(in: template.content))
                         }
+                        templateConflictNotice(template.name)
                         Text(template.content).font(.caption).foregroundColor(.secondary).lineLimit(3)
                     }.textSelection(.enabled)
                 }
@@ -1917,6 +1919,10 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     TextField(L10n.text("Name (used as the slash command)"), text: $newTplName)
                         .textFieldStyle(.roundedBorder)
+                    if SlashQuery.isReservedTemplateName(newTplName, commands: buildSlashCommands()) {
+                        Text(L10n.text("This name is reserved by a slash command. Choose a different name."))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     TextField(L10n.text("Template content, e.g. {{date}}, {{selection}}, {{ask:question}}, or {{ai:instruction}}"),
                               text: $newTplContent, axis: .vertical)
                         .lineLimit(2...4)
@@ -1929,7 +1935,8 @@ struct SettingsView: View {
                         Button {
                             let n = newTplName.trimmingCharacters(in: .whitespaces)
                             let c = newTplContent
-                            guard !n.isEmpty, !c.isEmpty else { return }
+                            guard !n.isEmpty, !c.isEmpty,
+                                  !SlashQuery.isReservedTemplateName(n, commands: buildSlashCommands()) else { return }
                             templates.append(TemplateNote(name: n, content: c))
                             newTplName = ""
                             newTplContent = ""
@@ -1983,12 +1990,20 @@ struct SettingsView: View {
                 .buttonStyle(.borderless)
                 .controlSize(.small)
             }
+            templateConflictNotice(t.name)
             if let idx = templates.firstIndex(where: { $0.id == t.id }) {
                 TextField(L10n.text("Template Content"), text: $templates[idx].content, axis: .vertical)
                     .lineLimit(1...4)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 12))
             }
+        }
+    }
+
+    @ViewBuilder private func templateConflictNotice(_ name: String) -> some View {
+        if SlashQuery.isReservedTemplateName(name, commands: buildSlashCommands()) {
+            Text(L10n.text("Name reserved. Choose this template explicitly in /templates."))
+                .font(.caption).foregroundStyle(.secondary)
         }
     }
 

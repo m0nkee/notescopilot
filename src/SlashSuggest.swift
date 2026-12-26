@@ -190,7 +190,11 @@ final class SlashSuggestPanel: NSObject, NSWindowDelegate {
 
     /// 分类名打开列表后需先用方向键选中，直接回车只保持列表展开。
     nonisolated static func initialCmdRow(for query: String, rows: [Row]) -> Int? {
-        SlashQuery.isCategory(query) ? nil : rows.firstIndex { !$0.isHeader }
+        let commands = rows.compactMap { row -> SlashCommand? in
+            if case .cmd(let command) = row { return command }
+            return nil
+        }
+        return SlashQuery.requiresExplicitSelection(query, commands: commands) ? nil : rows.firstIndex { !$0.isHeader }
     }
 
     /// 从当前行出发按方向找下一个命令行（跳过分组头）

@@ -730,3 +730,5 @@
 "Chrome Web Fields: The Chrome host registration folder is unavailable. Check its permissions." = "Chrome 网页字段：Chrome 宿主注册目录不可访问，请检查路径与权限。";
 
 "Notes slash command · instruction and %lld source characters" = "备忘录斜杠命令 · 指令及 %lld 字原稿";
+"This name is reserved by a slash command. Choose a different name." = "此名称已由斜杠命令保留，请改用其他名称。";
+"Name reserved. Choose this template explicitly in /templates." = "名称已保留。请从 /templates 中明确选择此模板。";
