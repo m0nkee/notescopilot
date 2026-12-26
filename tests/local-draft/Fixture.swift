@@ -1168,6 +1168,17 @@ struct Fixture {
         session.saveEditor()
         try check(session.duplicate?.exact == true && session.duplicate?.record.id != savedRecord.id, "Exact match did not take precedence during edit")
         session.cancelEditor()
+        let disallowed = "不确认蓝鲸项目 PRJ42 的验收联系人。"
+        session.beginEdit()
+        session.updateEditorText(disallowed)
+        session.saveEditor()
+        try await eventually("negated snippet saved separately without a comparison") {
+            session.editor == nil && session.snapshot?.items.count == 7
+        }
+        session.query = "验收联系人"
+        try check(session.duplicate == nil && session.visibleRecords.contains { $0.text == saved } &&
+            session.visibleRecords.contains { $0.text == disallowed }, "Literal lookup did not surface both separately saved notes")
+        try snapshot(tools, size: narrow, "13-local-memory-conflict-zh", output)
         try check(session.checked.isEmpty && session.snapshot?.items.contains(topicRecord) == true &&
             packets().count == initialRequests + 2, "Duplicate actions altered an unrelated record or generated a draft")
         session.invalidateSelection()

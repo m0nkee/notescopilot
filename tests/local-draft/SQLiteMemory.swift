@@ -48,8 +48,64 @@ struct SQLiteMemoryFixture {
         try await restoreBoundaries(root)
         try await migrationErrors(root)
         matchingQuality()
+        relationalMatching()
         matching()
         print("SQLite memory: fresh install, row CRUD, integrity, locking, migration and interruption recovery passed")
+    }
+
+    private static func relationalMatching() {
+        let conflicts = [
+            ("青禾订单约定周四从北门寄出，留存纸质回执。", "青禾订单约定周四在北门签收，留存纸质回执。"),
+            ("周三，清点借用的维修器材；保存台账记录。", "周三，归还借用的维修器材；保存台账记录。"),
+            ("这笔器材款暂时不确认付款，月底统一核对凭证。", "这笔器材款暂时确认付款，月底统一核对凭证。"),
+            ("备用钥匙先交给值班室，再登记领取时间。", "备用钥匙先登记领取时间，再交给值班室。"),
+            ("借用登记审批后核对器材编号，费用另记。", "核对器材编号后借用登记审批，费用另记。"),
+            ("甲负责核对用品清单，乙负责登记领取时间。", "乙负责核对用品清单，甲负责登记领取时间。"),
+            ("当班负责人可以签发维修凭证，纸质底稿统一归档。", "当班负责人必须签发维修凭证，纸质底稿统一归档。"),
+            ("周五前提交教室巡检表。", "周五后提交教室巡检表。")
+        ]
+        for (old, proposed) in conflicts {
+            let record = LocalMemoryRecord(text: old)
+            let library = LocalMemoryMatching.Library([record])
+            precondition(LocalMemoryMatching.duplicate(of: proposed, in: [record], excluding: nil) == nil,
+                         "Conflicting relation offered for replacement: \(proposed)")
+            precondition(library.suggest(selection: proposed, intent: nil, skill: nil).isEmpty
+                         && library.search(proposed).isEmpty, "Conflicting relation passed retrieval: \(proposed)")
+            precondition(library.search(old) == [record], "Literal lookup lost: \(old)")
+        }
+        let rewordings = [
+            ("周三将备用钥匙交给值班室，请留存纸质回执。", "备用钥匙请在周三交给值班室，纸质回执请留存。"),
+            ("先检查应急照明，再登记巡检时间。", "登记巡检时间前，请先检查应急照明。"),
+            ("青禾订单在周四寄出，保留盖章回执。", "周四寄出青禾订单，盖章回执请保留。"),
+            ("甲负责核对用品清单，乙负责登记领取时间。", "乙负责登记领取时间，甲负责核对用品清单。")
+        ]
+        for (old, proposed) in rewordings {
+            let record = LocalMemoryRecord(text: old)
+            precondition(LocalMemoryMatching.duplicate(of: proposed, in: [record], excluding: nil)?.exact == false,
+                         "Equivalent relation was lost: \(proposed)")
+        }
+        let existing = LocalMemoryRecord(text: "维修凭证交给设施组盖章，纸质底稿统一归档。")
+        let newLimit = "维修凭证必须交给设施组盖章，纸质底稿统一归档。"
+        precondition(LocalMemoryMatching.duplicate(of: newLimit, in: [existing], excluding: nil) == nil)
+
+        let context = [
+            "周日到白塔广场集合，拼车费用由乘客分摊。",
+            "山茶 UQ8 报价含运费，另附寄送清单。",
+            "鸢尾 UQ8 报价含运费，另附寄送清单。",
+            "演练允许自动回滚，变更单保留状态记录。"
+        ].map { LocalMemoryRecord(text: $0) }
+        let library = LocalMemoryMatching.Library(context)
+        let unrelated = ["摄影班周日到白塔广场集合，器材需自备。", "请概括这场会议的主要内容和后续安排。",
+                         "生产自动回滚尚未获准，变更单怎样记录？"]
+        for task in unrelated {
+            precondition(library.suggest(selection: task, intent: nil, skill: nil).isEmpty, "Unrelated recall: \(task)")
+        }
+        for result in [library.search("鸢尾 UQ8 的运费报价"), library.suggest(
+            selection: "鸢尾 UQ8 的运费报价", intent: nil, skill: nil).map(\.record)] {
+            precondition(result == [context[2]], "A shared model overrode the named subject")
+        }
+        precondition(library.search("UQ8") == [context[1], context[2]], "Explicit model lookup lost valid rows")
+        print("Relations: \(conflicts.count) conflicting pairs excluded, \(rewordings.count) rewordings retained, explicit lookups intact; date/venue, shared model, and deployment permission checked")
     }
 
     private static func matchingQuality() {

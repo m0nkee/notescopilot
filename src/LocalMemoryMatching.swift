@@ -28,11 +28,12 @@ enum LocalMemoryMatching {
 
     private static let genericChinese = try! NSRegularExpression(pattern:
         "能不能|怎么样|怎么办|有没有|什么时候|怎么|怎样|如何|何时|帮我|请问|请将|麻烦|帮忙|一下|这个|那个|这些|那些|这是|那是|我们|你们|他们|我的|你的|相关|内容|事情|信息|关于|针对|草拟|写作|回复|请求|生成|润色|处理|说明|希望|需要|建议|核实|确认|检查|查证|一并|统一|然后|请|的|把|就|也|并|吗|呢")
-    private static let hanSpaces = try! NSRegularExpression(pattern: #"(?<=\p{Han})\s+(?=\p{Han})"#)
+    private static let hanSpaces = try! NSRegularExpression(pattern: #"(?<=\p{Han})[\p{Zs}\t]+(?=\p{Han})"#)
     private static let genericHanTerms: Set<String> = [
         "项目", "工作", "检查", "确认", "核实", "时间", "要求", "问题", "使用", "简单", "简短", "具体", "完成", "文档", "文本",
         "产品", "客户", "计划", "好的", "谢谢", "您好", "可以", "详细", "更新", "修改", "结果", "版本", "进行", "这个", "一下",
-        "当前", "实际", "情况", "一般", "正常", "提供", "文章", "参考", "尽快", "重点", "合理", "会议", "安排", "流程"
+        "当前", "实际", "情况", "一般", "正常", "提供", "文章", "参考", "尽快", "重点", "合理", "会议", "安排", "流程",
+        "通知", "集合", "地点", "参加", "活动", "碰面", "准备", "大家"
     ]
     private static let genericWords: Set<String> = [
         "a", "an", "as", "at", "be", "by", "if", "in", "is", "it", "of", "on", "or", "so", "to", "up",
@@ -76,6 +77,7 @@ enum LocalMemoryMatching {
             guard !query.isEmpty else { return entries.map(\.record) }
             let needle = LocalMemoryRecord.searchText(query)
             let profile = Profile(query)
+            let relations = LocalMemoryRelations(profile.folded)
             var matches: [(record: LocalMemoryRecord, score: Int, order: Int)] = []
             for (order, entry) in entries.enumerated() {
                 let score: Int
@@ -83,7 +85,7 @@ enum LocalMemoryMatching {
                     score = 100
                 } else if entry.folded.contains(needle) {
                     score = 99
-                } else if let match = evidence(in: entry.profile, for: profile) {
+                } else if let match = evidence(in: entry.profile, for: profile, relations: relations) {
                     score = match.score
                 } else {
                     continue
@@ -96,21 +98,26 @@ enum LocalMemoryMatching {
         func suggest(selection: String, intent: String?, skill: String?) -> [Suggestion] {
             let selected = Profile(selection)
             let intent = intent.map(Profile.init)
-            var queries: [(Source, Profile)] = [(.selection, selected)]
-            if let intent { queries.append((.intent, intent)) }
-            if let skill { queries.append((.skill, Profile(skill))) }
+            let explicitRelations = intent.map { LocalMemoryRelations($0.folded) }
+            var queries: [(Source, Profile, LocalMemoryRelations)] = [(.selection, selected, LocalMemoryRelations(selected.folded))]
+            if let intent, let explicitRelations { queries.append((.intent, intent, explicitRelations)) }
+            if let skill {
+                let profile = Profile(skill)
+                queries.append((.skill, profile, LocalMemoryRelations(profile.folded)))
+            }
             var matches: [(suggestion: Suggestion, score: Int, directIntent: Bool, order: Int)] = []
             for (order, entry) in entries.enumerated() {
                 if let intent, intent.signals.conflicts(with: entry.profile.signals, fallback: selected.signals) { continue }
                 var best: (source: Source, terms: [String], score: Int)?
-                for (source, query) in queries {
-                    guard let match = evidence(in: entry.profile, for: query,
+                for (source, query, relations) in queries {
+                    guard let match = evidence(in: entry.profile, for: query, relations: relations,
                                                fallback: source == .selection ? nil : selected.signals) else { continue }
                     if best?.source == .intent { continue }
                     if source != .intent, let best, (best.score, best.source.rawValue) >= (match.score, source.rawValue) { continue }
                     best = (source, match.terms, match.score)
                 }
                 if let best {
+                    if best.source != .intent && explicitRelations?.conflicts(withText: entry.profile.folded) == true { continue }
                     matches.append((Suggestion(record: entry.record, source: best.source, terms: best.terms),
                                     best.score, best.source == .intent, order))
                 }
@@ -121,7 +128,7 @@ enum LocalMemoryMatching {
             }.prefix(3).map(\.suggestion)
         }
 
-        private func evidence(in snippet: Profile, for query: Profile,
+        private func evidence(in snippet: Profile, for query: Profile, relations: LocalMemoryRelations,
                               fallback: LocalMemorySignals? = nil) -> (terms: [String], score: Int)? {
             guard !query.signals.conflicts(with: snippet.signals, fallback: fallback) else { return nil }
             let identifiers = query.signals.identifiers.intersection(snippet.signals.identifiers).sorted()
@@ -129,7 +136,8 @@ enum LocalMemoryMatching {
             let anchors = identifiers + projects
             let matchedVersion = !query.signals.versions.isDisjoint(with: snippet.signals.versions)
             let matchedEnvironment = !query.signals.environments.isDisjoint(with: snippet.signals.environments)
-            let candidates = snippet.terms.intersection(query.terms).sorted { lhs, rhs in
+            let shared = snippet.terms.intersection(query.terms)
+            let candidates = shared.sorted { lhs, rhs in
                 if lhs.weight != rhs.weight { return lhs.weight > rhs.weight }
                 let leftCount = frequency[lhs, default: 0]
                 let rightCount = frequency[rhs, default: 0]
@@ -144,13 +152,19 @@ enum LocalMemoryMatching {
             let focusScore = focus.reduce(0) { $0 + $1.weight }
             let anchorScore = (identifiers.isEmpty ? 0 : 7) + (projects.isEmpty ? 0 : 4)
                 + (matchedVersion ? 3 : 0) + (matchedEnvironment ? 3 : 0)
-            if query.terms.isEmpty, !anchors.isEmpty { return (Array(anchors.prefix(2)), anchorScore) }
+            if query.terms.isEmpty, !anchors.isEmpty {
+                return relations.conflicts(withText: snippet.folded) ? nil : (Array(anchors.prefix(2)), anchorScore)
+            }
             let hasContext = !anchors.isEmpty
-            let rarePhrase = focus.contains { $0.han && $0.text.count >= 4 && frequency[$0, default: 0] <= 2 }
-            guard (focus.count >= 2 && focusScore >= 5) || rarePhrase || (hasContext && focusScore >= 3) else { return nil }
+            let coverage = shared.reduce(0) { $0 + $1.coverageWeight }
+            let rarePhrase = coverage * 2 >= query.coverageWeight
+                && focus.contains { $0.han && $0.text.count >= 4 && frequency[$0, default: 0] <= 2 }
+            let distinctTerms = focus.count >= 2 && focusScore >= 5 && coverage * 3 >= query.coverageWeight
+            guard distinctTerms || rarePhrase || (hasContext && focusScore >= 3) else { return nil }
             // Without a name or ID, a widely repeated piece of boilerplate cannot
             // supply all of the evidence for every match.
             guard hasContext || focus.contains(where: { frequency[$0, default: 0] <= max(2, entries.count / 5) }) else { return nil }
+            guard !relations.conflicts(withText: snippet.folded) else { return nil }
             let reasons = Array((Array(focus.prefix(1)).map(\.text) + anchors + focus.dropFirst().map(\.text)).prefix(2))
             return (reasons, focusScore * 3 + anchorScore)
         }
@@ -158,20 +172,25 @@ enum LocalMemoryMatching {
 
     private struct Profile {
         let signals: LocalMemorySignals
+        let folded: String
         let terms: Set<Term>
+        let coverageWeight: Int
 
         init(_ input: String) {
-            let folded = LocalMemoryMatching.foldedText(input)
+            folded = LocalMemoryMatching.foldedText(input)
             let cleaned = LocalMemorySignals.replacing(genericChinese, in: folded, with: " ")
             signals = LocalMemorySignals(folded, projectText: cleaned, isGenericWord: genericWords.contains)
-            terms = LocalMemoryMatching.terms(signals.focusText, identifiers: signals.identifiers)
+            terms = LocalMemoryMatching.terms(LocalMemoryRelations.focusText(signals.focusText), identifiers: signals.identifiers)
+            coverageWeight = min(12, terms.reduce(0) { $0 + $1.coverageWeight })
         }
+
     }
 
     private struct Term: Hashable {
         let text: String
         let weight: Int
         let han: Bool
+        var coverageWeight: Int { han ? (weight == 2 ? 1 : 0) : 2 }
 
         func overlaps(_ other: Term) -> Bool {
             guard han && other.han else { return false }
@@ -268,12 +287,15 @@ enum LocalMemoryMatching {
         }
         guard proposal.rangeOfCharacter(from: codePunctuation) == nil else { return nil }
         let proposed = NearPhrase(proposal)
+        let proposedRelations = LocalMemoryRelations(LocalMemoryMatching.foldedText(proposal))
         var best: (record: LocalMemoryRecord, score: Double)?
         for item in items where item.id != id && item.text.rangeOfCharacter(from: codePunctuation) == nil {
             let saved = NearPhrase(item.text)
             guard let score = proposed.similarity(to: saved),
                   score > (best?.score ?? 0),
                   proposed.signals.permitsComparison(saved.signals, text: proposal, against: item.text) else { continue }
+            if proposed.signature != saved.signature,
+               !proposedRelations.permitsComparison(LocalMemoryRelations(LocalMemoryMatching.foldedText(item.text))) { continue }
             best = (item, score)
         }
         return best.map { Duplicate(record: $0.record, proposal: proposal, exact: false) }

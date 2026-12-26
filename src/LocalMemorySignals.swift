@@ -21,9 +21,9 @@ struct LocalMemorySignals {
     private static let identifierPattern = try! NSRegularExpression(pattern:
         #"(?<![a-z0-9])[a-z]{1,12}[\t -]*[0-9]+[a-z0-9]*(?![a-z0-9])"#, options: [.caseInsensitive])
     private static let environmentPattern = try! NSRegularExpression(pattern:
-        #"(?:生产|线上|测试|开发)(?:环境|服务器|服务|库|服)|预发布(?:环境)?|\b(?:production|prod|staging|preprod|sandbox|uat)\b|\b(?:test|dev|development)\s+(?:environment|env)\b"#)
+        #"(?:生产|线上|测试|开发)(?:环境|服务器|服务|库|服)|(?:生产|线上)(?=(?:自动)?(?:回滚|部署|发布|变更|切流))|预发布(?:环境)?|演练(?:环境)?|沙箱|\b(?:production|prod|staging|preprod|sandbox|uat)\b|\b(?:test|dev|development)\s+(?:environment|env)\b"#)
     private static let negativePattern = try! NSRegularExpression(pattern:
-        #"不要|不得|不应|不必|不含|不予|不再|不能|不可|不准|不允许|不发|不上|不启用|不提交|勿|禁止|无须|无需|未完成|未通过|未付款|拒绝|\bno\b(?!\s*\.?\s*\d)|\b(?:not|never|cannot|without|don't|doesn't|mustn't|can't)\b"#)
+        #"不(?!锈钢|干胶)|未(?!来)|勿|禁止|无须|无需|拒绝|\bno\b(?!\s*\.?\s*\d)|\b(?:not|never|cannot|without|don't|doesn't|mustn't|can't)\b"#)
     private static let reverseActionPattern = try! NSRegularExpression(pattern:
         #"关闭|禁用|停用|撤销|撤回|\b(?:disable|disabled|deactivate|deactivated|revoke|revoked)\b"#)
     private static let openQuestionPattern = try! NSRegularExpression(pattern:
@@ -38,6 +38,11 @@ struct LocalMemorySignals {
     private static let hanQuantityPattern = try! NSRegularExpression(pattern:
         #"[零〇一二三四五六七八九十百千万亿两]+(?:点[零〇一二三四五六七八九]+)?\s*(?:个?月|日|年|点钟|分钟|小时|天|公斤|千克|毫克|毫升|秒|吨|克|升|米|万元|元|美元|英镑|欧元|人民币|件|台|箱|人|次)"#)
     private static let relativeDatePattern = try! NSRegularExpression(pattern: #"上个月|下个月|本月|这个月|上月|下月|上周|下周|本周|这周|上季度|下季度|本季度"#)
+    private static let modelSubject = try! NSRegularExpression(pattern:
+        #"(?:^|[，。；：,;:\s])([\p{Han}]{2,8}?)(?:项目|型号|编号|机型)?[「“:"\s]*$"#)
+    private static let unsupportedModelLabels: Set<String> = ["项目", "型号", "机型", "编号", "规格", "设备", "本次", "待查", "记录"]
+    private static let modelLead = try! NSRegularExpression(pattern: #"^(?:请|麻烦|检查|核实|核对|确认|查证|关于|查询|查看|针对)+"#)
+    private let modelSubjects: [String: Set<String>]
     private static let genericProjectLabels: Set<String> = [
         "all", "current", "delivery", "each", "for", "from", "in", "management", "new", "plan", "planning",
         "scope", "schedule", "status", "summary", "timeline", "update", "the", "this", "that", "with",
@@ -62,13 +67,28 @@ struct LocalMemorySignals {
         orderedVersions = Self.fragments(Self.versionPattern, in: folded).map(Self.versionKey)
         versions = Set(orderedVersions)
         let unversioned = Self.replacing(Self.versionPattern, in: folded, with: " ")
-        identifiers = Set(Self.fragments(Self.identifierPattern, in: unversioned).compactMap { value in
+        var models: [String: Set<String>] = [:]
+        for match in Self.matches(Self.identifierPattern, in: unversioned) {
+            guard let span = Range(match.range, in: unversioned) else { continue }
+            let value = unversioned[span]
             let prefix = value.prefix(while: \.isLetter)
             guard !isGenericWord(String(prefix)), !Self.genericProjectLabels.contains(String(prefix)),
                   // Prevent a word immediately before a standalone number from becoming an ID.
-                  !value.contains(" ") || value.contains("-") || prefix.count <= 4 else { return nil }
-            return value.filter { $0.isLetter || $0.isNumber }
-        })
+                  !value.contains(" ") || value.contains("-") || prefix.count <= 4 else { continue }
+            let id = String(value.filter { $0.isLetter || $0.isNumber })
+            let preceding = String(unversioned[..<span.lowerBound].suffix(18))
+            let hasTrailingText = unversioned[span.upperBound...].contains(where: \.isLetter)
+            var subjects = names
+            if subjects.isEmpty, hasTrailingText, !preceding.isEmpty,
+               let match = Self.matches(Self.modelSubject, in: preceding).first,
+               let range = Range(match.range(at: 1), in: preceding) {
+                let label = Self.replacing(Self.modelLead, in: String(preceding[range]), with: "")
+                if label.count >= 2, !Self.unsupportedModelLabels.contains(label) { subjects.insert(label) }
+            }
+            models[id, default: []].formUnion(subjects)
+        }
+        identifiers = Set(models.keys)
+        modelSubjects = models
         focusText = Self.replacing(Self.versionPattern, in: focus, with: " ")
         orderedEnvironments = Self.fragments(Self.environmentPattern, in: folded).map(Self.environmentKey)
         environments = Set(orderedEnvironments)
@@ -82,7 +102,7 @@ struct LocalMemorySignals {
             !values.isEmpty && !other.isEmpty && values.isDisjoint(with: other)
         }
         let switchesProject = fallback.map {
-            contradicts(projects, $0.projects) || contradicts(identifiers, $0.identifiers)
+            contradicts(projects, $0.projects) || contradicts(identifiers, $0.identifiers) || contradictsModels($0)
         } ?? false
         let inherited = switchesProject ? nil : fallback
         let project = projects.isEmpty ? inherited?.projects ?? [] : projects
@@ -91,12 +111,22 @@ struct LocalMemorySignals {
         let environment = environments.isEmpty ? inherited?.environments ?? [] : environments
         return contradicts(project, candidate.projects) || contradicts(code, candidate.identifiers)
             || contradicts(version, candidate.versions) || contradicts(environment, candidate.environments)
+            || contradictsModels(candidate) || (modelSubjects.values.allSatisfy(\.isEmpty)
+                && inherited?.contradictsModels(candidate) == true)
             || (!openQuestion && !candidate.openQuestion
                 && (negative != candidate.negative || reversingAction != candidate.reversingAction))
     }
 
+    private func contradictsModels(_ other: Self) -> Bool {
+        modelSubjects.contains { id, subjects in
+            guard let otherSubjects = other.modelSubjects[id], !subjects.isEmpty, !otherSubjects.isEmpty else { return false }
+            return subjects.isDisjoint(with: otherSubjects)
+        }
+    }
+
     func permitsComparison(_ other: Self, text: String, against otherText: String) -> Bool {
-        guard projects == other.projects, identifiers == other.identifiers, orderedVersions == other.orderedVersions,
+        guard projects == other.projects, identifiers == other.identifiers, !contradictsModels(other),
+              orderedVersions == other.orderedVersions,
               orderedEnvironments == other.orderedEnvironments,
               negative == other.negative, reversingAction == other.reversingAction,
               Self.facts(in: text) == Self.facts(in: otherText) else { return false }
@@ -150,6 +180,8 @@ struct LocalMemorySignals {
         switch value {
         case "production", "prod": return "production"
         case "staging", "preprod", "预发布", "预发布环境": return "staging"
+        case "演练", "演练环境": return "drill"
+        case "沙箱": return "sandbox"
         default: return value.split(whereSeparator: \.isWhitespace).first.map {
             $0 == "dev" ? "development" : String($0)
         } ?? value
