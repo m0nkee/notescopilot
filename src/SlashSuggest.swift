@@ -137,9 +137,12 @@ final class SlashSuggestPanel: NSObject, NSWindowDelegate {
         let commands = buildSlashCommands()
         let newItems = SlashQuery.candidates(for: newQuery, commands: commands, limit: 8)
         let scanning = isScanningTemplates
-        let explicit = requiresConfirmation || SlashQuery.requiresExplicitSelection(newQuery, commands: commands)
-        let changed = query != newQuery || self.target?.matches(target) != true ||
-            items.map(\.id) != newItems.map(\.id) || requiresChoice != explicit || awaitingTemplateScan != scanning
+        let sameInput = query == newQuery && self.target?.matches(target) == true
+        let catalogueChanged = items.map(\.id) != newItems.map(\.id)
+        let scanChanged = awaitingTemplateScan != scanning
+        let invalidatedChoice = sameInput && isVisible && (requiresChoice || catalogueChanged || scanChanged)
+        let explicit = requiresConfirmation || invalidatedChoice || SlashQuery.requiresExplicitSelection(newQuery, commands: commands)
+        let changed = !sameInput || catalogueChanged || requiresChoice != explicit || scanChanged
         requiresChoice = explicit
         awaitingTemplateScan = scanning
         if changed { presentationID = UUID() }
@@ -172,7 +175,7 @@ final class SlashSuggestPanel: NSObject, NSWindowDelegate {
         displayedLocale = locale
         tableView?.reloadData()
         if changed || !isVisible {
-            selectedRow = scanning || requiresConfirmation ? nil : Self.initialCmdRow(for: newQuery, rows: rows, commands: commands)
+            selectedRow = scanning || explicit ? nil : Self.initialCmdRow(for: newQuery, rows: rows, commands: commands)
         }
         if let selectedRow {
             tableView?.selectRowIndexes(IndexSet(integer: selectedRow), byExtendingSelection: false)

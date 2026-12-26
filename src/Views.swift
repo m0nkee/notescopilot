@@ -192,15 +192,16 @@ struct PromptTextView: NSViewRepresentable {
             let explicit = SlashQuery.requiresExplicitSelection(query, commands: commands)
             let scanning = parent.isScanningTemplates()
             let sameInput = presentedText == tv.string && presentedRange == range
-            let needsChoice = explicit || scanning || (sameInput && presentedNeedsChoice)
+            let filtered = SlashQuery.candidates(for: query, commands: commands)
+            let catalogueChanged = suggestions.map(\.id) != filtered.map(\.id)
+            let needsChoice = explicit || scanning || (sameInput && (presentedNeedsChoice || catalogueChanged))
             let hasTerminatedToken = token.hasSuffix(" ") &&
                 !token.trimmingCharacters(in: .whitespaces).contains(where: \.isWhitespace)
             guard !token.contains("\n"), !token.contains("\t"),
                   explicit || !token.contains(where: \.isWhitespace) || (needsChoice && hasTerminatedToken)
             else { close(); return }
-            let filtered = SlashQuery.candidates(for: query, commands: commands)
             let changed = !sameInput || presentedNeedsChoice != needsChoice ||
-                presentedScan != scanning || suggestions.map(\.id) != filtered.map(\.id)
+                presentedScan != scanning || catalogueChanged
             if changed { presentationID = UUID() }
             let presentation = presentationID
             presentedText = tv.string

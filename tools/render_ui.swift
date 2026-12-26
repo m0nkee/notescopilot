@@ -170,10 +170,14 @@ struct RenderUI {
         var updated = templates
         updated[11].content = "updated template body 12"
         TemplateStore.updateNotesTemplates(updated)
-        precondition(selectedIndex == 11, "A Notes content refresh must preserve keyboard selection")
+        precondition(selectedIndex == -1, "A Notes content refresh must invalidate the old keyboard selection")
         if case .insertTemplate(let displayed) = suggestions[11].action {
             precondition(displayed.content == "updated template body 12", "The visible menu action must receive the refreshed template body")
         } else { preconditionFailure("Visible template row must keep its template action") }
+        key(#selector(NSResponder.insertNewline(_:)))
+        precondition(accepted.isEmpty, "Return after a refresh must wait for a new choice")
+        precondition(key(#selector(NSResponder.moveUp(_:))) && selectedIndex == 11,
+                     "Up after a refresh must allow an explicit selection of the last template")
         key(#selector(NSResponder.insertNewline(_:)))
         precondition(accepted.count == 1 && accepted[0].name == "Entry-12",
                      "Return must execute the explicitly selected template")
