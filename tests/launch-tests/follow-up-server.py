@@ -39,6 +39,8 @@ class Handler(BaseHTTPRequestHandler):
             result = "把罗勒的茎插进一杯水里，放在室温下，每天换水。"
         elif prompt == "能放冰箱吗？":
             result = "新鲜罗勒怕冷。想留得更久，可以切碎后加一点橄榄油冷冻。"
+        elif prompt == "解冻后还能做沙拉吗？":
+            result = "冷冻过的罗勒解冻后会变软，更适合放进意面酱。做沙拉用新鲜叶片更好。"
         elif prompt.startswith("窄窗验证"):
             paragraphs = [f"{line:02d} 香草清单。The coastal market opens just after sunrise." for line in range(1, 31)]
             if prompt == "窄窗验证纯文本":

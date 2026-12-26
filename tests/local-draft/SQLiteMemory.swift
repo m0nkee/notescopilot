@@ -1,0 +1,773 @@
+import CryptoKit
+import Darwin
+import Foundation
+
+@main
+struct SQLiteMemoryFixture {
+    private static let key = SymmetricKey(data: Data(repeating: 0x51, count: 32))
+    private static let text = "青岚 secret-marker full-width ＡＢＣ and a synthetic label"
+    private static let items = [
+        LocalMemoryRecord(text: text, updatedAt: Date(timeIntervalSince1970: 1_700_000_000)),
+        LocalMemoryRecord(text: "青岚 related materials", updatedAt: Date(timeIntervalSince1970: 1_600_000_000))
+    ]
+    private static let initial = LocalMemorySnapshot(revision: UUID(), items: items)
+
+    static func main() async throws {
+        let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+        let mode = CommandLine.arguments.dropFirst(2).first
+        if let mode {
+            let store = makeStore(root)
+            await store.onMigration { checkpoint in
+                let stage: String
+                switch checkpoint {
+                case .importing: stage = "importing"
+                case .imported: stage = "imported"
+                case .fenced: stage = "fenced"
+                case .mutating: stage = "mutating"
+                }
+                if stage == mode || "fresh-\(stage)" == mode { _exit(77) }
+                if mode == "fresh-hold", stage == "fenced" {
+                    try Data().write(to: root.appendingPathComponent("ready"))
+                    for _ in 0..<1000 {
+                        if FileManager.default.fileExists(atPath: root.appendingPathComponent("resume").path) { return }
+                        usleep(10_000)
+                    }
+                    throw LocalMemoryError.conflict
+                }
+            }
+            if mode.hasPrefix("fresh-") {
+                _ = try await store.commit(.add(text), expected: nil)
+            } else {
+                _ = try await store.snapshot()
+            }
+            return
+        }
+        try await fresh(root)
+        try await interruptions(root)
+        try await firstWrites(root)
+        try await restoreBoundaries(root)
+        try await migrationErrors(root)
+        matchingQuality()
+        relationalMatching()
+        typedMatching()
+        labeledMatching()
+        equivalentWording()
+        matching()
+        print("SQLite memory: fresh install, row CRUD, integrity, locking, migration and interruption recovery passed")
+    }
+
+    private static func equivalentWording() {
+        func expect(_ saved: String, _ proposal: String, near: Bool) {
+            for (existing, revised) in [(saved, proposal), (proposal, saved)] {
+                let result = LocalMemoryMatching.duplicate(of: revised, in: [LocalMemoryRecord(text: existing)], excluding: nil)
+                precondition(near ? result?.exact == false : result == nil, "Unexpected comparison for \(revised)")
+            }
+        }
+
+        let receipt = "秋岭账务｜MC-31 的回执由丙方签发。"
+        expect(receipt, "秋岭账务：丙方签发 MC-31 的回执。", near: true)
+        expect(receipt, "秋岭账务：丁方签发 MC-31 的回执。", near: false)
+        expect(receipt, "秋岭账务：丙方收取 MC-31 的回执。", near: false)
+        expect(receipt, "松屿账务：丙方签发 MC-31 的回执。", near: false)
+
+        let labeled = "鲭湾维修：用工单号 QR-21 核实费用，不看照片时间。"
+        expect(labeled, "鲭湾维修：用工单号 ｑｒ－２１ 核实费用，不看照片时间！", near: true)
+        expect(labeled, "鲭湾维修：用工单号 qr-22 核实费用，不看照片时间！", near: false)
+        expect("工单号 QR-21 区分大小写。", "工单号 qr-21 区分大小写！", near: false)
+        expect("将 `QR-21` 传给工具。", "将 `qr-21` 传给工具！", near: false)
+
+        let receiptFee = "南汀门店：结算 ¥3,250 不含包装费；包装费另行支付。"
+        expect(receiptFee, "南汀门店：结算 ￥３，２５０，包装费另行支付（不含包装费）。", near: true)
+        expect(receiptFee, "南汀门店：结算 ¥3,260，包装费另行支付（不含包装费）。", near: false)
+        expect(receiptFee, "南汀门店：结算 ¥3,250，包装费另行支付（已含包装费）。", near: false)
+        expect(receiptFee, "南汀门店：结算 ¥3,250，运费另行支付（不含包装费）。", near: false)
+
+        let audit = "枫庭库存｜抽查样本为 6 件；先盘点余量，再登记差异。"
+        expect(audit, "枫庭库存：抽查样本为 6 件。先盘点余量，再登记差异。", near: true)
+        expect(audit, "枫庭库存：抽查样本为 9 件。先盘点余量，再登记差异。", near: false)
+        expect(audit, "枫庭库存：抽查样本为 6 件。先登记差异，再盘点余量。", near: false)
+        expect(audit, "栗川档案：抽查样本为 6 件。先盘点余量，再登记差异。", near: false)
+        expect("操作示例｜清单命令 sort | uniq，输出供核对。", "操作示例：清单命令 sort | uniq，输出供核对！", near: false)
+        expect("操作示例｜字段 A || 字段 B，核对结果。", "操作示例：字段 A || 字段 B，核对结果！", near: false)
+        expect("阈值 3｜6，盘点余量并登记差异。", "阈值 3：6，盘点余量并登记差异！", near: false)
+        print("Near wording: stable heading, action and party pairing, labeled IDs and local amount conditions checked")
+    }
+
+    private static func labeledMatching() {
+        let owned = LocalMemoryRecord(text: "赤杨采购｜YR-63 设备报价为每件 42 元。")
+        let foreign = LocalMemoryRecord(text: "云榭采购｜YR-63 设备报价为每件 40 元。")
+        let unqualified = LocalMemoryMatching.Library([foreign, owned])
+        precondition(unqualified.suggest(selection: "赤杨 YR63 的设备报价", intent: nil, skill: nil).map(\.record) == [owned])
+        precondition(unqualified.search("ＹＲ－６３；赤杨，报价") == [owned])
+        precondition(unqualified.search("YR-63") == [foreign, owned])
+
+        let opened = "赤杨 YR63 要整理到账记录。"
+        let paid = LocalMemoryRecord(text: "赤杨财务｜YR-63 的第一批实付已经登记。")
+        let elsewhere = LocalMemoryRecord(text: "云榭财务｜YR-63 的第一批实付已经登记。")
+        let accounts = LocalMemoryMatching.Library([elsewhere, paid])
+        precondition(accounts.suggest(selection: opened, intent: "列一下第一批实付记录", skill: nil).map(\.record) == [paid])
+
+        let left = LocalMemoryRecord(text: "甲方实付明细和核销结果已入账。")
+        let right = LocalMemoryRecord(text: "乙方实付明细和核销结果已入账。")
+        precondition(LocalMemoryMatching.Library([right, left]).suggest(selection: "核对甲方的实付明细",
+            intent: "实付明细与核销结果", skill: nil).map(\.record) == [left])
+
+        let pairs = [
+            ("林湾器材 2027-09-12 在南门交运，请保留取货单。", "在南门于 2027/09/12 交运林湾器材，请保留取货单。"),
+            ("赤杨财务｜YR-63 实付为 ¥530，尚未核销。", "赤杨财务：YR-63 实付为 ¥530；尚未核销！")
+        ]
+        for (old, revised) in pairs {
+            precondition(LocalMemoryMatching.duplicate(of: revised, in: [LocalMemoryRecord(text: old)], excluding: nil)?.exact == false)
+        }
+        let old = LocalMemoryRecord(text: pairs[0].0)
+        precondition(LocalMemoryMatching.duplicate(of: "在南门于 2027-09-12 验收林湾器材，请保留取货单。",
+                                                  in: [old], excluding: nil) == nil)
+        let price = LocalMemoryRecord(text: pairs[1].0)
+        precondition(LocalMemoryMatching.duplicate(of: "赤杨财务：YR-63 实付为 ¥531；尚未核销！",
+                                                  in: [price], excluding: nil) == nil)
+        precondition(LocalMemoryMatching.duplicate(of: "云榭财务：YR-63 实付为 ¥530；尚未核销！",
+                                                  in: [price], excluding: nil) == nil)
+        precondition(LocalMemoryMatching.duplicate(of: "total | item2", in: [LocalMemoryRecord(text: "total | item2!")],
+                                                  excluding: nil) == nil, "General pipe expressions must remain exact-only")
+        print("Subject and typography: scoped titles, bare model lookup, inherited parties, ISO event roles and punctuation checked")
+    }
+
+    private static func typedMatching() {
+        let invoice = LocalMemoryRecord(text: "松谷项目 MR24 的运输费为 350 元，搬运费未含税。")
+        let foreign = LocalMemoryRecord(text: "浅石项目 SD77 的运输费为 350 元，搬运费未含税。")
+        let otherCount = LocalMemoryRecord(text: "松谷项目 MR24 订购18台时运输费另计。")
+        let sameCount = LocalMemoryRecord(text: "松谷项目 MR24 订购12台时运输费另计。")
+        let library = LocalMemoryMatching.Library([foreign, otherCount, invoice, sameCount])
+        let order = "松谷项目 MR24 订购12台，运输费怎么算？"
+        for matches in [library.suggest(selection: order, intent: nil, skill: nil).map(\.record),
+                        library.suggest(selection: order, intent: "运输费怎么算", skill: nil).map(\.record),
+                        library.search(order)] {
+            precondition(matches.contains(invoice) && matches.contains(sameCount), "A missing or complementary field hid a valid result")
+            precondition(!matches.contains(otherCount) && !matches.contains(foreign), "A conflicting count or project was returned")
+        }
+        let monetary = "松谷项目 MR24 的运输费为 360 元"
+        precondition(!library.search(monetary).contains(invoice), "Different prices of the same charge must be distinguished")
+        let neutral = "松谷项目 MR24 搬运费税费"
+        precondition(library.search(neutral).contains(invoice), "Neutral lookup hid the tax exclusion")
+        let short = LocalMemoryRecord(text: "松谷项目 MR24 的运费未含税。")
+        precondition(LocalMemoryMatching.Library([short]).search("松谷项目 MR24 运费") == [short])
+        let noAutomatic = LocalMemoryRecord(text: "生产环境禁止自动重启数据库，仍可手动检查。")
+        let automatic = LocalMemoryRecord(text: "生产环境允许自动重启数据库，仍可手动检查。")
+        let operations = LocalMemoryMatching.Library([automatic, noAutomatic])
+        precondition(operations.search("生产环境 自动重启数据库").contains(noAutomatic))
+        precondition(operations.suggest(selection: noAutomatic.text, intent: "重启数据库的规则", skill: nil).map(\.record) == [noAutomatic],
+                     "Neutral intent discarded the selected prohibition")
+        let limited = "生产环境只允许手动重启数据库。"
+        precondition(!operations.suggest(selection: limited, intent: "梳理重启数据库流程", skill: nil)
+            .contains { $0.record == automatic }, "Implicit project continuity discarded the selected limit")
+        let prohibited = LocalMemoryRecord(text: "生产环境禁止手动执行回滚数据库。")
+        let protected = LocalMemoryMatching.Library([prohibited])
+        precondition(protected.search("生产环境 手动执行 回滚数据库") == [prohibited])
+        precondition(protected.search("生产环境允许手动回滚数据库。").isEmpty, "Explicit opposing permissions passed")
+        let english = LocalMemoryRecord(text: "Project Haven XT7 freight is USD 450 and excludes unloading.")
+        let englishLibrary = LocalMemoryMatching.Library([english])
+        precondition(englishLibrary.search("Project Haven XT7 order 18 units freight") == [english],
+                     "A currency prefix looked like a second model")
+        let quoted = LocalMemoryRecord(text: "Project Haven XT7 freight is USD 450.")
+        let itsLibrary = LocalMemoryMatching.Library([quoted])
+        precondition(itsLibrary.search("Project Haven XT7 freight is 450.00 USD") == [quoted])
+        precondition(itsLibrary.search("Project Haven XT7 freight is 470 USD").isEmpty)
+        let switchProject = LocalMemoryRecord(text: "榆桥项目 HX25 允许重启数据库。")
+        let oldTopic = LocalMemoryRecord(text: "禁止重启数据库时请留存交接记录。")
+        let switchLibrary = LocalMemoryMatching.Library([switchProject, oldTopic])
+        precondition(switchLibrary.suggest(selection: "雪岭项目 EH37 禁止重启数据库。", intent: "榆桥项目 HX25 的重启数据库规则",
+                                          skill: nil).map(\.record) == [switchProject],
+                     "An explicit project change inherited an unrelated restriction")
+
+        let receipt = LocalMemoryRecord(text: "冷杉器材约在 2027-03-16 从南门寄出，保留纸质运单和装箱清单。")
+        for date in ["2027-03-16", "2027/03/16", "2027.3.16", "2027年3月16日"] {
+            let conflict = LocalMemoryMatching.duplicate(of: "冷杉器材约在 \(date) 由南门签收，保留纸质运单和装箱清单。",
+                                                         in: [receipt], excluding: nil)
+            let equivalent = LocalMemoryMatching.duplicate(of: "冷杉器材约在 \(date) 从南门寄出，保留纸质运单和装箱清单。",
+                                                           in: [receipt], excluding: nil)
+            precondition(conflict == nil, "ISO-style date was not bound to the event")
+            precondition(equivalent != nil, "An equivalent written date changed the fact")
+        }
+        let price = LocalMemoryRecord(text: "运费为 ¥320，不含上楼搬运费。")
+        precondition(LocalMemoryMatching.duplicate(of: "运费为￥３２０；不含上楼搬运费。",
+                                                  in: [price], excluding: nil)?.exact == false)
+        precondition(LocalMemoryMatching.duplicate(of: "运费为￥３３０；不含上楼搬运费。",
+                                                  in: [price], excluding: nil) == nil)
+        let clean = LocalMemoryRecord(text: "洗滤网。")
+        precondition(LocalMemoryMatching.duplicate(of: "请帮忙洗滤网。", in: [clean], excluding: nil)?.exact == false)
+        print("Typed relations: complementary prices and quantities, neutral lookup, inherited restrictions, ISO date roles and typography checked")
+    }
+
+    private static func relationalMatching() {
+        let conflicts = [
+            ("青禾订单约定周四从北门寄出，留存纸质回执。", "青禾订单约定周四在北门签收，留存纸质回执。"),
+            ("周三，清点借用的维修器材；保存台账记录。", "周三，归还借用的维修器材；保存台账记录。"),
+            ("这笔器材款暂时不确认付款，月底统一核对凭证。", "这笔器材款暂时确认付款，月底统一核对凭证。"),
+            ("备用钥匙先交给值班室，再登记领取时间。", "备用钥匙先登记领取时间，再交给值班室。"),
+            ("借用登记审批后核对器材编号，费用另记。", "核对器材编号后借用登记审批，费用另记。"),
+            ("甲负责核对用品清单，乙负责登记领取时间。", "乙负责核对用品清单，甲负责登记领取时间。"),
+            ("当班负责人可以签发维修凭证，纸质底稿统一归档。", "当班负责人必须签发维修凭证，纸质底稿统一归档。"),
+            ("周五前提交教室巡检表。", "周五后提交教室巡检表。")
+        ]
+        for (old, proposed) in conflicts {
+            let record = LocalMemoryRecord(text: old)
+            let library = LocalMemoryMatching.Library([record])
+            precondition(LocalMemoryMatching.duplicate(of: proposed, in: [record], excluding: nil) == nil,
+                         "Conflicting relation offered for replacement: \(proposed)")
+            precondition(library.search(old) == [record], "Literal lookup lost: \(old)")
+        }
+        // Retrieval can reference a complementary event at the same date or a
+        // stricter rule. Assertions, reversed roles/order and incompatible
+        // limits about the same task are still rejected.
+        for (old, proposed) in [conflicts[2], conflicts[3], conflicts[4], conflicts[5], conflicts[7]] {
+            let library = LocalMemoryMatching.Library([LocalMemoryRecord(text: old)])
+            precondition(library.suggest(selection: proposed, intent: nil, skill: nil).isEmpty
+                         && library.search(proposed).isEmpty, "Conflicting relation passed retrieval: \(proposed)")
+        }
+        let rewordings = [
+            ("周三将备用钥匙交给值班室，请留存纸质回执。", "备用钥匙请在周三交给值班室，纸质回执请留存。"),
+            ("先检查应急照明，再登记巡检时间。", "登记巡检时间前，请先检查应急照明。"),
+            ("青禾订单在周四寄出，保留盖章回执。", "周四寄出青禾订单，盖章回执请保留。"),
+            ("甲负责核对用品清单，乙负责登记领取时间。", "乙负责登记领取时间，甲负责核对用品清单。")
+        ]
+        for (old, proposed) in rewordings {
+            let record = LocalMemoryRecord(text: old)
+            precondition(LocalMemoryMatching.duplicate(of: proposed, in: [record], excluding: nil)?.exact == false,
+                         "Equivalent relation was lost: \(proposed)")
+        }
+        let existing = LocalMemoryRecord(text: "维修凭证交给设施组盖章，纸质底稿统一归档。")
+        let newLimit = "维修凭证必须交给设施组盖章，纸质底稿统一归档。"
+        precondition(LocalMemoryMatching.duplicate(of: newLimit, in: [existing], excluding: nil) == nil)
+
+        let context = [
+            "周日到白塔广场集合，拼车费用由乘客分摊。",
+            "山茶 UQ8 报价含运费，另附寄送清单。",
+            "鸢尾 UQ8 报价含运费，另附寄送清单。",
+            "演练允许自动回滚，变更单保留状态记录。"
+        ].map { LocalMemoryRecord(text: $0) }
+        let library = LocalMemoryMatching.Library(context)
+        let unrelated = ["摄影班周日到白塔广场集合，器材需自备。", "请概括这场会议的主要内容和后续安排。",
+                         "生产自动回滚尚未获准，变更单怎样记录？"]
+        for task in unrelated {
+            precondition(library.suggest(selection: task, intent: nil, skill: nil).isEmpty, "Unrelated recall: \(task)")
+        }
+        for result in [library.search("鸢尾 UQ8 的运费报价"), library.suggest(
+            selection: "鸢尾 UQ8 的运费报价", intent: nil, skill: nil).map(\.record)] {
+            precondition(result == [context[2]], "A shared model overrode the named subject")
+        }
+        precondition(library.search("UQ8") == [context[1], context[2]], "Explicit model lookup lost valid rows")
+        print("Relations: \(conflicts.count) conflicting pairs excluded, \(rewordings.count) rewordings retained, explicit lookups intact; date/venue, shared model, and deployment permission checked")
+    }
+
+    private static func matchingQuality() {
+        let label = LocalMemoryRecord(text: "枫桥项目 MX17 v2.6 的发布联系人。")
+        let old = LocalMemoryRecord(text: "枫桥项目 MX17 v2.5 的验收回执须附序列号。")
+        let right = LocalMemoryRecord(text: "枫桥项目 MX17 v2.6 的验收回执须附序列号。")
+        let foreign = LocalMemoryRecord(text: "赤松项目 QK53 v2.6 的验收回执须附序列号。")
+        let snippets = LocalMemoryMatching.Library([label, old, foreign, right])
+        let selection = "枫桥项目 MX17 v2.6 验收回执怎么准备？"
+        precondition(snippets.suggest(selection: selection, intent: nil, skill: nil).map(\.id) == [right.id],
+                     "The current named project and the task phrase must outrank namesake and stale records")
+        precondition(snippets.suggest(selection: selection, intent: "验收回执怎么准备", skill: nil).map(\.id) == [right.id])
+        precondition(snippets.suggest(selection: selection, intent: "赤松项目的验收回执怎么准备", skill: nil).map(\.id) == [foreign.id])
+        precondition(snippets.suggest(selection: selection, intent: "QK53 验收回执怎么准备", skill: nil).map(\.id) == [foreign.id])
+        precondition(snippets.search("验收回执 v2.6 MX17").map(\.id).first == right.id)
+        precondition(snippets.search("验收回执 v2.6 MX17").allSatisfy { $0 != old && $0 != foreign })
+        precondition(snippets.search("v2.5") == [old], "Literal lookup may retrieve a previous version")
+
+        let operational = [
+            "Send the signed audit checklist to Iris in staging.",
+            "Never send the signed audit checklist to Iris in production.",
+            "Send the signed audit checklist to Iris in production."
+        ].map { LocalMemoryRecord(text: $0) }
+        let operations = LocalMemoryMatching.Library(operational)
+        precondition(Set(operations.search("production audit checklist send").map(\.id)) == Set(operational.dropFirst().map(\.id)))
+        precondition(operations.search("Never send") == [operational[1]])
+        let broad = (1...5).map { LocalMemoryRecord(text: "Invoice for synthetic supplier \($0) - cash payment") }
+        precondition(LocalMemoryMatching.Library(broad).suggest(selection: "Inspect invoice printer drivers", intent: nil, skill: nil).isEmpty)
+        let boilerplate = (1...5).map { LocalMemoryRecord(text: "Status note and next steps for rack cabinet \($0).") }
+        precondition(LocalMemoryMatching.Library(boilerplate).suggest(
+            selection: "Please draft a concise status update and outline next steps.", intent: nil, skill: nil).isEmpty)
+        precondition(snippets.suggest(selection: "麻烦确认青塔项目未来的会议安排", intent: nil, skill: nil).isEmpty)
+
+        let paraphrases = [
+            ("设备交接清单发给值班室。", "请把设备交接清单整理好，再发给值班室。"),
+            ("月末把采购对账单和税务回执一并归档。", "采购对账单、税务回执，月末统一归档。"),
+            ("仓库盘点完成后，把差异明细交给财务复核。", "差异明细由财务复核，等仓库盘点完成再提交。"),
+            ("Please archive the signed audit receipts in the shared folder.", "In the shared folder, archive the signed audit receipts."),
+            ("Send the revised access matrix to Morgan for review.", "Please give Morgan the revised access matrix to review."),
+            ("Please include the 18 kg packaging weight in the manifest.", "In the manifest, include the packaging weight of 18 kg."),
+            ("班次交接时登记备用电池的序列号。", "备用电池序列号，请在班次交接时登记。"),
+            ("Before closing, log the missing pallet labels in the shift register.", "Log missing pallet labels in the shift register before closing.")
+        ]
+        for (saved, proposed) in paraphrases {
+            let match = LocalMemoryMatching.duplicate(of: proposed, in: [LocalMemoryRecord(text: saved)], excluding: nil)
+            precondition(match?.exact == false, "Expected a reviewable paraphrase: \(proposed)")
+        }
+        let differences = [
+            ("把修订后的运单交给苏蕾。", "把修订后的运单交给陈昊。"),
+            ("Send the signed audit checklist to Iris.", "Send the signed audit checklist to Vera."),
+            ("给记录回执标上版本 v2.01 并归档。", "给记录回执标上版本 v2.10 并归档。"),
+            ("按 18 kg 计入货物净重。", "按 18 g 计入货物净重。"),
+            ("把预算 $500 用于现场采样。", "把预算 €500 用于现场采样。"),
+            ("请在周一核对配送单。", "请在周五核对配送单。"),
+            ("请勿在生产环境停用访客通行。", "请在生产环境停用访客通行。"),
+            ("Never re-enable the overnight sync job.", "Never disable the overnight sync job."),
+            ("不要发送登记表，可以发送设备清单。", "可以发送登记表，不要发送设备清单。"),
+            ("Upload the inventory worksheet in staging.", "Upload the inventory worksheet in production."),
+            ("将排班记录于 2 月 5 日发送。", "将排班记录于 5 月 2 日发送。"),
+            ("在批次记录中用 10 kg 表示样品净重、20 kg 表示托盘净重。", "在批次记录中用 20 kg 表示样品净重、10 kg 表示托盘净重。"),
+            ("到货后将三十箱辅料调入周转库。", "到货后将三十五箱辅料调入周转库。"),
+            ("月末把采购对账单和验收单归档。", "月末把采购对账单和报损单归档。")
+        ]
+        for (saved, proposed) in differences {
+            precondition(LocalMemoryMatching.duplicate(of: proposed, in: [LocalMemoryRecord(text: saved)], excluding: nil) == nil,
+                         "A material difference passed comparison: \(proposed)")
+        }
+    }
+
+    private static func matching() {
+        let project = LocalMemoryRecord(text: "蓝鲸项目：确认 ＰＲＪ４２ 的交货凭证。")
+        let freight = LocalMemoryRecord(text: "运费计入星图采购单。")
+        let generic = LocalMemoryRecord(text: "请检查这个项目计划，回复相关内容。")
+        let filler = (0..<97).map { index in
+            LocalMemoryRecord(text: "星磐编号 BZ\(1000 + index) · " + String(repeating: "审核零件装箱照片并逐一登记批次。", count: 8))
+        }
+        let items = [generic] + filler + [freight, project]
+        precondition(items.count == 100 && items.allSatisfy { (try? LocalMemoryRecord.normalized($0.text)) == $0.text })
+        let library = LocalMemoryMatching.Library(items)
+        func rank(_ input: String, intent: String? = nil, skill: String? = nil) -> [LocalMemoryMatching.Suggestion] {
+            library.suggest(selection: input, intent: intent, skill: skill)
+        }
+        let mixed = rank("交付凭证，核实 prj42；蓝鲸项目")
+        precondition(mixed.map(\.id) == [project.id] && mixed.first?.terms.contains("prj42") == true)
+        precondition(rank("蓝鲸项目").map(\.id) == [project.id])
+        precondition(rank("星图采购；邮费怎么记？").map(\.id) == [freight.id])
+        precondition(rank("请检查这个项目计划，回复相关内容。").isEmpty)
+        precondition(rank("Please check the project and write a reply.").isEmpty)
+        precondition(rank("检查北岸餐厅菜单").isEmpty)
+        precondition(rank("编号 42").isEmpty)
+        precondition(rank("请回复", intent: "PRJ42", skill: "星图采购").first?.source == .intent)
+        precondition(rank("请回复", skill: "星图采购").first?.source == .skill)
+        let proof = LocalMemoryRecord(text: "Please check the invoice for CX007.")
+        precondition(LocalMemoryMatching.Library([proof]).suggest(selection: "ＩＮＶＯＩＣＩＮＧ on cx007",
+            intent: nil, skill: nil).first?.id == proof.id)
+        let repeated = (0..<6).map { LocalMemoryRecord(text: "蓝鲸项目 PRJ42 候选 \($0)") }
+        precondition(LocalMemoryMatching.Library(repeated).suggest(selection: "蓝鲸项目 PRJ42", intent: nil, skill: nil)
+            .map(\.id) == Array(repeated.prefix(3).map(\.id)))
+        precondition(library.search("交付凭证  ＰＲＪ - ４２  蓝 鲸 项 目") == [project])
+        precondition(library.search("冷链收据").isEmpty && library.search("please update this project").isEmpty)
+        let exact = LocalMemoryRecord(text: "PRJ42")
+        let literal = LocalMemoryRecord(text: "记录 PRJ42")
+        precondition(LocalMemoryMatching.Library([literal, project, exact]).search("ｐｒｊ４２") == [exact, literal, project])
+
+        let saved = LocalMemoryRecord(text: "请确认蓝鲸项目 PRJ42 的运费为 ¥120。")
+        let near = "麻烦核实蓝鲸项目 PRJ42 的运费为 ¥120"
+        func duplicate(_ text: String, excluding: UUID? = nil) -> LocalMemoryMatching.Duplicate? {
+            LocalMemoryMatching.duplicate(of: text, in: [saved], excluding: excluding)
+        }
+        precondition(duplicate(saved.text)?.exact == true && duplicate(saved.text, excluding: saved.id) == nil)
+        // Sentence punctuation can differ. Currency and identifier spellings remain literal.
+        let withPeriod = near + "。"
+        precondition(duplicate(withPeriod)?.exact == false && duplicate(near)?.exact == false)
+        for (operand, changed) in [("¥120", "¥1200"), ("¥120", "$120"), ("PRJ42", "prj42"), ("PRJ42", "PRJ43"),
+                                   ("蓝鲸项目", "蓝雁项目"), ("运费", "不含运费")] {
+            precondition(duplicate(withPeriod.replacingOccurrences(of: operand, with: changed)) == nil,
+                         "Material difference flagged: \(changed)")
+        }
+        for pair in [
+            ("请确认版本 v1.2 已发布。", "麻烦核实版本 v1.3 已发布。"),
+            ("请确认已到账。", "麻烦核实未到账。"),
+            ("请确认代码 array[0]。", "麻烦核实代码 array[1]。"),
+            ("请确认交接顺序甲乙。", "麻烦核实交接顺序乙甲。")
+        ] {
+            precondition(LocalMemoryMatching.duplicate(of: pair.1, in: [LocalMemoryRecord(text: pair.0)], excluding: nil) == nil)
+        }
+        let english = LocalMemoryRecord(text: "Please confirm the freight quote.")
+        precondition(LocalMemoryMatching.duplicate(of: "Kindly confirm the freight quote",
+            in: [english], excluding: nil)?.exact == false)
+        let full = (0..<99).map { index in
+            let prefix = "编号 LQ\(index) "
+            return LocalMemoryRecord(text: prefix + String(String(repeating: "跨仓盘点回执核对归档", count: 18).prefix(160 - prefix.count)))
+        } + [LocalMemoryRecord(text: project.text + String(repeating: "甲", count: 160 - project.text.count))]
+        let clock = ContinuousClock()
+        func measure(_ operation: () -> Int) -> String {
+            let samples = (0..<31).map { _ in
+                let start = clock.now
+                let count = operation()
+                let duration = start.duration(to: clock.now).components
+                precondition(count > 0)
+                return Double(duration.seconds) * 1_000 + Double(duration.attoseconds) / 1.0e15
+            }.sorted()
+            return String(format: "median %.2f ms, P95 %.2f ms", samples[15], samples[29])
+        }
+        let normal = measure {
+            library.suggest(selection: "交付凭证，核实 prj42；蓝鲸项目", intent: "确认星图采购邮费", skill: "审核零件装箱照片").count
+        }
+        let search = measure { library.search("交付凭证  ＰＲＪ - ４２  蓝 鲸 项 目").count }
+        let long = measure {
+            LocalMemoryMatching.Library(full).suggest(selection: "PRJ42 " + String(repeating: "甲", count: 1_360),
+                intent: String(repeating: "跨仓盘点回执", count: 42), skill: String(repeating: "核对归档", count: 85)).count
+        }
+        let comparison = measure {
+            let alternative = "蓝鲸项目：核实 ＰＲＪ４２ 的交货凭证。" + String(repeating: "甲", count: 160 - project.text.count)
+            return LocalMemoryMatching.duplicate(of: alternative, in: full, excluding: nil) == nil ? 0 : 1
+        }
+        print("Memory matching · 100 snippets, 31 samples each · warm recall \(normal) · warm search \(search) · cold 160-character rows and long inputs \(long) · comparison \(comparison)")
+    }
+
+    private static func makeStore(_ directory: URL) -> LocalMemoryStore {
+        LocalMemoryStore(directory: directory, key: { _ in key })
+    }
+
+    private static func db(_ directory: URL) -> URL { directory.appendingPathComponent("memory.sqlite3") }
+    private static func old(_ directory: URL) -> URL { directory.appendingPathComponent("v1.sealed") }
+
+    private static func fixtureChild(_ directory: URL, mode: String) throws -> Process {
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+        child.arguments = [directory.path, mode]
+        try child.run()
+        return child
+    }
+
+    private static func reject(_ expected: LocalMemoryError, _ action: () async throws -> LocalMemorySnapshot) async throws {
+        do {
+            _ = try await action()
+            fatalError("Expected \(expected)")
+        } catch let error as LocalMemoryError {
+            precondition(error == expected, "Expected \(expected), got \(error)")
+        }
+    }
+
+    private static func expect(_ actual: LocalMemorySnapshot, _ expected: LocalMemorySnapshot) {
+        precondition(actual == expected, "Snapshot differs")
+    }
+
+    @discardableResult
+    private static func sql(_ db: URL, _ statement: String) throws -> String {
+        let cli = Process()
+        cli.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+        cli.arguments = ["-batch", "-bail", "-init", "/dev/null", db.path, statement]
+        let output = Pipe()
+        cli.standardOutput = output
+        try cli.run()
+        let bytes = output.fileHandleForReading.readDataToEndOfFile()
+        cli.waitUntilExit()
+        precondition(cli.terminationStatus == 0, "sqlite3 command failed")
+        return String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .newlines)
+    }
+
+    private static func fresh(_ root: URL) async throws {
+        let directory = root.appendingPathComponent("Fresh")
+        let store = makeStore(directory)
+        try await expect(store.snapshot(), .empty)
+        precondition(!FileManager.default.fileExists(atPath: directory.path))
+        let first = try await store.commit(.add(text), expected: nil)
+        let renewed = makeStore(directory)
+        try await expect(renewed.snapshot(), first)
+        let raced = await withTaskGroup(of: LocalMemorySnapshot?.self) { group in
+            for writer in [store, renewed] {
+                group.addTask { try? await writer.commit(.add("second row"), expected: first.revision) }
+            }
+            var winners = [LocalMemorySnapshot]()
+            for await result in group { if let result { winners.append(result) } }
+            return winners
+        }
+        precondition(raced.count == 1)
+        let second = raced[0]
+        let originalRow = try sql(db(directory), "SELECT hex(sealed) FROM records WHERE position=1")
+        let edited = try await store.commit(.edit(second.items[0].id, "third wording"), expected: second.revision)
+        precondition(edited.items.first?.id == second.items.first?.id)
+        precondition(edited.items.first?.revision != second.items.first?.revision)
+        let untouched = try sql(db(directory), "SELECT hex(sealed) FROM records WHERE position=1")
+        precondition(originalRow == untouched, "An unrelated row was rewritten")
+        try await reject(.conflict) { try await renewed.commit(.delete(second.items[0].id), expected: second.revision) }
+        let deleted = try await store.commit(.delete(edited.items[0].id), expected: edited.revision)
+        precondition(deleted.items.count == 1)
+        let structure = try sql(db(directory), "PRAGMA integrity_check; PRAGMA application_id; PRAGMA user_version; PRAGMA journal_mode; SELECT count(*), length(sealed), typeof(sealed) FROM records;")
+        print(structure)
+        precondition(structure == "ok\n1313033541\n1\ndelete\n1|2076|blob")
+        try inspect(directory, records: deleted.items)
+
+        let lock = open(directory.path, O_RDONLY | O_DIRECTORY)
+        precondition(lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) == 0)
+        try await reject(.conflict) { try await renewed.snapshot() }
+        close(lock)
+
+        let lockProcess = Process()
+        lockProcess.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+        lockProcess.arguments = ["-batch", "-bail", "-init", "/dev/null", db(directory).path]
+        let commands = Pipe(), output = Pipe()
+        lockProcess.standardInput = commands
+        lockProcess.standardOutput = output
+        try lockProcess.run()
+        defer {
+            try? commands.fileHandleForWriting.close()
+            lockProcess.waitUntilExit()
+        }
+        // A real rollback journal captures the original row while the transaction is open.
+        try commands.fileHandleForWriting.write(contentsOf: Data("""
+            BEGIN IMMEDIATE;
+            UPDATE records SET sealed=zeroblob(length(sealed));
+            .shell echo held
+            """.appending("\n").utf8))
+        precondition(output.fileHandleForReading.readData(ofLength: 5) == Data("held\n".utf8))
+        precondition(FileManager.default.fileExists(atPath: db(directory).path + "-journal"))
+        try inspect(directory, records: deleted.items)
+        try await reject(.conflict) { try await renewed.commit(.clear, expected: deleted.revision) }
+        try commands.fileHandleForWriting.write(contentsOf: Data("ROLLBACK;\n.quit\n".utf8))
+        lockProcess.waitUntilExit()
+        try await expect(renewed.snapshot(), deleted)
+
+        chmod(db(directory).path, 0o644)
+        try await reject(.corrupt) { try await renewed.snapshot() }
+        chmod(db(directory).path, 0o600)
+        try sql(db(directory), "PRAGMA user_version=42")
+        try await reject(.futureVersion) { try await renewed.snapshot() }
+        try sql(db(directory), "PRAGMA user_version=1")
+        let encryptedBackup = try Data(contentsOf: db(directory))
+        try sql(db(directory), "UPDATE records SET sealed=zeroblob(length(sealed))")
+        try await reject(.corrupt) { try await renewed.snapshot() }
+        try encryptedBackup.write(to: db(directory))
+        try sql(db(directory), "DELETE FROM records")
+        try await reject(.corrupt) { try await renewed.snapshot() }
+        print("SQLite memory: rollback journal privacy, extended busy result, schema version and missing-row authentication passed")
+    }
+
+    private static func interruptions(_ root: URL) async throws {
+        for mode in ["importing", "imported", "fenced"] {
+            let directory = root.appendingPathComponent(mode)
+            let store = makeStore(directory)
+            try LegacyMemoryFixture.write(initial, to: directory, key: key)
+            let original = try Data(contentsOf: old(directory))
+            let child = try fixtureChild(directory, mode: mode)
+            child.waitUntilExit()
+            precondition(child.terminationStatus == 77, "Missed interruption at \(mode)")
+            try inspect(directory, records: items)
+            let currentLegacy = try Data(contentsOf: old(directory))
+            precondition((currentLegacy == original) == (mode != "fenced"))
+            var latest = initial
+            if mode == "imported" {
+                // Simulate a legacy writer that acquired the shared directory lock after interruption.
+                latest = LocalMemorySnapshot(revision: UUID(), items: [
+                    LocalMemoryRecord(text: "Legacy process saved newer text"), items[0]
+                ])
+                try LegacyMemoryFixture.write(latest, to: directory, key: key)
+            }
+            try await expect(store.snapshot(), latest)
+            try await expect(makeStore(directory).snapshot(), latest)
+            let count = try sql(db(directory), "PRAGMA integrity_check; SELECT count(*) FROM records")
+            precondition(count == "ok\n2")
+            let cleared = try await store.commit(.clear, expected: latest.revision)
+            try await expect(makeStore(directory).snapshot(), cleared)
+            let empty = try sql(db(directory), "SELECT count(*) FROM records")
+            precondition(empty == "0")
+
+            let fence = try Data(contentsOf: old(directory))
+            try original.write(to: old(directory))
+            try await reject(.corrupt) { try await makeStore(directory).snapshot() }
+            try fence.write(to: old(directory))
+            try await expect(makeStore(directory).snapshot(), cleared)
+            try FileManager.default.removeItem(at: db(directory))
+            try await reject(.corrupt) { try await makeStore(directory).snapshot() }
+            precondition(!FileManager.default.fileExists(atPath: db(directory).path))
+        }
+    }
+
+    private static func firstWrites(_ root: URL) async throws {
+        let failure = root.appendingPathComponent("FreshRollback")
+        let failedStore = makeStore(failure)
+        await failedStore.onMigration { phase in
+            if case .importing = phase { throw LocalMemoryError.diskFull }
+        }
+        try await reject(.diskFull) { try await failedStore.commit(.add(text), expected: nil) }
+        try await expect(makeStore(failure).snapshot(), .empty)
+        precondition(!FileManager.default.fileExists(atPath: old(failure).path))
+        let blankDB = try sql(db(failure), "PRAGMA user_version; SELECT count(*) FROM sqlite_schema")
+        precondition(blankDB == "0\n0")
+        let clean = makeStore(failure)
+        let first = try await clean.commit(.add(text), expected: nil)
+        try await expect(makeStore(failure).snapshot(), first)
+
+        for phase in ["importing", "imported", "fenced"] {
+            let directory = root.appendingPathComponent("fresh-\(phase)")
+            let child = try fixtureChild(directory, mode: "fresh-\(phase)")
+            child.waitUntilExit()
+            precondition(child.terminationStatus == 77)
+            let store = makeStore(directory)
+            precondition(FileManager.default.fileExists(atPath: old(directory).path) == (phase == "fenced"))
+            if phase == "importing" {
+                try await expect(store.snapshot(), .empty)
+                _ = try await store.commit(.add(text), expected: nil)
+            }
+            let recovered = try await store.snapshot()
+            precondition(recovered.items.map(\.text) == [text] && recovered.revision != nil)
+            try await reject(.conflict) { try await store.commit(.add("stale first writer"), expected: nil) }
+            try inspect(directory, records: recovered.items)
+        }
+
+        let oldWriter = root.appendingPathComponent("FreshThenLegacy")
+        let interrupted = try fixtureChild(oldWriter, mode: "fresh-imported")
+        interrupted.waitUntilExit()
+        precondition(interrupted.terminationStatus == 77 && !FileManager.default.fileExists(atPath: old(oldWriter).path))
+        try LegacyMemoryFixture.write(initial, to: oldWriter, key: key)
+        try await expect(makeStore(oldWriter).snapshot(), initial)
+
+        let racing = root.appendingPathComponent("RacingFirstWrite")
+        let child = try fixtureChild(racing, mode: "fresh-hold")
+        defer { if child.isRunning { child.terminate(); child.waitUntilExit() } }
+        let ready = racing.appendingPathComponent("ready")
+        for _ in 0..<500 {
+            if FileManager.default.fileExists(atPath: ready.path) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        precondition(FileManager.default.fileExists(atPath: ready.path))
+        try await reject(.conflict) { try await makeStore(racing).commit(.add("competing first writer"), expected: nil) }
+        let lock = Process()
+        lock.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+        lock.arguments = ["-batch", "-bail", "-init", "/dev/null", db(racing).path]
+        let commands = Pipe(), output = Pipe()
+        lock.standardInput = commands
+        lock.standardOutput = output
+        try lock.run()
+        defer {
+            try? commands.fileHandleForWriting.close()
+            lock.waitUntilExit()
+        }
+        try commands.fileHandleForWriting.write(contentsOf: Data("BEGIN IMMEDIATE;\n.shell echo held\n".utf8))
+        precondition(output.fileHandleForReading.readData(ofLength: 5) == Data("held\n".utf8))
+        try Data().write(to: racing.appendingPathComponent("resume"))
+        child.waitUntilExit()
+        precondition(child.terminationStatus == 0, "The first write tried to use SQLite after the fence")
+        try commands.fileHandleForWriting.write(contentsOf: Data("ROLLBACK;\n.quit\n".utf8))
+        lock.waitUntilExit()
+        let reopened = try await makeStore(racing).snapshot()
+        precondition(reopened.items.map(\.text) == [text])
+        print("SQLite first write: rollback before fence, all interruption phases, legacy writer recovery and real post-fence contention passed")
+    }
+
+    private static func restoreBoundaries(_ root: URL) async throws {
+        let directory = root.appendingPathComponent("Restored")
+        let foreign = root.appendingPathComponent("Foreign")
+        try LegacyMemoryFixture.write(initial, to: directory, key: key)
+        let store = makeStore(directory)
+        try await expect(store.snapshot(), initial)
+        let backup = try Data(contentsOf: db(directory))
+        let bound = try Data(contentsOf: old(directory))
+        let other = try await makeStore(foreign).commit(.add("Other library, same key"), expected: nil)
+        let otherDB = try Data(contentsOf: db(foreign))
+        try otherDB.write(to: db(directory))
+        try await reject(.corrupt) { try await store.snapshot() }
+        try await reject(.corrupt) { try await store.commit(.clear, expected: other.revision) }
+        let untouched = try Data(contentsOf: db(directory))
+        let originalFence = try Data(contentsOf: old(directory))
+        precondition(untouched == otherDB && originalFence == bound)
+        try backup.write(to: db(directory))
+        try FileManager.default.removeItem(at: old(directory))
+        try await reject(.corrupt) { try await store.snapshot() }
+        precondition(FileManager.default.createFile(atPath: old(directory).path, contents: bound,
+                                                    attributes: [.posixPermissions: 0o600]))
+        try await expect(store.snapshot(), initial)
+
+        let paired = root.appendingPathComponent("RestoredPair")
+        try FileManager.default.copyItem(at: directory, to: paired)
+        try await expect(makeStore(paired).snapshot(), initial)
+
+        await store.onMigration { phase in
+            if case .mutating = phase { throw LocalMemoryError.diskFull }
+        }
+        try await reject(.diskFull) { try await store.commit(.clear, expected: initial.revision) }
+        try await expect(makeStore(directory).snapshot(), initial)
+        let rebound = try Data(contentsOf: old(directory))
+        precondition(rebound == bound, "A failed clear changed the fence")
+        await store.onMigration { _ in }
+        let cleared = try await store.commit(.clear, expected: initial.revision)
+        try await expect(makeStore(directory).snapshot(), cleared)
+        precondition(cleared.items.isEmpty)
+        let last = try await store.commit(.add("Last entry"), expected: cleared.revision)
+        let deleted = try await store.commit(.delete(last.items[0].id), expected: last.revision)
+        try await expect(makeStore(directory).snapshot(), deleted)
+        let count = try sql(db(directory), "PRAGMA integrity_check; SELECT count(*) FROM records")
+        precondition(count == "ok\n0" && deleted.items.isEmpty)
+        let afterDeletion = try Data(contentsOf: db(directory))
+        let finalFence = try Data(contentsOf: old(directory))
+        precondition(finalFence == bound, "Normal changes must write only SQLite")
+
+        // An older complete SQLite snapshot from the same library retains the
+        // same identity. Its external restoration is outside SQLite's transactions.
+        try backup.write(to: db(directory))
+        try await expect(store.snapshot(), initial)
+        try afterDeletion.write(to: db(directory))
+        try await expect(store.snapshot(), deleted)
+
+        // A marker written by the first SQLite preview is bound on first open.
+        try Data("NCMEM\u{02}SQLITE".utf8).write(to: old(directory))
+        try await expect(store.snapshot(), deleted)
+        let upgradedFence = try Data(contentsOf: old(directory))
+        precondition(upgradedFence.count == bound.count)
+        try otherDB.write(to: db(directory))
+        try await reject(.corrupt) { try await store.snapshot() }
+        print("SQLite restore boundary: foreign and missing fence rejected, consistent pair restored, clear rollback and last deletion passed")
+    }
+
+    private static func migrationErrors(_ root: URL) async throws {
+        let directory = root.appendingPathComponent("Errors")
+        try LegacyMemoryFixture.write(initial, to: directory, key: key)
+        let original = try Data(contentsOf: old(directory))
+        let denied = LocalMemoryStore(directory: directory, key: { _ in throw LocalMemoryError.keyUnavailable })
+        let store = makeStore(directory)
+        try await reject(.keyUnavailable) { try await denied.snapshot() }
+        precondition(!FileManager.default.fileExists(atPath: db(directory).path))
+        var future = original
+        future[5] = 99
+        try future.write(to: old(directory))
+        try await reject(.futureVersion) { try await store.snapshot() }
+        var corrupt = original
+        corrupt[corrupt.count - 1] ^= 1
+        try corrupt.write(to: old(directory))
+        try await reject(.corrupt) { try await store.snapshot() }
+        try original.write(to: old(directory))
+        await store.onMigration { phase in
+            if case .importing = phase { throw LocalMemoryError.diskFull }
+        }
+        try await reject(.diskFull) { try await store.snapshot() }
+        let untouched = try Data(contentsOf: old(directory))
+        precondition(untouched == original)
+        let rolledBack = try sql(db(directory), "PRAGMA user_version; SELECT count(*) FROM sqlite_schema")
+        precondition(rolledBack == "0\n0")
+        let racing = await withTaskGroup(of: LocalMemorySnapshot?.self) { group in
+            for _ in 0..<2 {
+                group.addTask { try? await makeStore(directory).snapshot() }
+            }
+            var recovered = [LocalMemorySnapshot]()
+            for await result in group { if let result { recovered.append(result) } }
+            return recovered
+        }
+        precondition(!racing.isEmpty && racing.allSatisfy { $0 == initial })
+        try await expect(makeStore(directory).snapshot(), initial)
+        try await reject(.keyUnavailable) { try await denied.snapshot() }
+
+        let clearedVault = root.appendingPathComponent("LegacyClear")
+        let clearedBeforeMigration = LocalMemorySnapshot(revision: UUID(), items: [])
+        try LegacyMemoryFixture.write(clearedBeforeMigration, to: clearedVault, key: key)
+        try await expect(makeStore(clearedVault).snapshot(), clearedBeforeMigration)
+        let count = try sql(db(clearedVault), "SELECT count(*) FROM records")
+        precondition(count == "0")
+    }
+
+    private static func inspect(_ directory: URL, records: [LocalMemoryRecord]) throws {
+        let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        for file in files {
+            let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+            precondition((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+            precondition(!file.lastPathComponent.hasSuffix("-wal") && !file.lastPathComponent.hasSuffix("-shm"))
+            let bytes = try Data(contentsOf: file)
+            for record in records {
+                for value in [record.text, record.id.uuidString, record.revision.uuidString] {
+                    precondition(bytes.range(of: Data(value.utf8)) == nil, "Plaintext in \(file.lastPathComponent)")
+                }
+            }
+        }
+    }
+}

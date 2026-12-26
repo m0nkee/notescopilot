@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Security
 
@@ -22,30 +23,12 @@ struct SignedKeychainFixture {
         let password = "synthetic isolated keychain password"
         var keychain: SecKeychain?
         let account = work.lastPathComponent
-        if action == "protection-probe" {
-            let locator: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-                kSecAttrService as String: "local.notescopilot.memory-capability-fixture",
-                kSecAttrAccount as String: account, kSecUseDataProtectionKeychain as String: true,
-                kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail]
-            var addition = locator
-            addition[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-            addition[kSecAttrSynchronizable as String] = false
-            addition[kSecValueData as String] = Data(repeating: 0x2a, count: 32)
-            let status = SecItemAdd(addition as CFDictionary, nil)
-            print("data protection keychain capability status: \(status)")
-            if status == errSecSuccess { try require(SecItemDelete(locator as CFDictionary)) }
-            return
-        }
-        if action == "create" {
+        if action == "create" || action == "create-interrupted" {
             try require(SecKeychainCreate(keychainPath, UInt32(password.utf8.count), password, false, nil, &keychain))
         } else {
             try require(SecKeychainOpen(keychainPath, &keychain))
         }
         guard let keychain else { throw CocoaError(.fileNoSuchFile) }
-        if action == "cleanup" {
-            try require(SecKeychainDelete(keychain))
-            return
-        }
         try require(SecKeychainUnlock(keychain, UInt32(password.utf8.count), password, true))
         let directory = action == "disk-full" ? work.appendingPathComponent("mounted/Memory")
             : work.appendingPathComponent("Memory")
@@ -54,24 +37,37 @@ struct SignedKeychainFixture {
         })
         let synthetic = "青岚 fixture · 100 units only"
         switch action {
-        case "create":
+        case "create", "create-existing":
             let empty = try await store.snapshot()
             precondition(empty.items.isEmpty)
             _ = try await store.commit(.add(synthetic), expected: empty.revision)
+        #if NC_LOCAL_MEMORY_TEST
+        case "create-interrupted":
+            await store.onMigration { phase in
+                if case .importing = phase { throw LocalMemoryError.diskFull }
+            }
+            do { _ = try await store.commit(.add(synthetic), expected: nil); preconditionFailure("First write did not roll back") }
+            catch LocalMemoryError.diskFull {}
+            precondition(!FileManager.default.fileExists(atPath: directory.appendingPathComponent("v1.sealed").path))
+        #endif
         case "denied":
             do { _ = try await store.snapshot(); preconditionFailure("Different app identity read the key") }
             catch LocalMemoryError.keyUnavailable { print("unrelated signed app: denied") }
         case "read":
             let snapshot = try await store.snapshot()
-            precondition(snapshot.items.first?.text == synthetic)
-            #if REPLACEMENT
-            print("replacement executable: recovered ciphertext")
-            #else
-            print("first executable: recovered ciphertext")
-            #endif
+            precondition(snapshot.items.count == 1 && snapshot.items[0].text == synthetic)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            print(SHA256.hash(data: try encoder.encode(snapshot)))
+        case "legacy-fenced":
+            do { _ = try await store.snapshot(); preconditionFailure("Old executable still read the vault") }
+            catch LocalMemoryError.futureVersion {}
+            do { _ = try await store.commit(.clear, expected: nil); preconditionFailure("Old executable still wrote the vault") }
+            catch LocalMemoryError.futureVersion {}
+            print("old signed executable: reads and writes fenced")
         case "lock":
             let snapshot = try await store.snapshot()
-            let path = directory.appendingPathComponent("v1.sealed")
+            let path = directory.appendingPathComponent("memory.sqlite3")
             let original = try Data(contentsOf: path)
             try require(SecKeychainLock(keychain))
             do { _ = try await store.snapshot(); preconditionFailure("Read from locked keychain") }
@@ -86,7 +82,7 @@ struct SignedKeychainFixture {
             print("locked: rejected read/write; unlock recovered original ciphertext")
         case "disk-full":
             let snapshot = try await store.snapshot()
-            let sealed = directory.appendingPathComponent("v1.sealed")
+            let sealed = directory.appendingPathComponent("memory.sqlite3")
             let before = try Data(contentsOf: sealed)
             do {
                 _ = try await store.commit(.add("disk space fixture"), expected: snapshot.revision)

@@ -25,6 +25,7 @@ final class LocalDraftSession: ObservableObject {
         let record: LocalMemoryRecord?
         let expected: UUID?
         var text: String
+        var rebased = false
     }
 
     static let featureKey = "nc.localDraft.enabled"
@@ -43,6 +44,10 @@ final class LocalDraftSession: ObservableObject {
     private var lifetime = UUID()
     private var memoryLoadID = UUID()
     private var snooze = false
+    private var matchingLibrary: LocalMemoryMatching.Library?
+    private var recallIntent: String?
+    @Published private var contextSuggestions: [LocalMemoryMatching.Suggestion] = []
+    @Published private var intentSuggestions: [LocalMemoryMatching.Suggestion]?
     @Published private(set) var original: String?
     @Published private(set) var selectionChanged = false
     @Published private(set) var snapshot: LocalMemorySnapshot?
@@ -66,7 +71,8 @@ final class LocalDraftSession: ObservableObject {
     @Published private(set) var status: String?
     @Published var query = ""
     @Published var review: Review = .preview
-    @Published var editor: Editor?
+    @Published private(set) var editor: Editor?
+    @Published private(set) var duplicate: LocalMemoryMatching.Duplicate?
     @Published var confirmation: Confirmation?
 
     init(original: String? = nil, store: LocalMemoryStore = .shared,
@@ -114,7 +120,30 @@ final class LocalDraftSession: ObservableObject {
     var pickedRecords: [LocalMemoryRecord] { snapshot?.items.filter { checked.contains($0.id) } ?? [] }
 
     var visibleRecords: [LocalMemoryRecord] {
-        pickedRecords + (snapshot?.items.filter { !checked.contains($0.id) && $0.matches(query) } ?? [])
+        pickedRecords + (matchingLibrary?.search(query).filter { !checked.contains($0.id) } ?? [])
+    }
+
+    var suggestions: [LocalMemoryMatching.Suggestion] { intentSuggestions ?? contextSuggestions }
+    var didRecallIntent: Bool { recallIntent != nil }
+    private var recallSkill: String? { skill.map { "\($0.label) \($0.instruction)" } }
+
+    func suggestForIntent() {
+        guard !isManager, !hiddenForPrivacy, !selectionChanged, let original, let matchingLibrary,
+              !instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        recallIntent = instruction
+        intentSuggestions = matchingLibrary.suggest(selection: original, intent: instruction, skill: recallSkill)
+    }
+
+    private func refreshSuggestions() {
+        guard !isManager, !hiddenForPrivacy, !selectionChanged, let original, let matchingLibrary else {
+            contextSuggestions = []
+            intentSuggestions = nil
+            return
+        }
+        contextSuggestions = matchingLibrary.suggest(selection: original, intent: nil, skill: recallSkill)
+        if let recallIntent {
+            intentSuggestions = matchingLibrary.suggest(selection: original, intent: recallIntent, skill: recallSkill)
+        }
     }
 
     var materials: LocalDraftPlan.Materials {
@@ -138,6 +167,9 @@ final class LocalDraftSession: ObservableObject {
                 guard let self, self.memoryLoadID == id else { return }
                 self.invalidateRecords(self.checked)
                 self.snapshot = nil
+                self.matchingLibrary = nil
+                self.duplicate = nil
+                self.refreshSuggestions()
                 self.memoryError = error.localizedDescription
             }
         }
@@ -149,11 +181,16 @@ final class LocalDraftSession: ObservableObject {
     }
 
     private func install(_ latest: LocalMemorySnapshot) {
+        let changed = snapshot != latest
         let latestByID = Dictionary(uniqueKeysWithValues: latest.items.map { ($0.id, $0.revision) })
         let previous = snapshot?.items ?? []
         invalidateRecords(Set(previous.filter { latestByID[$0.id] != $0.revision }.map(\.id)))
         snapshot = latest
         memoryError = nil
+        if changed {
+            matchingLibrary = LocalMemoryMatching.Library(latest.items)
+            refreshSuggestions()
+        }
     }
 
     private func invalidateRecords(_ ids: Set<UUID>) {
@@ -166,23 +203,107 @@ final class LocalDraftSession: ObservableObject {
     func beginEdit(_ record: LocalMemoryRecord? = nil) {
         guard !memoryBusy, let snapshot else { return }
         editor = Editor(record: record, expected: snapshot.revision, text: record?.text ?? original ?? "")
+        duplicate = nil
         confirmation = nil
     }
 
+    func updateEditorText(_ text: String) {
+        guard !memoryBusy, editor?.text != text else { return }
+        editor?.text = text
+        duplicate = nil
+    }
+
+    func cancelEditor() {
+        guard !memoryBusy else { return }
+        editor = nil
+        duplicate = nil
+        if snapshot != nil { memoryError = nil }
+    }
+
+    func cancelComparison() {
+        guard !memoryBusy else { return }
+        duplicate = nil
+    }
+
+    var editorIsCurrent: Bool {
+        guard let editor, let snapshot else { return false }
+        return editor.expected == snapshot.revision
+    }
+
     func saveEditor() {
-        guard let editor else { return }
+        guard !memoryBusy, !hiddenForPrivacy, let editor, let snapshot else { return }
+        guard editorIsCurrent else {
+            memoryError = LocalMemoryError.conflict.localizedDescription
+            return
+        }
+        do {
+            let proposal = try LocalMemoryRecord.normalized(editor.text)
+            if let duplicate = LocalMemoryMatching.duplicate(of: proposal, in: snapshot.items, excluding: editor.record?.id) {
+                self.duplicate = duplicate
+                memoryError = nil
+                return
+            }
+            persistEditor(editor)
+        } catch {
+            memoryError = error.localizedDescription
+        }
+    }
+
+    private func persistEditor(_ editor: Editor) {
         let change = editor.record.map { LocalMemoryChange.edit($0.id, editor.text) } ?? .add(editor.text)
         commit(change, expected: editor.expected, affected: Set([editor.record?.id].compactMap { $0 }))
     }
 
+    func keepBothSnippets() {
+        guard let duplicate, !duplicate.exact, let editor, editorIsCurrent else { return }
+        persistEditor(editor)
+    }
+
+    func updateExistingSnippet() {
+        guard let duplicate, !duplicate.exact, let editor, editorIsCurrent else { return }
+        commit(.edit(duplicate.record.id, duplicate.proposal), expected: editor.expected, affected: [duplicate.record.id])
+    }
+
+    func useExistingSnippet(to clipboard: NSPasteboard = .general) {
+        guard !hiddenForPrivacy, !memoryBusy, let duplicate, let editor, editorIsCurrent,
+              isManager || (!selectionChanged && (checked.count < 2 || checked.contains(duplicate.record.id))) else { return }
+        memoryBusy = true
+        let lifetime = lifetime
+        let loadID = memoryLoadID
+        Task { [weak self, store] in
+            do {
+                let latest = try await store.snapshot()
+                guard let self, self.lifetime == lifetime else { return }
+                self.memoryBusy = false
+                guard self.memoryLoadID == loadID, latest.revision == editor.expected,
+                      latest.items.contains(duplicate.record), self.editorIsCurrent else {
+                    if self.memoryLoadID == loadID { self.install(latest) }
+                    self.memoryError = LocalMemoryError.conflict.localizedDescription
+                    return
+                }
+                if self.isManager {
+                    self.copy(duplicate.record.text, message: L10n.text("Copied snippet."), to: clipboard)
+                } else if !self.selectionChanged && !self.checked.contains(duplicate.record.id) {
+                    self.toggle(duplicate.record.id)
+                }
+                self.duplicate = nil
+            } catch {
+                guard let self, self.lifetime == lifetime else { return }
+                self.memoryBusy = false
+                self.memoryError = error.localizedDescription
+            }
+        }
+    }
+
     func retryEditorOnLatest() {
-        guard let editor, let snapshot else { return }
+        guard !memoryBusy, let editor, let snapshot else { return }
         let latest = snapshot.items.first { $0.id == editor.record?.id }
         guard editor.record == nil || latest != nil else {
             memoryError = L10n.text("This snippet was deleted. Copy your changes or start a new snippet.")
             return
         }
-        self.editor = Editor(record: latest, expected: snapshot.revision, text: editor.text)
+        self.editor = Editor(record: latest, expected: snapshot.revision, text: editor.text, rebased: true)
+        duplicate = nil
         memoryError = nil
     }
 
@@ -198,7 +319,7 @@ final class LocalDraftSession: ObservableObject {
                 guard let self, self.lifetime == lifetime else { return }
                 self.memoryBusy = false
                 self.install(latest)
-                self.editor = nil
+                self.cancelEditor()
             } catch {
                 guard let self, self.lifetime == lifetime else { return }
                 self.memoryBusy = false
@@ -227,7 +348,9 @@ final class LocalDraftSession: ObservableObject {
     }
 
     func chooseSkill(_ id: LocalDraftSkill.ID?) {
+        guard skill?.id != id else { return }
         skill = skills.first { $0.id == id }
+        refreshSuggestions()
         materialsChanged()
     }
 
@@ -244,6 +367,10 @@ final class LocalDraftSession: ObservableObject {
 
     func updateInstruction(_ text: String) {
         instruction = text
+        if let appliedIntent = recallIntent, appliedIntent != text {
+            recallIntent = nil
+            intentSuggestions = nil
+        }
         materialsChanged()
     }
 
@@ -265,7 +392,10 @@ final class LocalDraftSession: ObservableObject {
             }
         } ?? false
         let targetChanged = target.map { !currentTargets.contains($0) } ?? false
-        if skillChanged { skill = nil }
+        if skillChanged {
+            skill = nil
+            refreshSuggestions()
+        }
         if targetChanged { target = nil; offlineConfirmed = false }
         if skillChanged || targetChanged { invalidate(); return false }
         return true
@@ -283,6 +413,8 @@ final class LocalDraftSession: ObservableObject {
 
     func invalidateSelection() {
         selectionChanged = true
+        recallIntent = nil
+        refreshSuggestions()
         checked.removeAll()
         stop()
         if confirmation == .replaceDraft { confirmation = nil }
@@ -412,6 +544,7 @@ final class LocalDraftSession: ObservableObject {
         stop()
         original = nil
         snapshot = nil
+        matchingLibrary = nil
         checked.removeAll()
         skill = nil
         target = nil
@@ -423,6 +556,9 @@ final class LocalDraftSession: ObservableObject {
         isReviewing = false
         query = ""
         editor = nil
+        duplicate = nil
+        recallIntent = nil
+        refreshSuggestions()
         confirmation = nil
         memoryBusy = false
         status = nil

@@ -36,11 +36,13 @@ extension LaunchTests {
     private static func captureFollowUp(_ name: String, window: NSWindow, directory: URL, opaque: Bool = false) throws {
         guard let view = window.contentView,
               let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { throw FixtureError("Snapshot unavailable") }
-        view.effectiveAppearance.performAsCurrentDrawingAppearance { view.cacheDisplay(in: view.bounds, to: bitmap) }
-        if opaque, let context = NSGraphicsContext(bitmapImageRep: bitmap)?.cgContext {
-            context.setBlendMode(.destinationOver)
-            context.setFillColor(window.backgroundColor.cgColor)
-            context.fill(CGRect(x: 0, y: 0, width: bitmap.pixelsWide, height: bitmap.pixelsHigh))
+        window.effectiveAppearance.performAsCurrentDrawingAppearance {
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            if opaque, let context = NSGraphicsContext(bitmapImageRep: bitmap)?.cgContext {
+                context.setBlendMode(.destinationOver)
+                context.setFillColor(window.backgroundColor.cgColor)
+                context.fill(CGRect(x: 0, y: 0, width: bitmap.pixelsWide, height: bitmap.pixelsHigh))
+            }
         }
         guard let png = bitmap.representation(using: .png, properties: [:]) else { throw FixtureError("PNG unavailable") }
         try png.write(to: directory.appendingPathComponent(name + ".png"))
@@ -282,6 +284,9 @@ extension LaunchTests {
         let mainStart = try fixtureRequests(directory).count
         let window = delegate.buildMainPanelForTests()
         window.appearance = NSAppearance(named: .aqua)
+        window.effectiveAppearance.performAsCurrentDrawingAppearance {
+            window.backgroundColor = .windowBackgroundColor
+        }
         window.setContentSize(NSSize(width: 520, height: 660))
         var presented: NSWindow?
         delegate.presentMainPanelOffscreen = { presented = $0 }
@@ -470,5 +475,15 @@ extension LaunchTests {
               && fullyVisible("新鲜罗勒怕冷。想留得更久，可以切碎后加一点橄榄油冷冻。", in: short),
               "one native viewport displays both short answers and the intervening question")
         try captureFollowUp("08-中文短问答", window: window, directory: directory)
+        try await submit("解冻后还能做沙拉吗？", followUp: true)
+        let basil = try resultScroll(window)
+        try await sendWheel(30000, in: basil)
+        check(fullyVisible("把罗勒的茎插进一杯水里，放在室温下，每天换水。", in: basil),
+              "the short conversation scrolls to the first answer")
+        try captureFollowUp("10-中文短问答-回看旧答", window: window, directory: directory)
+        try await sendWheel(-30000, in: basil)
+        check(fullyVisible("冷冻过的罗勒解冻后会变软，更适合放进意面酱。做沙拉用新鲜叶片更好。", in: basil),
+              "the short conversation scrolls back to the current answer")
+        try captureFollowUp("11-中文短问答-最新一答", window: window, directory: directory)
     }
 }

@@ -107,7 +107,9 @@ struct Fixture {
         let work = URL(fileURLWithPath: arguments[1])
         let output = URL(fileURLWithPath: arguments[2])
         let port = UInt16(arguments[3])!
-        let reference = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: arguments[4]))) as! [String: Any]
+        let reference = try arguments.dropFirst(4).first.map {
+            try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: $0))) as! [String: Any]
+        }
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
         try await SlashAcceptance.run(port: port, work: work, output: output)
@@ -116,13 +118,20 @@ struct Fixture {
         let directory = work.appendingPathComponent("Memory")
         let store = LocalMemoryStore(directory: directory, key: { try key.use($0) })
         try await storage(store: store, key: key, directory: directory, work: work)
-        let records = reference["recordsInDisplayOrder"] as! [[String: String]]
+        let records = reference?["recordsInDisplayOrder"] as? [[String: String]] ?? [
+            ["id": "A", "text": "远川 · Confirm the quoted price"],
+            ["id": "B", "text": "远川 · Confirm the ship date"],
+            ["id": "C", "text": "远川 · Confirm the freight cost"]
+        ]
         var current = try await store.snapshot()
         for entry in records.reversed() { current = try await store.commit(.add(entry["text"]!), expected: current.revision) }
         let mapping = Dictionary(uniqueKeysWithValues: zip(records.map { $0["id"]! }, current.items))
-        try await contract(reference: reference, store: store, mapping: mapping, port: port, work: work)
+        if let reference {
+            try await contract(reference: reference, store: store, mapping: mapping, port: port, work: work)
+        }
         try await state(store: store, mapping: mapping, port: port, output: output, work: work)
         try await mergedWritingBoundaries(port: port, output: output, work: work)
+        try await recallAndComparison(port: port, output: output, work: work)
         try await browserRecovery(store: store, output: output)
         try await serviceRecoveryAndRevision(store: store, independent: LocalMemoryStore(directory: directory, key: { try key.use($0) }))
         #if NC_CHROME_FIELD_DEVELOPMENT
@@ -143,7 +152,7 @@ struct Fixture {
         }
         print("Chrome development host: opted-in draft child received source over a private socket and survived native host process exit")
         #endif
-        print("Native fixture passed T01–T10 synthetic coverage. Physical foreground and real inference are separate.")
+        print("Native fixture passed the isolated storage, request and writing regression.")
     }
 
     private static func browserRecovery(store: LocalMemoryStore, output: URL) async throws {
@@ -388,7 +397,7 @@ struct Fixture {
     }
 
     private static func storage(store: LocalMemoryStore, key: FixtureKey, directory: URL, work: URL) async throws {
-        let sealed = directory.appendingPathComponent("v1.sealed")
+        let sealed = directory.appendingPathComponent("memory.sqlite3")
         let empty = try await store.snapshot()
         try check(empty == .empty && key.accesses.isEmpty && !FileManager.default.fileExists(atPath: directory.path), "A23 lazy empty library")
         func reject(_ change: LocalMemoryChange, expected: UUID?, _ error: LocalMemoryError) async throws {
@@ -424,15 +433,10 @@ struct Fixture {
         try check(afterFailure == bytes, "A22 key failure modified ciphertext")
         key.setAvailable(true)
         var corrupted = bytes
-        corrupted[corrupted.count - 1] ^= 1
+        corrupted[0] ^= 1
         try corrupted.write(to: sealed)
         do { _ = try await independent.snapshot(); throw Failure("Read corrupted ciphertext") }
         catch LocalMemoryError.corrupt {}
-        var future = bytes
-        future[5] = 99
-        try future.write(to: sealed)
-        do { _ = try await independent.snapshot(); throw Failure("Accepted unknown future format") }
-        catch LocalMemoryError.futureVersion {}
         try bytes.write(to: sealed)
         let recovered = try await independent.snapshot()
         try check(recovered == full, "Restart did not read the winning revision")
@@ -445,7 +449,7 @@ struct Fixture {
             _ = try await linkedStore.snapshot()
             throw Failure("Followed a symlinked vault")
         } catch LocalMemoryError.readFailed {}
-        print("T01 T02 T03 / A21 A22 A23 A24: lazy open, encryption, limits, concurrent revision, damaged and future format")
+        print("T01 T02 T03 / A21 A22 A23 A24: lazy open, encryption, limits, concurrent revision and damaged SQLite file")
     }
 
     private static func contract(reference: [String: Any], store: LocalMemoryStore,
@@ -506,7 +510,7 @@ struct Fixture {
                 case "disable:custom": options.customEnabled = false
                 case let add where add.hasPrefix("addRecord:"):
                     session.beginEdit()
-                    session.editor?.text = String(add.dropFirst("addRecord:".count))
+                    session.updateEditorText(String(add.dropFirst("addRecord:".count)))
                     session.saveEditor()
                     try await eventually("A05 explicit save") { session.editor == nil }
                 case "copyRecord:A":
@@ -646,7 +650,7 @@ struct Fixture {
         let mode = work.appendingPathComponent("mode")
         try "delay".write(to: mode, atomically: true, encoding: .utf8)
         let capture = work.appendingPathComponent("capture.jsonl")
-        let before = try Data(contentsOf: capture).count
+        let before = (try? Data(contentsOf: capture).count) ?? 0
         let plan = try LocalDraftPlan(selection: source, skill: .reply, instruction: "", records: [], target: options.a)
         let cancelled = Task { try await LocalDraftClient.generate(plan, fixturePort: port) }
         try await eventually("transport received POST before cancellation") {
@@ -774,11 +778,98 @@ struct Fixture {
         let ordinary = ModelProfile(name: "Ordinary model fixture", baseURL: "http://127.0.0.1:\(port)/v1",
                                     apiKey: "", model: "ordinary-fusion")
         let local = ModelProfile(name: "Local fixture", baseURL: "http://localhost:11434/v1", model: "local-fusion")
+        let target = LocalDraftTarget(id: local.id, baseURL: local.baseURL, model: local.model, hasKey: false)!
+        let source = "source-fusion-marker"
         try configure([ordinary, local])
         let selectedMarker = "memory-selected-fusion-marker"
         let unselectedMarker = "memory-unselected-fusion-marker"
-        let first = try await store.commit(.add(selectedMarker), expected: nil)
-        let records = try await store.commit(.add(unselectedMarker), expected: first.revision)
+        let selectedRecord = LocalMemoryRecord(text: selectedMarker)
+        let unselectedRecord = LocalMemoryRecord(text: unselectedMarker)
+        let unrelatedRecord = LocalMemoryRecord(text: "Unrelated test snippet")
+        let prior = LocalMemorySnapshot(revision: UUID(), items: [unselectedRecord, selectedRecord, unrelatedRecord])
+        try LegacyMemoryFixture.write(prior, to: directory, key: key.use(true))
+        let records = try await store.snapshot()
+        try check(records == prior, "Legacy migration changed the source references")
+
+        func checkLatest(_ session: LocalDraftSession, memory: [String]?) throws {
+            let body = (try bodies()).last!
+            let messages = body["messages"] as! [[String: String]]
+            let user = try JSONSerialization.jsonObject(with: Data(messages.last!["content"]!.utf8)) as! [String: Any]
+            let sameMemory = memory == nil ? user["memory"] == nil : user["memory"] as? [String] == memory
+            try check(body["model"] as? String == local.model && user["selection"] as? String == session.original &&
+                      sameMemory && session.reviewPlan?.materials.memory == memory,
+                      "Sent and reviewed materials must agree")
+        }
+
+        let search = LocalDraftSession(original: source, store: store, targets: { [target] }, generate: {
+            try await LocalDraftClient.generate($0, fixturePort: port)
+        })
+        try await eventually("migrated results") { search.snapshot?.items.count == 3 }
+        search.query = "fusion-marker"
+        search.chooseTarget(local.id)
+        search.confirmOffline(true)
+        search.updateInstruction("Respond to the selection.")
+        try check(search.visibleRecords == Array(records.items.prefix(2)) && search.materials.memory == nil,
+                  "Search shows multiple matches without selecting any")
+        search.requestDraft()
+        try await eventually("wire with no selected records") { search.isReviewing }
+        try checkLatest(search, memory: nil)
+        search.changeReview(false)
+        search.query = ""
+        search.toggle(selectedRecord.id)
+        search.toggle(unselectedRecord.id)
+        search.toggle(unrelatedRecord.id)
+        let twoSelected = [unselectedMarker, selectedMarker]
+        try check(search.materials.memory == twoSelected, "Preview permits two snippets in display order")
+        search.requestDraft()
+        try await eventually("wire with two selected records") { search.isReviewing }
+        try checkLatest(search, memory: twoSelected)
+
+        let independent = LocalMemoryStore(directory: directory, key: { try key.use($0) })
+        let beforeStaleSearch = try bodies().count
+        for edit in [true, false] {
+            let stale = LocalDraftSession(original: source, store: store, targets: { [target] }, generate: {
+                try await LocalDraftClient.generate($0, fixturePort: port)
+            })
+            try await eventually("migrated selection for stale test") { stale.snapshot != nil }
+            stale.chooseTarget(local.id)
+            stale.confirmOffline(true)
+            stale.updateInstruction("Respond to the selection.")
+            stale.toggle(unselectedRecord.id)
+            let current = try await independent.snapshot()
+            let change: LocalMemoryChange = edit ? .edit(unselectedRecord.id, "edited-fusion-marker") : .delete(unselectedRecord.id)
+            _ = try await independent.commit(change, expected: current.revision)
+            stale.requestDraft()
+            try await eventually("changed selection rejected before send") { stale.status != nil && !stale.running && stale.checked.isEmpty }
+            try check(try bodies().count == beforeStaleSearch, "An edited or deleted old selection reached the wire")
+            stale.dispose()
+        }
+        search.dispose()
+
+        let mismatched = LocalDraftSession(original: source, store: store, targets: { [target] }, generate: {
+            try await LocalDraftClient.generate($0, fixturePort: port)
+        })
+        try await eventually("load before database replacement") { mismatched.snapshot != nil }
+        mismatched.chooseTarget(local.id)
+        mismatched.confirmOffline(true)
+        mismatched.updateInstruction("Respond to the selection.")
+        mismatched.toggle(selectedRecord.id)
+        let foreignPath = work.appendingPathComponent("ForeignBoundaryMemory")
+        let foreign = LocalMemoryStore(directory: foreignPath, key: { try key.use($0) })
+        _ = try await foreign.commit(.add("foreign-fusion-marker"), expected: nil)
+        let filename = "memory.sqlite3"
+        let database = directory.appendingPathComponent(filename)
+        let originalBytes = try Data(contentsOf: database)
+        try Data(contentsOf: foreignPath.appendingPathComponent(filename)).write(to: database)
+        mismatched.requestDraft()
+        try await eventually("wrong library rejected before generation") { mismatched.status != nil && !mismatched.running }
+        try check(try bodies().count == beforeStaleSearch, "A selection reached the wire after a mismatched database restore")
+        try originalBytes.write(to: database)
+        mismatched.dispose()
+
+        let removed = try await store.commit(.delete(unrelatedRecord.id), expected: try await store.snapshot().revision)
+        _ = try await store.commit(.add(unselectedMarker), expected: removed.revision)
+        let baselineAfterSearch = try bodies().count
 
         let request = SelectionAIRequest()
         let tools = SelectionAIPanel(request: request, defaults: config)
@@ -792,7 +883,6 @@ struct Fixture {
         }
         var window: SelectionKeyPanel?
         tools.presentOffscreen = { window = $0; $0.contentView?.layoutSubtreeIfNeeded() }
-        let source = "source-fusion-marker"
         tools.openChromeField(source, selected: true, canUseSource: { true },
                               submit: { _, _, _ in false }, cancel: {})
         defer { tools.hide(); window?.close() }
@@ -804,15 +894,14 @@ struct Fixture {
         draft.chooseTarget(local.id)
         draft.confirmOffline(true)
         draft.updateInstruction("Local fixture instruction")
-        draft.toggle(records.items.first { $0.text == selectedMarker }!.id)
+        draft.query = "fusion-marker"
+        draft.toggle(selectedRecord.id)
+        try check(draft.visibleRecords.count == 2 && draft.materials.memory == [selectedMarker],
+                  "Only the checked result is part of the material preview")
         draft.requestDraft()
         try await eventually("local wire response") { draft.isReviewing }
-        let localBody = (try bodies()).last!
-        let localMessages = localBody["messages"] as? [[String: String]]
-        let localUser = try JSONSerialization.jsonObject(with: Data(localMessages!.last!["content"]!.utf8)) as! [String: Any]
-        try check(localBody["model"] as? String == local.model &&
-                  localUser["memory"] as? [String] == [selectedMarker] &&
-                  localUser["selection"] as? String == source, "Local wire contains exactly the checked snippet and selected source")
+        try checkLatest(draft, memory: [selectedMarker])
+        print("Migrated memory search: multiple matches, preview matches wire, edits, deletions and a mismatched database block stale selections")
         draft.copy(draft.draft!, message: "copied", to: keyBoard)
         try check(keyBoard.string(forType: .string) == draft.draft, "Local copy returns the local draft")
         keyBoard.setString("clipboard-fusion-marker", forType: .string)
@@ -867,7 +956,7 @@ struct Fixture {
         chat.setContext("main-panel-fusion-context", source: "手动输入")
         chat.run(prompt: "main panel fixture task")
         try await eventually("main panel fixture") { !chat.busy }
-        let requests = Array(try bodies().dropFirst(baseline))
+        let requests = Array(try bodies().dropFirst(baselineAfterSearch))
         try check(requests.count == 4, "Only the four deliberate network requests were sent")
         let wire = try requests.map { try JSONSerialization.data(withJSONObject: $0) }
             .map { String(decoding: $0, as: UTF8.self) }
@@ -943,7 +1032,278 @@ struct Fixture {
         let afterDestinationChange = try bodies().count
         try check(tools.phase == .menu && tools.explainExpanded && afterDestinationChange == beforeDestinationChange,
                   "A changed destination requires explicit review before resending Explain references")
-        print("FUSION: remote-only migration, Plus, I, Explain, main panel, return focus, cancellation, G and stale references verified over isolated wire")
+        try configure([ordinary, local])
+        let followUpSource = "fresh writing selection for a synthetic market note"
+        tools.openChromeField(followUpSource, selected: true, safari: true, canUseSource: { true },
+                              submit: { _, _, _ in false }, cancel: {})
+        tools.customInstruction = "Summarize the market note"
+        tools.runCustom()
+        await request.task?.value
+        try check(tools.displayEarlierTurns.isEmpty, "A new host field starts with an empty transcript")
+        for number in 1...7 {
+            tools.beginFollowUp()
+            tools.customInstruction = "Market follow-up \(number)"
+            tools.runCustom()
+            await request.task?.value
+        }
+        let edited = "The market opens at nine. Keep the handwritten correction."
+        tools.updateResult(edited)
+        let earlier = tools.displayEarlierTurns
+        try check(earlier.count == 7 && tools.resultEdited, "The ordinary transcript includes all seven earlier answers")
+        let beforePlus = try bodies().count
+        tools.chooseAnotherTool()
+        nextLocalReplyShouldWait = false
+        tools.openLocalDraft()
+        guard let localReview = tools.localDraft else { throw Failure("Plus did not reopen from a followed-up draft") }
+        try await eventually("local session after repeated ordinary follow-up") { localReview.snapshot?.items.count == 2 }
+        localReview.query = "fusion-marker"
+        localReview.chooseTarget(local.id)
+        localReview.confirmOffline(true)
+        localReview.updateInstruction("Draft a short market announcement.")
+        try check(localReview.visibleRecords.count == 2 && localReview.checked.isEmpty && localReview.materials.memory == nil,
+                  "Switching from an ordinary transcript does not preselect local memory")
+        localReview.requestDraft()
+        try await eventually("new local request with no selected records") { localReview.isReviewing }
+        try checkLatest(localReview, memory: nil)
+        let localPackets = try bodies()
+        let localMessages = localPackets.last?["messages"] as? [[String: String]]
+        let localUser = try JSONSerialization.jsonObject(with: Data((localMessages?.last?["content"] ?? "").utf8)) as? [String: Any]
+        try check(localPackets.count == beforePlus + 1 && localMessages?.count == 2 &&
+                  Set(localUser?.keys.map { $0 } ?? []) == ["selection", "instruction"],
+                  "Local generation sends fresh materials and no ordinary turn history")
+        tools.closeLocalDraft()
+        try check(tools.result == edited && tools.displayEarlierTurns == earlier && tools.localDraft == nil,
+                  "Returning from Plus restores both the hand edit and its earlier answers")
+
+        tools.chooseAnotherTool()
+        nextLocalReplyShouldWait = true
+        tools.openLocalDraft()
+        guard let staleDraft = tools.localDraft else { throw Failure("Plus did not open to test a late reply") }
+        try await eventually("new local workspace with a deferred response") { staleDraft.snapshot?.items.count == 2 }
+        staleDraft.chooseTarget(local.id)
+        staleDraft.confirmOffline(true)
+        staleDraft.updateInstruction("Hold this local draft.")
+        let lateIndex = late.jobs.count
+        staleDraft.requestDraft()
+        try await eventually("second pending local reply") { late.jobs.count == lateIndex + 1 }
+        staleDraft.stop()
+        tools.closeLocalDraft()
+        tools.beginFollowUp()
+        tools.customInstruction = "What should go on the sign?"
+        tools.runCustom()
+        await request.task?.value
+        late.reply(lateIndex, .success("expired local draft marker"))
+        try await Task.sleep(for: .milliseconds(25))
+        let lastPackets = try bodies()
+        let lastOrdinary = lastPackets.last?["messages"] as? [[String: String]] ?? []
+        let expectedPrior = Array(earlier.suffix(5)).flatMap { turn in
+            [["role": "user", "content": turn.question ?? ""], ["role": "assistant", "content": turn.answer]]
+        } + [["role": "user", "content": "Market follow-up 7"], ["role": "assistant", "content": edited]]
+        try check(lastPackets.count == beforePlus + 2 && lastOrdinary.count == 14 &&
+                  Array(lastOrdinary.dropFirst().dropLast()) == expectedPrior &&
+                  lastOrdinary.last == ["role": "user", "content": "What should go on the sign?"],
+                  "Ordinary F resumes with exactly the original six exchanges and its edited answer")
+        try check(tools.displayEarlierTurns.count == 8 && tools.displayEarlierTurns.last?.answer == edited &&
+                  !tools.result.contains("expired local draft marker") && tools.localDraft == nil,
+                  "A canceled local reply cannot replace a later follow-up or its mirrored history")
+        print("FUSION: ordinary follow-up survives Plus, unchecked memories stay off the wire, late local replies are ignored and ordinary context remains six exchanges")
+    }
+
+    private static func recallAndComparison(port: UInt16, output: URL, work: URL) async throws {
+        let key = FixtureKey()
+        let directory = work.appendingPathComponent("RecallMemory")
+        let store = LocalMemoryStore(directory: directory, key: { try key.use($0) })
+        let otherWindow = LocalMemoryStore(directory: directory, key: { try key.use($0) })
+        let topic = "蓝鲸项目 PRJ42 的交货凭证须附箱单。"
+        let saved = "请确认蓝鲸项目 PRJ42 的验收联系人。"
+        let proposed = "验收联系人请核实，蓝鲸项目 PRJ42。"
+        let separate = "星图订单的冷链运输费单列。"
+        let foreign = "琥珀项目 MH32 的冷链运输费单列。"
+        let sharedModel = "琥珀仓储｜PRJ42 的交货凭证须附箱单。"
+        var current = LocalMemorySnapshot.empty
+        for phrase in [topic, saved, separate, foreign, sharedModel, "请检查这个项目计划。"] {
+            current = try await store.commit(.add(phrase), expected: current.revision)
+        }
+        let baseCount = current.items.count
+        let topicRecord = current.items.first { $0.text == topic }!
+        let savedRecord = current.items.first { $0.text == saved }!
+        let options = Options()
+        let skill = LocalDraftSkill(id: .custom(UUID()), label: "星图冷链", instruction: "检查冷链运输费。")
+        let tools = SelectionAIPanel(request: SelectionAIRequest())
+        var panel: SelectionKeyPanel?
+        tools.presentOffscreen = { panel = $0 }
+        tools.makeLocalDraftForTests = { text in
+            LocalDraftSession(original: text, store: store, skills: { [skill] }, targets: { options.targets }, generate: {
+                try await LocalDraftClient.generate($0, fixturePort: port)
+            })
+        }
+        let source = "ＰＲＪ４２：蓝鲸项目交付凭证何时确认？"
+        tools.openChromeField(source, selected: true, canUseSource: { true },
+                              submit: { _, _, _ in false }, cancel: {})
+        try check(tools.localDraft == nil, "Ordinary writing opened memory")
+        tools.openLocalDraft()
+        guard let session = tools.localDraft, let panel else { throw Failure("Production entry did not open recall panel") }
+        defer { tools.hide(); panel.close() }
+        let capture = work.appendingPathComponent("capture.jsonl")
+        func packets() -> [Substring] {
+            ((try? String(contentsOf: capture, encoding: .utf8)) ?? "").split(separator: "\n")
+        }
+        func checkWire(_ expected: [String]?, _ count: Int) throws {
+            let received = packets()
+            try check(received.count == count, "Unexpected request count")
+            let packet = try JSONSerialization.jsonObject(with: Data(received.last!.utf8)) as! [String: Any]
+            let request = try JSONSerialization.jsonObject(with: Data((packet["body"] as! String).utf8)) as! [String: Any]
+            let content = (request["messages"] as! [[String: String]]).last!["content"]!
+            let materials = try JSONSerialization.jsonObject(with: Data(content.utf8)) as! [String: Any]
+            let keys: Set<String> = expected == nil ? ["selection", "instruction"] : ["selection", "instruction", "memory"]
+            try check(Set(materials.keys) == keys && materials["selection"] as? String == source &&
+                materials["instruction"] as? String == "冷链运输费如何列出？" && materials["memory"] as? [String] == expected &&
+                session.reviewPlan?.materials.memory == expected, "Wire included unpicked snippets, search or ranking evidence")
+        }
+        try "success".write(to: work.appendingPathComponent("mode"), atomically: true, encoding: .utf8)
+        let initialRequests = packets().count
+        try await eventually("recall panel loaded") { session.suggestions.contains { $0.record == topicRecord } }
+        try check(session.suggestions.map(\.id) == [topicRecord.id] && session.materials.memory == nil,
+                  "Selection recall was less specific than the task phrase or marked a record")
+        let prior = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+        UserDefaults.standard.setVolatileDomain([L10n.preferenceKey: "zh-Hans"], forName: UserDefaults.argumentDomain)
+        defer { UserDefaults.standard.setVolatileDomain(prior, forName: UserDefaults.argumentDomain) }
+        let narrow = NSSize(width: 330, height: 600)
+        try snapshot(tools, size: narrow, "10-local-memory-recall-zh", output)
+        let initial = session.suggestions
+        session.updateInstruction("冷链运输费如何列出？")
+        try check(session.suggestions == initial && !session.didRecallIntent, "Typing invoked recall")
+        session.chooseSkill(skill.id)
+        try check(session.suggestions.contains { $0.record.text == separate && $0.source == .skill }, "Skill recall failed")
+        session.chooseSkill(nil)
+        session.suggestForIntent()
+        try check(session.suggestions.contains { $0.record.text == separate && $0.source == .intent }, "Explicit intent recall failed")
+        try check(!session.suggestions.contains { $0.record.text == foreign }, "An explicitly different project entered recall")
+        session.toggle(topicRecord.id)
+        session.toggle(topicRecord.id)
+        try snapshot(tools, size: narrow, "12-local-memory-intent-zh", output)
+        session.query = "交付凭证  ＰＲＪ - ４２"
+        try check(session.visibleRecords.contains(topicRecord) && session.checked.isEmpty, "Manual search did not find a reformatted query")
+        session.query = "PRJ42；蓝鲸，交付凭证"
+        try check(session.visibleRecords.first == topicRecord && !session.visibleRecords.contains { $0.text == sharedModel },
+                  "A detached subject did not constrain the shared model")
+        session.query = "PRJ42"
+        try check(session.visibleRecords.contains { $0.text == sharedModel }, "Bare model lookup lost a valid row")
+        session.query = "search-private-fixture"
+        try check(session.visibleRecords.isEmpty, "Unrelated search displayed a result")
+        session.chooseTarget(options.a.id)
+        session.confirmOffline(true)
+        try check(session.materials.memory == nil && packets().count == initialRequests, "Review or search sent a request")
+        session.requestDraft()
+        try await eventually("request with unselected suggestions") { session.isReviewing }
+        try checkWire(nil, initialRequests + 1)
+        session.changeReview(false)
+        session.query = ""
+
+        session.beginEdit()
+        session.updateEditorText(" \(saved)\n")
+        session.saveEditor()
+        try check(session.duplicate?.exact == true && session.duplicate?.record == savedRecord && session.checked.isEmpty,
+            "Exact duplicate did not show the saved record")
+        try check(try await store.snapshot() == current, "Inspecting exact duplicate wrote to SQLite")
+        session.useExistingSnippet()
+        try await eventually("explicit existing selection") { session.checked == [savedRecord.id] && !session.memoryBusy }
+        try check(session.editor?.text == " \(saved)\n" && session.materials.memory == [saved], "Existing choice lost the editor input")
+        session.cancelEditor()
+        session.requestDraft()
+        try await eventually("request with one explicit selection") { session.isReviewing }
+        try checkWire([saved], initialRequests + 2)
+        session.changeReview(false)
+
+        session.beginEdit()
+        session.updateEditorText(proposed)
+        session.saveEditor()
+        try check(session.duplicate?.exact == false && session.duplicate?.record == savedRecord, "Missing near comparison")
+        try snapshot(tools, size: NSSize(width: 330, height: 690), "11-local-memory-similar-zh", output)
+        session.cancelComparison()
+        try check(session.editor?.text == proposed && session.checked == [savedRecord.id], "Comparison cancel changed input or picks")
+        session.saveEditor()
+        let updatedElsewhere = "请帮忙确认蓝鲸项目 PRJ42 的验收联系人。"
+        current = try await otherWindow.commit(.edit(savedRecord.id, updatedElsewhere), expected: current.revision)
+        session.updateExistingSnippet()
+        try await eventually("stale comparison rejected by SQLite") {
+            session.snapshot == current && !session.memoryBusy && session.memoryError != nil
+        }
+        try check(!session.editorIsCurrent && session.editor?.text == proposed && session.checked.isEmpty,
+            "Concurrent change discarded proposed wording or left a stale choice")
+        session.retryEditorOnLatest()
+        session.saveEditor()
+        try check(session.duplicate?.record.text == updatedElsewhere, "Review failed to show the updated saved wording")
+        session.updateExistingSnippet()
+        try await eventually("explicit update") { session.editor == nil && session.snapshot?.items.first?.text == proposed }
+        try check(session.snapshot?.items.first?.id == savedRecord.id && session.snapshot?.items.count == baseCount, "Update was not in place")
+
+        session.beginEdit()
+        session.updateEditorText(saved)
+        session.saveEditor()
+        try check(session.duplicate?.exact == false, "Variant wasn't offered Keep Both")
+        session.keepBothSnippets()
+        try await eventually("kept both variants") { session.editor == nil && session.snapshot?.items.count == baseCount + 1 }
+        session.beginEdit(topicRecord)
+        session.updateEditorText(saved)
+        session.saveEditor()
+        try check(session.duplicate?.exact == true && session.duplicate?.record.id != savedRecord.id, "Exact match did not take precedence during edit")
+        session.cancelEditor()
+        let disallowed = "不确认蓝鲸项目 PRJ42 的验收联系人。"
+        session.beginEdit()
+        session.updateEditorText(disallowed)
+        session.saveEditor()
+        try await eventually("negated snippet saved separately without a comparison") {
+            session.editor == nil && session.snapshot?.items.count == baseCount + 2
+        }
+        session.query = "验收联系人"
+        try check(session.duplicate == nil && session.visibleRecords.contains { $0.text == saved } &&
+            session.visibleRecords.contains { $0.text == disallowed }, "Literal lookup did not surface both separately saved notes")
+        try snapshot(tools, size: narrow, "13-local-memory-conflict-zh", output)
+        session.query = "PRJ42 联系人 验收"
+        try check(session.visibleRecords.contains { $0.text == saved } &&
+            session.visibleRecords.contains { $0.text == disallowed }, "Neutral fuzzy lookup excluded one polarity")
+        try snapshot(tools, size: narrow, "14-local-memory-neutral-zh", output)
+
+        session.query = ""
+        let shipping = "白鸥仓储｜DV-24 的 2027-04-10 是交运日，验收日期待定。"
+        session.beginEdit()
+        session.updateEditorText(shipping)
+        session.saveEditor()
+        try await eventually("dated title saved") { session.editor == nil && session.snapshot?.items.first?.text == shipping }
+        session.beginEdit()
+        session.updateEditorText("验收日期待定。白鸥仓储 DV-24：交运日为 2027/04/10。")
+        session.saveEditor()
+        try check(session.duplicate?.exact == false && session.duplicate?.record.text == shipping,
+                  "Date and event rewording was not reviewable")
+        try snapshot(tools, size: NSSize(width: 330, height: 690), "15-local-memory-iso-zh", output)
+        session.cancelEditor()
+
+        let receipt = "杉坪财务｜FP-14 的收据由甲方查验。"
+        session.beginEdit()
+        session.updateEditorText(receipt)
+        session.saveEditor()
+        try await eventually("receipt saved") { session.editor == nil && session.snapshot?.items.first?.text == receipt }
+        let otherParty = "杉坪财务：乙方查验 FP-14 的收据。"
+        session.beginEdit()
+        session.updateEditorText(otherParty)
+        session.saveEditor()
+        try await eventually("different party saved separately") {
+            session.editor == nil && session.snapshot?.items.first?.text == otherParty
+        }
+        session.beginEdit()
+        session.updateEditorText("杉坪财务：甲方查验 FP-14 的收据。")
+        session.saveEditor()
+        try check(session.duplicate?.exact == false && session.duplicate?.record.text == receipt,
+                  "Review must match the explicit actor and original numbered object")
+        try snapshot(tools, size: NSSize(width: 330, height: 660), "16-local-memory-party-zh", output)
+        session.cancelEditor()
+
+        try check(session.checked.isEmpty && session.snapshot?.items.contains(topicRecord) == true &&
+            packets().count == initialRequests + 2, "Duplicate actions altered an unrelated record or generated a draft")
+        session.invalidateSelection()
+        try check(session.suggestions.isEmpty, "Stale original continued exposing recommendations")
+        print("Recall and deduplication: real panel entry, Chinese snapshots, explicit selection and isolated wire, comparison cancellation and SQLite version conflict passed")
     }
 
     private static func snapshot(_ model: SelectionAIPanel, size: NSSize, _ name: String,
