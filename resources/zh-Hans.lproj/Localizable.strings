@@ -839,3 +839,5 @@
 "Retry materials · %@" = "重试材料 · %@";
 "Context: %lld characters · Images: %lld · History: %lld messages" = "参考材料 %lld 字 · 图片 %lld 张 · 历史消息 %lld 条";
 "Continue Generating also sends the partial answer." = "继续生成还会发送已得到的部分回答。";
+
+"The browser session ended. Your edited draft is available to copy." = "浏览器会话已结束，仍可复制手改稿。";
