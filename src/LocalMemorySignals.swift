@@ -37,9 +37,29 @@ struct LocalMemorySignals {
     private static let relativeDatePattern = try! NSRegularExpression(pattern: #"上个月|下个月|本月|这个月|上月|下月|上周|下周|本周|这周|上季度|下季度|本季度"#)
     private static let modelSubject = try! NSRegularExpression(pattern:
         #"(?:^|[，。；：,;:\s])([\p{Han}]{2,8}?)(?:项目|型号|编号|机型)?[「“:"\s]*$"#)
-    private static let unsupportedModelLabels: Set<String> = ["项目", "型号", "机型", "编号", "规格", "设备", "本次", "待查", "记录"]
+    private static let modelHeading = try! NSRegularExpression(pattern:
+        #"(?:^|[。！？.!?；;\n])\s*(?<name>[\p{Han}]{2,14})\s*(?<separator>[|｜:：])\s*(?=[a-z]{1,12}[\t -]*[0-9])"#, options: [.caseInsensitive])
+    private static let headingSeparators = CharacterSet(charactersIn: "|｜:：")
+    private static let parentheticSubject = try! NSRegularExpression(pattern: #"^\s*[（(「“]([\p{Han}]{2,8})[）)」”]"#)
+    private static let labelBoundary = CharacterSet(charactersIn: "，,；;：:。！？!?\n")
+    private static let unsupportedModelLabels: Set<String> = ["项目", "型号", "机型", "编号", "规格", "设备", "本次", "待查", "记录", "报价", "说明", "参数"]
     private static let modelLead = try! NSRegularExpression(pattern: #"^(?:请|麻烦|检查|核实|核对|确认|查证|关于|查询|查看|针对)+"#)
-    private let modelSubjects: [String: Set<String>]
+    private struct Subject: Hashable {
+        let name: String
+        var heading = false
+
+        func matches(_ other: Self) -> Bool {
+            if name == other.name { return true }
+            guard heading != other.heading else { return false }
+            let title = heading ? name : other.name
+            let short = heading ? other.name : name
+            // A short label can be written as a longer heading, but two
+            // different headings are kept distinct.
+            return title.hasPrefix(short) && title.count - short.count <= 3
+        }
+    }
+    private var modelSubjects: [String: Set<Subject>]
+    private let detachedNames: Set<String>
     private static let genericProjectLabels: Set<String> = [
         "all", "current", "delivery", "each", "for", "from", "in", "management", "new", "plan", "planning",
         "scope", "schedule", "status", "summary", "timeline", "update", "the", "this", "that", "with",
@@ -65,7 +85,11 @@ struct LocalMemorySignals {
         orderedVersions = Self.fragments(Self.versionPattern, in: withoutScalars).map(Self.versionKey)
         versions = Set(orderedVersions)
         let unversioned = versions.isEmpty ? withoutScalars : Self.replacing(Self.versionPattern, in: withoutScalars, with: " ")
-        var models: [String: Set<String>] = [:]
+        let headings = unversioned.rangeOfCharacter(from: Self.headingSeparators) == nil ? [:] :
+            Dictionary(uniqueKeysWithValues: Self.matches(Self.modelHeading, in: unversioned).compactMap { match in
+                Range(match.range(withName: "name"), in: unversioned).map { (NSMaxRange(match.range), String(unversioned[$0])) }
+            })
+        var models: [String: Set<Subject>] = [:]
         for match in Self.matches(Self.identifierPattern, in: unversioned) {
             guard let span = Range(match.range, in: unversioned) else { continue }
             let value = unversioned[span]
@@ -76,22 +100,65 @@ struct LocalMemorySignals {
             let id = String(value.filter { $0.isLetter || $0.isNumber })
             let preceding = String(unversioned[..<span.lowerBound].suffix(18))
             let hasTrailingText = unversioned[span.upperBound...].contains(where: \.isLetter)
-            var subjects = names
-            if subjects.isEmpty, hasTrailingText, !preceding.isEmpty,
-               let match = Self.matches(Self.modelSubject, in: preceding).first,
-               let range = Range(match.range(at: 1), in: preceding) {
-                let label = Self.replacing(Self.modelLead, in: String(preceding[range]), with: "")
-                if label.count >= 2, !Self.unsupportedModelLabels.contains(label) { subjects.insert(label) }
+            var subjects = Set(names.map { Subject(name: $0) })
+            if subjects.isEmpty {
+                if let heading = headings[match.range.location], !Self.unsupportedModelLabels.contains(heading) {
+                    subjects.insert(Subject(name: heading, heading: true))
+                } else if let name = Self.subject(after: unversioned[span.upperBound...]) {
+                    subjects.insert(Subject(name: name))
+                } else if hasTrailingText, !preceding.isEmpty,
+                          let match = Self.matches(Self.modelSubject, in: preceding).first,
+                          let range = Range(match.range(at: 1), in: preceding) {
+                    let label = Self.replacing(Self.modelLead, in: String(preceding[range]), with: "")
+                    if label.count >= 2, !Self.unsupportedModelLabels.contains(label) { subjects.insert(Subject(name: label)) }
+                }
             }
             models[id, default: []].formUnion(subjects)
         }
         identifiers = Set(models.keys)
         modelSubjects = models
+        detachedNames = identifiers.isEmpty ? [] : Set(unversioned.components(separatedBy: Self.labelBoundary).compactMap { part in
+            let label = part.trimmingCharacters(in: .whitespaces)
+            guard (2...8).contains(label.count), label.unicodeScalars.allSatisfy({ $0.properties.isIdeographic }),
+                  !Self.unsupportedModelLabels.contains(label) else { return nil }
+            return label
+        })
         focusText = versions.isEmpty ? focus : Self.replacing(Self.versionPattern, in: focus, with: " ")
         orderedEnvironments = Self.fragments(Self.environmentPattern, in: folded).map(Self.environmentKey)
         environments = Set(orderedEnvironments)
         negative = !Self.matches(Self.negativePattern, in: folded).isEmpty
         reversingAction = !Self.matches(Self.reverseActionPattern, in: folded).isEmpty
+    }
+
+    private static func subject(after text: Substring) -> String? {
+        guard text.first(where: { !$0.isWhitespace }).map({ "（(「“".contains($0) }) == true else { return nil }
+        let tail = String(text.prefix(16))
+        guard let match = matches(parentheticSubject, in: tail).first, let range = Range(match.range(at: 1), in: tail) else { return nil }
+        let subject = String(tail[range])
+        return unsupportedModelLabels.contains(subject) ? nil : subject
+    }
+
+    static func normalizingHeadingPipes(_ text: String) -> String {
+        guard text.contains("|") || text.contains("｜") else { return text }
+        var normalized = text
+        for match in matches(modelHeading, in: text).reversed() {
+            if let separator = Range(match.range(withName: "separator"), in: normalized),
+               normalized[separator] == "|" || normalized[separator] == "｜" {
+                normalized.replaceSubrange(separator, with: ":")
+            }
+        }
+        return normalized
+    }
+
+    func resolvingModelSubjects(in candidates: some Sequence<Self>) -> Self {
+        guard !detachedNames.isEmpty, modelSubjects.values.contains(where: \.isEmpty) else { return self }
+        var resolved = self
+        for id in identifiers where modelSubjects[id]?.isEmpty == true {
+            let labels = Set(candidates.flatMap { $0.modelSubjects[id] ?? [] })
+            let clues = detachedNames.map { Subject(name: $0) }.filter { hint in labels.contains { $0.matches(hint) } }
+            resolved.modelSubjects[id, default: []].formUnion(clues)
+        }
+        return resolved
     }
 
     private static func disjoint(_ left: Set<String>, _ right: Set<String>) -> Bool {
@@ -118,7 +185,7 @@ struct LocalMemorySignals {
     private func contradictsModels(_ other: Self) -> Bool {
         modelSubjects.contains { id, subjects in
             guard let otherSubjects = other.modelSubjects[id], !subjects.isEmpty, !otherSubjects.isEmpty else { return false }
-            return subjects.isDisjoint(with: otherSubjects)
+            return !subjects.contains { subject in otherSubjects.contains { subject.matches($0) } }
         }
     }
 

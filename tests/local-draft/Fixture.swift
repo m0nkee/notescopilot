@@ -1045,10 +1045,12 @@ struct Fixture {
         let proposed = "验收联系人请核实，蓝鲸项目 PRJ42。"
         let separate = "星图订单的冷链运输费单列。"
         let foreign = "琥珀项目 MH32 的冷链运输费单列。"
+        let sharedModel = "琥珀仓储｜PRJ42 的交货凭证须附箱单。"
         var current = LocalMemorySnapshot.empty
-        for phrase in [topic, saved, separate, foreign, "请检查这个项目计划。"] {
+        for phrase in [topic, saved, separate, foreign, sharedModel, "请检查这个项目计划。"] {
             current = try await store.commit(.add(phrase), expected: current.revision)
         }
+        let baseCount = current.items.count
         let topicRecord = current.items.first { $0.text == topic }!
         let savedRecord = current.items.first { $0.text == saved }!
         let options = Options()
@@ -1107,7 +1109,12 @@ struct Fixture {
         session.toggle(topicRecord.id)
         try snapshot(tools, size: narrow, "12-local-memory-intent-zh", output)
         session.query = "交付凭证  ＰＲＪ - ４２"
-        try check(session.visibleRecords.first == topicRecord && session.checked.isEmpty, "Manual search did not find a reformatted query")
+        try check(session.visibleRecords.contains(topicRecord) && session.checked.isEmpty, "Manual search did not find a reformatted query")
+        session.query = "PRJ42；蓝鲸，交付凭证"
+        try check(session.visibleRecords.first == topicRecord && !session.visibleRecords.contains { $0.text == sharedModel },
+                  "A detached subject did not constrain the shared model")
+        session.query = "PRJ42"
+        try check(session.visibleRecords.contains { $0.text == sharedModel }, "Bare model lookup lost a valid row")
         session.query = "search-private-fixture"
         try check(session.visibleRecords.isEmpty, "Unrelated search displayed a result")
         session.chooseTarget(options.a.id)
@@ -1155,14 +1162,14 @@ struct Fixture {
         try check(session.duplicate?.record.text == updatedElsewhere, "Review failed to show the updated saved wording")
         session.updateExistingSnippet()
         try await eventually("explicit update") { session.editor == nil && session.snapshot?.items.first?.text == proposed }
-        try check(session.snapshot?.items.first?.id == savedRecord.id && session.snapshot?.items.count == 5, "Update was not in place")
+        try check(session.snapshot?.items.first?.id == savedRecord.id && session.snapshot?.items.count == baseCount, "Update was not in place")
 
         session.beginEdit()
         session.updateEditorText(saved)
         session.saveEditor()
         try check(session.duplicate?.exact == false, "Variant wasn't offered Keep Both")
         session.keepBothSnippets()
-        try await eventually("kept both variants") { session.editor == nil && session.snapshot?.items.count == 6 }
+        try await eventually("kept both variants") { session.editor == nil && session.snapshot?.items.count == baseCount + 1 }
         session.beginEdit(topicRecord)
         session.updateEditorText(saved)
         session.saveEditor()
@@ -1173,7 +1180,7 @@ struct Fixture {
         session.updateEditorText(disallowed)
         session.saveEditor()
         try await eventually("negated snippet saved separately without a comparison") {
-            session.editor == nil && session.snapshot?.items.count == 7
+            session.editor == nil && session.snapshot?.items.count == baseCount + 2
         }
         session.query = "验收联系人"
         try check(session.duplicate == nil && session.visibleRecords.contains { $0.text == saved } &&
@@ -1183,6 +1190,20 @@ struct Fixture {
         try check(session.visibleRecords.contains { $0.text == saved } &&
             session.visibleRecords.contains { $0.text == disallowed }, "Neutral fuzzy lookup excluded one polarity")
         try snapshot(tools, size: narrow, "14-local-memory-neutral-zh", output)
+
+        session.query = ""
+        let shipping = "白鸥仓储｜DV-24 的 2027-04-10 是交运日，验收日期待定。"
+        session.beginEdit()
+        session.updateEditorText(shipping)
+        session.saveEditor()
+        try await eventually("dated title saved") { session.editor == nil && session.snapshot?.items.first?.text == shipping }
+        session.beginEdit()
+        session.updateEditorText("验收日期待定。白鸥仓储 DV-24：交运日为 2027/04/10。")
+        session.saveEditor()
+        try check(session.duplicate?.exact == false && session.duplicate?.record.text == shipping,
+                  "Date and event rewording was not reviewable")
+        try snapshot(tools, size: NSSize(width: 330, height: 690), "15-local-memory-iso-zh", output)
+        session.cancelEditor()
         try check(session.checked.isEmpty && session.snapshot?.items.contains(topicRecord) == true &&
             packets().count == initialRequests + 2, "Duplicate actions altered an unrelated record or generated a draft")
         session.invalidateSelection()

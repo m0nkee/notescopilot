@@ -50,8 +50,48 @@ struct SQLiteMemoryFixture {
         matchingQuality()
         relationalMatching()
         typedMatching()
+        labeledMatching()
         matching()
         print("SQLite memory: fresh install, row CRUD, integrity, locking, migration and interruption recovery passed")
+    }
+
+    private static func labeledMatching() {
+        let owned = LocalMemoryRecord(text: "赤杨采购｜YR-63 设备报价为每件 42 元。")
+        let foreign = LocalMemoryRecord(text: "云榭采购｜YR-63 设备报价为每件 40 元。")
+        let unqualified = LocalMemoryMatching.Library([foreign, owned])
+        precondition(unqualified.suggest(selection: "赤杨 YR63 的设备报价", intent: nil, skill: nil).map(\.record) == [owned])
+        precondition(unqualified.search("ＹＲ－６３；赤杨，报价") == [owned])
+        precondition(unqualified.search("YR-63") == [foreign, owned])
+
+        let opened = "赤杨 YR63 要整理到账记录。"
+        let paid = LocalMemoryRecord(text: "赤杨财务｜YR-63 的第一批实付已经登记。")
+        let elsewhere = LocalMemoryRecord(text: "云榭财务｜YR-63 的第一批实付已经登记。")
+        let accounts = LocalMemoryMatching.Library([elsewhere, paid])
+        precondition(accounts.suggest(selection: opened, intent: "列一下第一批实付记录", skill: nil).map(\.record) == [paid])
+
+        let left = LocalMemoryRecord(text: "甲方实付明细和核销结果已入账。")
+        let right = LocalMemoryRecord(text: "乙方实付明细和核销结果已入账。")
+        precondition(LocalMemoryMatching.Library([right, left]).suggest(selection: "核对甲方的实付明细",
+            intent: "实付明细与核销结果", skill: nil).map(\.record) == [left])
+
+        let pairs = [
+            ("林湾器材 2027-09-12 在南门交运，请保留取货单。", "在南门于 2027/09/12 交运林湾器材，请保留取货单。"),
+            ("赤杨财务｜YR-63 实付为 ¥530，尚未核销。", "赤杨财务：YR-63 实付为 ¥530；尚未核销！")
+        ]
+        for (old, revised) in pairs {
+            precondition(LocalMemoryMatching.duplicate(of: revised, in: [LocalMemoryRecord(text: old)], excluding: nil)?.exact == false)
+        }
+        let old = LocalMemoryRecord(text: pairs[0].0)
+        precondition(LocalMemoryMatching.duplicate(of: "在南门于 2027-09-12 验收林湾器材，请保留取货单。",
+                                                  in: [old], excluding: nil) == nil)
+        let price = LocalMemoryRecord(text: pairs[1].0)
+        precondition(LocalMemoryMatching.duplicate(of: "赤杨财务：YR-63 实付为 ¥531；尚未核销！",
+                                                  in: [price], excluding: nil) == nil)
+        precondition(LocalMemoryMatching.duplicate(of: "云榭财务：YR-63 实付为 ¥530；尚未核销！",
+                                                  in: [price], excluding: nil) == nil)
+        precondition(LocalMemoryMatching.duplicate(of: "total | item2", in: [LocalMemoryRecord(text: "total | item2!")],
+                                                  excluding: nil) == nil, "General pipe expressions must remain exact-only")
+        print("Subject and typography: scoped titles, bare model lookup, inherited parties, ISO event roles and punctuation checked")
     }
 
     private static func typedMatching() {

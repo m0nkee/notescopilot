@@ -12,6 +12,7 @@ struct LocalMemoryRelations {
         let value: String
         let scope: String
         let leadingScope: String
+        var followingScope = ""
     }
 
     private struct Order {
@@ -50,7 +51,9 @@ struct LocalMemoryRelations {
     private static let englishWords = try! NSRegularExpression(pattern: #"[a-z]+"#)
     private static let mode = try! NSRegularExpression(pattern: #"(?<manual>手动(?:执行)?|manually|manual)|(?<automatic>自动(?:执行)?|automatically|automatic)"#)
     private static let role = try! NSRegularExpression(pattern:
-        #"^(?:由)?([\p{Han}]{1,8})(?:负责|承担|经办)[：:]?|^(?:由)?([甲乙丙丁](?:方)?)[：:\s]?"#)
+        #"^(?:由)?([\p{Han}]{1,8})(?:负责|承担|经办)[：:]?|^(?:请)?(?:核对|核实|确认|查看|查询|列出)?(?:由)?([甲乙丙丁](?:方)?)[：:\s]?"#)
+    private static let copula = try! NSRegularExpression(pattern: #"^(?:是|为|的)|(?:是|为|定于|约在)$"#)
+    private static let directional = try! NSRegularExpression(pattern: #"从|向|给|由|先|再|前|后"#)
     private static let forward = try! NSRegularExpression(pattern: #"先(.+?)(?:然后|随后|后再|再)(.+)"#)
     private static let inverse = try! NSRegularExpression(pattern: #"^(.+?)(?:之前|前)[，,\s]*(?:请)?先(.+)"#)
     private static let relativeOrder = try! NSRegularExpression(pattern: #"^(.{2,}?)(之前|之后|以后|前|后)[，,\s]*(.{2,})$"#)
@@ -139,8 +142,9 @@ struct LocalMemoryRelations {
             var suffix = clause[span.upperBound..<right].drop(while: \.isWhitespace)
             let timeBound = kind == .date || kind == .clock ? Self.dateBound(&suffix) : ""
             let numeric = [.money, .count, .mass, .volume, .duration, .rate].contains(kind)
-            let after = Self.context(suffix, quantity: numeric, leading: true)
-            let before = Self.context(clause[left..<span.lowerBound], quantity: numeric, leading: false)
+            let date = kind == .date || kind == .clock
+            let after = Self.context(suffix, quantity: numeric, leading: true, date: date)
+            let before = Self.context(clause[left..<span.lowerBound], quantity: numeric, leading: false, date: date)
             let value = Self.value(clause[span], kind: kind) + timeBound
             let scope = after.isEmpty ? before : after
             let following: String
@@ -151,7 +155,8 @@ struct LocalMemoryRelations {
             } else {
                 following = scope
             }
-            bindings.append(Binding(kind: kind, value: value, scope: following, leadingScope: numeric ? before : ""))
+            bindings.append(Binding(kind: kind, value: value, scope: following,
+                                    leadingScope: numeric || date ? before : "", followingScope: date ? after : ""))
         }
     }
 
@@ -211,13 +216,14 @@ struct LocalMemoryRelations {
         return numericValue(text, unitLast: true)
     }
 
-    private static func context(_ text: Substring, quantity: Bool = false, leading: Bool = true) -> String {
+    private static func context(_ text: Substring, quantity: Bool = false, leading: Bool = true, date: Bool = false) -> String {
         if quantity && text.unicodeScalars.allSatisfy(\.isASCII) {
             let spaced = LocalMemorySignals.replacing(compact, in: String(text), with: " ")
             let words = LocalMemorySignals.fragments(englishWords, in: spaced)
             return (leading ? words.prefix(2) : words.suffix(2)).joined(separator: " ")
         }
-        let content = LocalMemorySignals.replacing(compact, in: String(text), with: "")
+        let compacted = LocalMemorySignals.replacing(compact, in: String(text), with: "")
+        let content = date ? LocalMemorySignals.replacing(copula, in: compacted, with: "") : compacted
         return edgeWords.contains(content) ? "" : content
     }
 
@@ -245,12 +251,29 @@ struct LocalMemoryRelations {
         return min(first.count, second.count) >= 2 && (first.contains(second) || second.contains(first))
     }
 
+    private static func sameBindingScope(_ first: Binding, _ second: Binding) -> Bool {
+        if sameScope(first.scope, second.scope) { return true }
+        guard first.kind == .date || first.kind == .clock else { return false }
+        let lhs = first.leadingScope + first.followingScope
+        let rhs = second.leadingScope + second.followingScope
+        guard !lhs.isEmpty, !rhs.isEmpty else { return false }
+        if lhs == rhs { return true }
+        // Moving a topic around its date can rotate two intact fragments.
+        // Directional and ordered phrases need the ordinary role comparison.
+        guard LocalMemorySignals.matches(directional, in: lhs).isEmpty,
+              LocalMemorySignals.matches(directional, in: rhs).isEmpty else { return false }
+        return (!first.leadingScope.isEmpty && !first.followingScope.isEmpty
+                && rhs == first.followingScope + first.leadingScope)
+            || (!second.leadingScope.isEmpty && !second.followingScope.isEmpty
+                && lhs == second.followingScope + second.leadingScope)
+    }
+
     func permitsComparison(_ other: Self) -> Bool {
         guard bindings.count == other.bindings.count, !reversesOrder(other) else { return false }
         var remaining = other.bindings
         for binding in bindings {
             guard let index = remaining.firstIndex(where: {
-                $0.kind == binding.kind && $0.value == binding.value && Self.sameScope($0.scope, binding.scope)
+                $0.kind == binding.kind && $0.value == binding.value && Self.sameBindingScope($0, binding)
             }) else { return false }
             remaining.remove(at: index)
         }
@@ -268,9 +291,10 @@ struct LocalMemoryRelations {
         for binding in bindings {
             guard !binding.scope.isEmpty else { continue }
             if binding.kind == .permission && other.bindings.contains(where: { Self.opposesExclusiveMode(binding, $0) }) { return true }
+            let numeric = [.money, .count, .mass, .volume, .duration, .rate].contains(binding.kind)
             let peers = other.bindings.filter {
                 $0.kind == binding.kind && (Self.sameScope($0.scope, binding.scope)
-                    || (!binding.leadingScope.isEmpty && Self.sameScope($0.leadingScope, binding.leadingScope)))
+                    || (numeric && !binding.leadingScope.isEmpty && Self.sameScope($0.leadingScope, binding.leadingScope)))
             }
             if !peers.isEmpty && peers.allSatisfy({ Self.incompatible(binding, $0) }) { return true }
         }

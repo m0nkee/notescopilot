@@ -59,7 +59,7 @@ enum LocalMemoryMatching {
     private static let codePunctuation = CharacterSet(charactersIn: "`[]{}<>=_*^&|\\")
 
     // Preserve punctuation between digits. Changing it can change a value.
-    private static let clausePunctuation = try! NSRegularExpression(pattern: #"(?<!\d)[,:;、]|[,:;、](?!\d)"#)
+    private static let clausePunctuation = try! NSRegularExpression(pattern: #"\s*(?:(?<!\d)[,:;、]|[,:;、](?!\d))\s*"#)
     private static let currencySpacing = try! NSRegularExpression(pattern: #"\s+(?=[$€£¥])|(?<=[$€£¥])\s+(?=[0-9])"#)
 
     /// Derived only from the currently open snapshot and shared by browsing and recall.
@@ -76,11 +76,17 @@ enum LocalMemoryMatching {
             self.frequency = frequency
         }
 
+        private func queryProfile(_ text: String) -> Profile {
+            var profile = Profile(text)
+            profile.signals = profile.signals.resolvingModelSubjects(in: entries.lazy.map { $0.profile.signals })
+            return profile
+        }
+
         func search(_ query: String) -> [LocalMemoryRecord] {
             let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !query.isEmpty else { return entries.map(\.record) }
             let needle = LocalMemoryRecord.searchText(query)
-            let profile = Profile(query)
+            let profile = queryProfile(query)
             let relations = LocalMemoryRelations(profile.folded)
             var matches: [(record: LocalMemoryRecord, score: Int, order: Int)] = []
             for (order, entry) in entries.enumerated() {
@@ -100,15 +106,15 @@ enum LocalMemoryMatching {
         }
 
         func suggest(selection: String, intent: String?, skill: String?) -> [Suggestion] {
-            let selected = Profile(selection)
+            let selected = queryProfile(selection)
             let selectedRelations = LocalMemoryRelations(selected.folded)
-            let intent = intent.map(Profile.init)
+            let intent = intent.map(queryProfile)
             let explicitRelations = intent.map { LocalMemoryRelations($0.folded) }
             let changesProject = intent?.signals.changesProject(from: selected.signals) == true
             var queries: [(Source, Profile, LocalMemoryRelations)] = changesProject ? [] : [(.selection, selected, selectedRelations)]
             if let intent, let explicitRelations { queries.append((.intent, intent, explicitRelations)) }
             if let skill {
-                let profile = Profile(skill)
+                let profile = queryProfile(skill)
                 queries.append((.skill, profile, LocalMemoryRelations(profile.folded)))
             }
             var matches: [(suggestion: Suggestion, score: Int, directIntent: Bool, order: Int)] = []
@@ -194,7 +200,7 @@ enum LocalMemoryMatching {
     }
 
     private struct Profile {
-        let signals: LocalMemorySignals
+        var signals: LocalMemorySignals
         let folded: String
         let terms: Set<Term>
         let coverageWeight: Int
@@ -308,17 +314,20 @@ enum LocalMemoryMatching {
         if let exact = items.first(where: { $0.id != id && $0.text == proposal }) {
             return Duplicate(record: exact, proposal: proposal, exact: true)
         }
-        guard proposal.rangeOfCharacter(from: codePunctuation) == nil else { return nil }
-        let proposed = NearPhrase(proposal)
-        let proposedRelations = LocalMemoryRelations(LocalMemoryMatching.foldedText(proposal))
+        let prose = LocalMemorySignals.normalizingHeadingPipes(proposal)
+        guard prose.rangeOfCharacter(from: codePunctuation) == nil else { return nil }
+        let proposed = NearPhrase(prose)
+        let proposedRelations = LocalMemoryRelations(LocalMemoryMatching.foldedText(prose))
         var best: (record: LocalMemoryRecord, score: Double)?
-        for item in items where item.id != id && item.text.rangeOfCharacter(from: codePunctuation) == nil {
-            let saved = NearPhrase(item.text)
+        for item in items where item.id != id {
+            let savedProse = LocalMemorySignals.normalizingHeadingPipes(item.text)
+            guard savedProse.rangeOfCharacter(from: codePunctuation) == nil else { continue }
+            let saved = NearPhrase(savedProse)
             guard let score = proposed.similarity(to: saved),
                   score > (best?.score ?? 0),
-                  proposed.signals.permitsComparison(saved.signals, text: proposal, against: item.text) else { continue }
+                  proposed.signals.permitsComparison(saved.signals, text: prose, against: savedProse) else { continue }
             if proposed.signature != saved.signature,
-               !proposedRelations.permitsComparison(LocalMemoryRelations(LocalMemoryMatching.foldedText(item.text))) { continue }
+               !proposedRelations.permitsComparison(LocalMemoryRelations(LocalMemoryMatching.foldedText(savedProse))) { continue }
             best = (item, score)
         }
         return best.map { Duplicate(record: $0.record, proposal: proposal, exact: false) }
@@ -411,16 +420,13 @@ enum LocalMemoryMatching {
         if let courtesy = ["请帮忙", "请", "麻烦"].first(where: { phrase.hasPrefix($0) }) {
             phrase = String(phrase.dropFirst(courtesy.count)).trimmingCharacters(in: .whitespaces)
         }
-        if phrase.last == "。" || phrase.last == "！" || phrase.last == "？" {
+        if let last = phrase.last, ".!。！".contains(last) {
             phrase.removeLast()
         }
         let chineseVerbs = [("核实", "确认"), ("查证", "确认"), ("确认", "确认"), ("留存", "保留"), ("保留", "保留")]
-        for courtesy in ["请帮忙", "麻烦", "请", ""] where phrase.hasPrefix(courtesy) {
-            let request = phrase.dropFirst(courtesy.count)
-            for (verb, canonical) in chineseVerbs where request.hasPrefix(verb) {
-                let subject = request.dropFirst(verb.count).trimmingCharacters(in: .whitespaces)
-                if !subject.isEmpty { return canonical + " " + subject }
-            }
+        for (verb, canonical) in chineseVerbs where phrase.hasPrefix(verb) {
+            let subject = phrase.dropFirst(verb.count).trimmingCharacters(in: .whitespaces)
+            if !subject.isEmpty { return canonical + " " + subject }
         }
         for prefix in ["Please confirm ", "Kindly confirm ", "Confirm ", "confirm "] where phrase.hasPrefix(prefix) {
             var subject = phrase.dropFirst(prefix.count)
