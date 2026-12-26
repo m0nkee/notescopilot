@@ -81,6 +81,15 @@ struct SQLiteMemoryFixture {
         expect(receiptFee, "南汀门店：结算 ¥3,260，包装费另行支付（不含包装费）。", near: false)
         expect(receiptFee, "南汀门店：结算 ¥3,250，包装费另行支付（已含包装费）。", near: false)
         expect(receiptFee, "南汀门店：结算 ¥3,250，运费另行支付（不含包装费）。", near: false)
+
+        let audit = "枫庭库存｜抽查样本为 6 件；先盘点余量，再登记差异。"
+        expect(audit, "枫庭库存：抽查样本为 6 件。先盘点余量，再登记差异。", near: true)
+        expect(audit, "枫庭库存：抽查样本为 9 件。先盘点余量，再登记差异。", near: false)
+        expect(audit, "枫庭库存：抽查样本为 6 件。先登记差异，再盘点余量。", near: false)
+        expect(audit, "栗川档案：抽查样本为 6 件。先盘点余量，再登记差异。", near: false)
+        expect("操作示例｜清单命令 sort | uniq，输出供核对。", "操作示例：清单命令 sort | uniq，输出供核对！", near: false)
+        expect("操作示例｜字段 A || 字段 B，核对结果。", "操作示例：字段 A || 字段 B，核对结果！", near: false)
+        expect("阈值 3｜6，盘点余量并登记差异。", "阈值 3：6，盘点余量并登记差异！", near: false)
         print("Near wording: stable heading, action and party pairing, labeled IDs and local amount conditions checked")
     }
 

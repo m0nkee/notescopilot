@@ -356,6 +356,7 @@ enum LocalMemoryMatching {
 
     private struct NearPhrase {
         let prose: String
+        let typographicHeading: String?
         let roleWording: String?
         let permitsLexicalComparison: Bool
         let presentationProse: String
@@ -367,20 +368,26 @@ enum LocalMemoryMatching {
         let words: Set<String>
 
         init?(_ raw: String) {
-            let text = LocalMemorySignals.normalizingHeadingPipes(raw)
-            let width = widthFolded(text)
+            let original = LocalMemorySignals.normalizingHeadingPipes(raw)
+            let width = widthFolded(original)
             let headed = width.contains("|") ? LocalMemorySignals.replacing(proseHeadingPipe, in: width, with: "$1:") : width
+            // Check the original separator before width folding loses the
+            // distinction between a typographic divider and an ASCII pipe.
+            let isProseHeading = headed != width && original.first(where: { $0 == "|" || $0 == "｜" }) == "｜"
+            let text = isProseHeading ? headed : original
+            let lexicalText = isProseHeading ? headed : width
+            typographicHeading = isProseHeading ? Self.headingTitle(in: headed) : nil
             let roleWording = Self.normalizingVoice(headed)
             self.roleWording = roleWording
             presentationProse = roleWording ?? headed
-            permitsLexicalComparison = width.rangeOfCharacter(from: codePunctuation) == nil
-            // Newly recognized headings can only enter the whole-text check.
+            permitsLexicalComparison = lexicalText.rangeOfCharacter(from: codePunctuation) == nil
+            // A remaining pipe is still code punctuation.
             guard presentationProse.rangeOfCharacter(from: codePunctuation) == nil else { return nil }
             prose = text
             let folded = LocalMemoryMatching.foldedText(text)
             let cleaned = LocalMemorySignals.replacing(genericChinese, in: folded, with: " ")
             signals = LocalMemorySignals(folded, projectText: cleaned, isGenericWord: genericWords.contains)
-            signature = LocalMemoryMatching.variant(width)
+            signature = LocalMemoryMatching.variant(lexicalText)
             let body = LocalMemorySignals.replacing(nearGlue, in: signals.focusText, with: " ")
             var chunks: [[String]] = []
             var pairs: Set<[String]> = []
@@ -403,6 +410,11 @@ enum LocalMemoryMatching {
             self.sequence = chunks.flatMap { $0 }
             self.pairs = pairs
             self.words = words
+        }
+
+        private static func headingTitle(in text: String) -> String? {
+            guard let colon = text.firstIndex(of: ":") else { return nil }
+            return text[..<colon].trimmingCharacters(in: .whitespaces)
         }
 
         private static func normalizingVoice(_ text: String) -> String? {
@@ -430,6 +442,8 @@ enum LocalMemoryMatching {
         func similarity(to other: Self) -> Double? {
             guard permitsLexicalComparison, other.permitsLexicalComparison else { return nil }
             if signature == other.signature { return 1 }
+            if let title = typographicHeading, title != Self.headingTitle(in: other.presentationProse) { return nil }
+            if let title = other.typographicHeading, title != Self.headingTitle(in: presentationProse) { return nil }
             // An explicitly paired party and action must survive the rewrite.
             guard roleWording == nil && other.roleWording == nil else { return nil }
             // Moving words around a prohibition can change what it applies to.
