@@ -260,9 +260,12 @@ do {
     check(visited == category.map(\.name), "分类列表下方向键可遍历全部十二个模板并跳过标题")
     let last = SlashSuggestPanel.nextCmdRow(from: initial, delta: -1, rows: rows)
     check(last == rows.count - 1, "未选中时上方向键可从最后一个模板开始导航")
-    let exact = AXSlashWatcher.suggestCandidates(for: "/Entry-12")
+    let refreshedCommands = buildSlashCommands()
+    let exact = SlashQuery.candidates(for: "/Entry-12", commands: refreshedCommands, limit: 8)
     check(SlashSuggestPanel.initialCmdRow(for: "/Entry", rows: rows, commands: commands) == nil &&
-          SlashSuggestPanel.initialCmdRow(for: "/Entry-12", rows: SlashSuggestPanel.buildRows(exact), commands: commands) == 1,
+          SlashSuggestPanel.initialCmdRow(for: "/Entry-12", rows: SlashSuggestPanel.buildRows(exact),
+                                           commands: refreshedCommands) == 1 &&
+          SlashSuggestPanel.initialCmdRow(for: "/Entry-12", rows: rows, commands: refreshedCommands) == nil,
           "多个前缀项需要明确选择，唯一精确命令可保留默认选择")
 }
 
