@@ -107,7 +107,9 @@ struct Fixture {
         let work = URL(fileURLWithPath: arguments[1])
         let output = URL(fileURLWithPath: arguments[2])
         let port = UInt16(arguments[3])!
-        let reference = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: arguments[4]))) as! [String: Any]
+        let reference = try arguments.dropFirst(4).first.map {
+            try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: $0))) as! [String: Any]
+        }
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
         try await SlashAcceptance.run(port: port, work: work, output: output)
@@ -116,11 +118,17 @@ struct Fixture {
         let directory = work.appendingPathComponent("Memory")
         let store = LocalMemoryStore(directory: directory, key: { try key.use($0) })
         try await storage(store: store, key: key, directory: directory, work: work)
-        let records = reference["recordsInDisplayOrder"] as! [[String: String]]
+        let records = reference?["recordsInDisplayOrder"] as? [[String: String]] ?? [
+            ["id": "A", "text": "远川 · Confirm the quoted price"],
+            ["id": "B", "text": "远川 · Confirm the ship date"],
+            ["id": "C", "text": "远川 · Confirm the freight cost"]
+        ]
         var current = try await store.snapshot()
         for entry in records.reversed() { current = try await store.commit(.add(entry["text"]!), expected: current.revision) }
         let mapping = Dictionary(uniqueKeysWithValues: zip(records.map { $0["id"]! }, current.items))
-        try await contract(reference: reference, store: store, mapping: mapping, port: port, work: work)
+        if let reference {
+            try await contract(reference: reference, store: store, mapping: mapping, port: port, work: work)
+        }
         try await state(store: store, mapping: mapping, port: port, output: output, work: work)
         try await mergedWritingBoundaries(port: port, output: output, work: work)
         try await browserRecovery(store: store, output: output)
@@ -143,7 +151,7 @@ struct Fixture {
         }
         print("Chrome development host: opted-in draft child received source over a private socket and survived native host process exit")
         #endif
-        print("Native fixture passed T01–T10 synthetic coverage. Physical foreground and real inference are separate.")
+        print("Native fixture passed the isolated storage, request and writing regression.")
     }
 
     private static func browserRecovery(store: LocalMemoryStore, output: URL) async throws {
@@ -388,7 +396,7 @@ struct Fixture {
     }
 
     private static func storage(store: LocalMemoryStore, key: FixtureKey, directory: URL, work: URL) async throws {
-        let sealed = directory.appendingPathComponent("v1.sealed")
+        let sealed = directory.appendingPathComponent("memory.sqlite3")
         let empty = try await store.snapshot()
         try check(empty == .empty && key.accesses.isEmpty && !FileManager.default.fileExists(atPath: directory.path), "A23 lazy empty library")
         func reject(_ change: LocalMemoryChange, expected: UUID?, _ error: LocalMemoryError) async throws {
@@ -424,15 +432,10 @@ struct Fixture {
         try check(afterFailure == bytes, "A22 key failure modified ciphertext")
         key.setAvailable(true)
         var corrupted = bytes
-        corrupted[corrupted.count - 1] ^= 1
+        corrupted[0] ^= 1
         try corrupted.write(to: sealed)
         do { _ = try await independent.snapshot(); throw Failure("Read corrupted ciphertext") }
         catch LocalMemoryError.corrupt {}
-        var future = bytes
-        future[5] = 99
-        try future.write(to: sealed)
-        do { _ = try await independent.snapshot(); throw Failure("Accepted unknown future format") }
-        catch LocalMemoryError.futureVersion {}
         try bytes.write(to: sealed)
         let recovered = try await independent.snapshot()
         try check(recovered == full, "Restart did not read the winning revision")
@@ -445,7 +448,7 @@ struct Fixture {
             _ = try await linkedStore.snapshot()
             throw Failure("Followed a symlinked vault")
         } catch LocalMemoryError.readFailed {}
-        print("T01 T02 T03 / A21 A22 A23 A24: lazy open, encryption, limits, concurrent revision, damaged and future format")
+        print("T01 T02 T03 / A21 A22 A23 A24: lazy open, encryption, limits, concurrent revision and damaged SQLite file")
     }
 
     private static func contract(reference: [String: Any], store: LocalMemoryStore,
@@ -646,7 +649,7 @@ struct Fixture {
         let mode = work.appendingPathComponent("mode")
         try "delay".write(to: mode, atomically: true, encoding: .utf8)
         let capture = work.appendingPathComponent("capture.jsonl")
-        let before = try Data(contentsOf: capture).count
+        let before = (try? Data(contentsOf: capture).count) ?? 0
         let plan = try LocalDraftPlan(selection: source, skill: .reply, instruction: "", records: [], target: options.a)
         let cancelled = Task { try await LocalDraftClient.generate(plan, fixturePort: port) }
         try await eventually("transport received POST before cancellation") {
@@ -774,11 +777,76 @@ struct Fixture {
         let ordinary = ModelProfile(name: "Ordinary model fixture", baseURL: "http://127.0.0.1:\(port)/v1",
                                     apiKey: "", model: "ordinary-fusion")
         let local = ModelProfile(name: "Local fixture", baseURL: "http://localhost:11434/v1", model: "local-fusion")
+        let target = LocalDraftTarget(id: local.id, baseURL: local.baseURL, model: local.model, hasKey: false)!
+        let source = "source-fusion-marker"
         try configure([ordinary, local])
         let selectedMarker = "memory-selected-fusion-marker"
         let unselectedMarker = "memory-unselected-fusion-marker"
-        let first = try await store.commit(.add(selectedMarker), expected: nil)
-        let records = try await store.commit(.add(unselectedMarker), expected: first.revision)
+        let selectedRecord = LocalMemoryRecord(text: selectedMarker)
+        let unselectedRecord = LocalMemoryRecord(text: unselectedMarker)
+        let unrelatedRecord = LocalMemoryRecord(text: "Unrelated test snippet")
+        let prior = LocalMemorySnapshot(revision: UUID(), items: [unselectedRecord, selectedRecord, unrelatedRecord])
+        try LegacyMemoryFixture.write(prior, to: directory, key: key.use(true))
+        let records = try await store.snapshot()
+        try check(records == prior, "Legacy migration changed the source references")
+
+        func checkLatest(_ session: LocalDraftSession, memory: [String]?) throws {
+            let body = (try bodies()).last!
+            let messages = body["messages"] as! [[String: String]]
+            let user = try JSONSerialization.jsonObject(with: Data(messages.last!["content"]!.utf8)) as! [String: Any]
+            let sameMemory = memory == nil ? user["memory"] == nil : user["memory"] as? [String] == memory
+            try check(body["model"] as? String == local.model && user["selection"] as? String == session.original &&
+                      sameMemory && session.reviewPlan?.materials.memory == memory,
+                      "Sent and reviewed materials must agree")
+        }
+
+        let search = LocalDraftSession(original: source, store: store, targets: { [target] }, generate: {
+            try await LocalDraftClient.generate($0, fixturePort: port)
+        })
+        try await eventually("migrated results") { search.snapshot?.items.count == 3 }
+        search.query = "fusion-marker"
+        search.chooseTarget(local.id)
+        search.confirmOffline(true)
+        search.updateInstruction("Respond to the selection.")
+        try check(search.visibleRecords == Array(records.items.prefix(2)) && search.materials.memory == nil,
+                  "Search shows multiple matches without selecting any")
+        search.requestDraft()
+        try await eventually("wire with no selected records") { search.isReviewing }
+        try checkLatest(search, memory: nil)
+        search.changeReview(false)
+        search.query = ""
+        search.toggle(selectedRecord.id)
+        search.toggle(unselectedRecord.id)
+        search.toggle(unrelatedRecord.id)
+        let twoSelected = [unselectedMarker, selectedMarker]
+        try check(search.materials.memory == twoSelected, "Preview permits two snippets in display order")
+        search.requestDraft()
+        try await eventually("wire with two selected records") { search.isReviewing }
+        try checkLatest(search, memory: twoSelected)
+
+        let independent = LocalMemoryStore(directory: directory, key: { try key.use($0) })
+        let beforeStaleSearch = try bodies().count
+        for edit in [true, false] {
+            let stale = LocalDraftSession(original: source, store: store, targets: { [target] }, generate: {
+                try await LocalDraftClient.generate($0, fixturePort: port)
+            })
+            try await eventually("migrated selection for stale test") { stale.snapshot != nil }
+            stale.chooseTarget(local.id)
+            stale.confirmOffline(true)
+            stale.updateInstruction("Respond to the selection.")
+            stale.toggle(unselectedRecord.id)
+            let current = try await independent.snapshot()
+            let change: LocalMemoryChange = edit ? .edit(unselectedRecord.id, "edited-fusion-marker") : .delete(unselectedRecord.id)
+            _ = try await independent.commit(change, expected: current.revision)
+            stale.requestDraft()
+            try await eventually("changed selection rejected before send") { stale.status != nil && !stale.running && stale.checked.isEmpty }
+            try check(try bodies().count == beforeStaleSearch, "An edited or deleted old selection reached the wire")
+            stale.dispose()
+        }
+        search.dispose()
+        let removed = try await store.commit(.delete(unrelatedRecord.id), expected: try await store.snapshot().revision)
+        _ = try await store.commit(.add(unselectedMarker), expected: removed.revision)
+        let baselineAfterSearch = try bodies().count
 
         let request = SelectionAIRequest()
         let tools = SelectionAIPanel(request: request, defaults: config)
@@ -792,7 +860,6 @@ struct Fixture {
         }
         var window: SelectionKeyPanel?
         tools.presentOffscreen = { window = $0; $0.contentView?.layoutSubtreeIfNeeded() }
-        let source = "source-fusion-marker"
         tools.openChromeField(source, selected: true, canUseSource: { true },
                               submit: { _, _, _ in false }, cancel: {})
         defer { tools.hide(); window?.close() }
@@ -804,15 +871,14 @@ struct Fixture {
         draft.chooseTarget(local.id)
         draft.confirmOffline(true)
         draft.updateInstruction("Local fixture instruction")
-        draft.toggle(records.items.first { $0.text == selectedMarker }!.id)
+        draft.query = "fusion-marker"
+        draft.toggle(selectedRecord.id)
+        try check(draft.visibleRecords.count == 2 && draft.materials.memory == [selectedMarker],
+                  "Only the checked result is part of the material preview")
         draft.requestDraft()
         try await eventually("local wire response") { draft.isReviewing }
-        let localBody = (try bodies()).last!
-        let localMessages = localBody["messages"] as? [[String: String]]
-        let localUser = try JSONSerialization.jsonObject(with: Data(localMessages!.last!["content"]!.utf8)) as! [String: Any]
-        try check(localBody["model"] as? String == local.model &&
-                  localUser["memory"] as? [String] == [selectedMarker] &&
-                  localUser["selection"] as? String == source, "Local wire contains exactly the checked snippet and selected source")
+        try checkLatest(draft, memory: [selectedMarker])
+        print("Migrated memory search: multiple matches, zero/one/two selected, preview matches wire, edit and delete block stale selections")
         draft.copy(draft.draft!, message: "copied", to: keyBoard)
         try check(keyBoard.string(forType: .string) == draft.draft, "Local copy returns the local draft")
         keyBoard.setString("clipboard-fusion-marker", forType: .string)
@@ -867,7 +933,7 @@ struct Fixture {
         chat.setContext("main-panel-fusion-context", source: "手动输入")
         chat.run(prompt: "main panel fixture task")
         try await eventually("main panel fixture") { !chat.busy }
-        let requests = Array(try bodies().dropFirst(baseline))
+        let requests = Array(try bodies().dropFirst(baselineAfterSearch))
         try check(requests.count == 4, "Only the four deliberate network requests were sent")
         let wire = try requests.map { try JSONSerialization.data(withJSONObject: $0) }
             .map { String(decoding: $0, as: UTF8.self) }

@@ -68,13 +68,24 @@ actor LocalMemoryStore {
         in: .userDomainMask)[0].appendingPathComponent("NotesCopilot/Memory", isDirectory: true),
         key: { try LocalMemoryKeychain.key(create: $0) })
 
-    private static let file = "v1.sealed"
-    // Authenticate the format header along with the payload.
+    private static let legacyFile = "v1.sealed"
+    private static let databaseFile = "memory.sqlite3"
     private static let magic = Data("NCMEM".utf8)
-    private static let header = magic + Data([1])
-    private static let maxSize = 256 * 1024
+    private static let legacyHeader = magic + Data([1])
+    // A valid-looking future header makes v2.19.1/v2.20.0 refuse both reads and writes.
+    private static let cutover = magic + Data([2]) + Data("SQLITE".utf8)
+    private static let maxLegacySize = 256 * 1024
     private let directory: URL
     private let key: @Sendable (Bool) throws -> SymmetricKey
+
+    #if NC_LOCAL_MEMORY_TEST
+    enum Checkpoint { case importing, imported, fenced }
+    private var checkpoint: (Checkpoint) throws -> Void = { _ in }
+
+    func onMigration(_ checkpoint: @escaping @Sendable (Checkpoint) throws -> Void) {
+        self.checkpoint = checkpoint
+    }
+    #endif
 
     init(directory: URL, key: @escaping @Sendable (Bool) throws -> SymmetricKey) {
         self.directory = directory
@@ -82,42 +93,135 @@ actor LocalMemoryStore {
     }
 
     func snapshot() throws -> LocalMemorySnapshot {
-        guard let directoryFD = try openDirectory(create: false) else { return .empty }
-        defer { close(directoryFD) }
-        return try read(directoryFD).snapshot
+        try access(change: nil, expected: nil)
     }
 
     func commit(_ change: LocalMemoryChange, expected: UUID?) throws -> LocalMemorySnapshot {
-        guard let directoryFD = try openDirectory(create: true) else { throw LocalMemoryError.writeFailed }
-        defer { close(directoryFD) }
-        let current = try read(directoryFD)
-        guard current.snapshot.revision == expected else { throw LocalMemoryError.conflict }
-        var items = current.snapshot.items
+        try access(change: change, expected: expected)
+    }
+
+    private func access(change: LocalMemoryChange?, expected: UUID?) throws -> LocalMemorySnapshot {
+        guard let fd = try openDirectory(create: change != nil) else { return .empty }
+        defer { close(fd) }
+        let legacy = try legacyBytes(at: fd)
+        let existing = try checkDatabaseFiles(at: fd) ? openDatabase(at: fd) : nil
+        let initialized = try existing?.hasSchema() ?? false
+        var verifiedSource: LocalMemorySnapshot?
+        let encryptionKey: SymmetricKey
+        if initialized {
+            encryptionKey = try key(false)
+        } else if legacy == Self.cutover {
+            throw LocalMemoryError.corrupt
+        } else if let legacy {
+            let source = try decodeLegacy(legacy)
+            encryptionKey = source.key
+            verifiedSource = source.snapshot
+        } else {
+            guard let change else { return .empty }
+            // Validate before creating a key or database for a new library.
+            _ = try Self.mutation(change, expected: expected, current: .empty)
+            encryptionKey = try key(true)
+        }
+
+        let database = try existing ?? openDatabase(at: fd)
+        if try !initialized || !database.metadata(key: encryptionKey).active {
+            // The committed import is provisional until the legacy path is fenced.
+            // An old process may have saved after an interruption before the fence.
+            if legacy != Self.cutover {
+                if initialized {
+                    let source = try legacy.map { try decodeLegacy($0, key: encryptionKey).snapshot }
+                    let initial = try database.transaction {
+                        try database.contents(key: encryptionKey).snapshot
+                    }
+                    guard source != nil || initial == .empty else { throw LocalMemoryError.corrupt }
+                    if let source, source != initial {
+                        try importSnapshot(source, database: database, key: encryptionKey)
+                    }
+                } else {
+                    try importSnapshot(verifiedSource ?? .empty, database: database, key: encryptionKey)
+                }
+                try installCutover(at: fd)
+            }
+            // Sync the directory even when resuming after the atomic rename.
+            guard fsync(fd) == 0 else { throw Self.writeError(errno) }
+            #if NC_LOCAL_MEMORY_TEST
+            try checkpoint(.fenced)
+            #endif
+            try database.transaction(writing: true) {
+                var contents = try database.contents(key: encryptionKey)
+                contents.metadata.active = true
+                try database.save(contents.metadata, key: encryptionKey)
+            }
+        } else {
+            guard legacy == Self.cutover else { throw LocalMemoryError.corrupt }
+        }
+
+        return try database.transaction(writing: change != nil) {
+            let current = try database.contents(key: encryptionKey)
+            guard let change else { return current.snapshot }
+            let mutation = try Self.mutation(change, expected: expected, current: current.snapshot)
+            return try database.apply(mutation, current: current, key: encryptionKey)
+        }
+    }
+
+    private static func mutation(_ change: LocalMemoryChange, expected: UUID?,
+                                 current: LocalMemorySnapshot) throws -> LocalMemoryDatabase.Mutation {
+        guard current.revision == expected else { throw LocalMemoryError.conflict }
+        let items = current.items
         switch change {
         case .add(let text):
             guard items.count < 100 else { throw LocalMemoryError.full }
             let normalized = try LocalMemoryRecord.normalized(text)
             guard !items.contains(where: { $0.text == normalized }) else { throw LocalMemoryError.duplicate }
-            items.insert(LocalMemoryRecord(text: normalized), at: 0)
+            return .add(LocalMemoryRecord(text: normalized))
         case .edit(let id, let text):
             guard let index = items.firstIndex(where: { $0.id == id }) else { throw LocalMemoryError.conflict }
             let normalized = try LocalMemoryRecord.normalized(text)
             guard !items.contains(where: { $0.id != id && $0.text == normalized }) else { throw LocalMemoryError.duplicate }
-            items.remove(at: index)
-            items.insert(LocalMemoryRecord(id: id, text: normalized), at: 0)
+            return .edit(index, LocalMemoryRecord(id: id, text: normalized))
         case .delete(let id):
             guard let index = items.firstIndex(where: { $0.id == id }) else { throw LocalMemoryError.conflict }
-            items.remove(at: index)
+            return .delete(index)
         case .clear:
-            items.removeAll()
+            return .clear
         }
-        let next = LocalMemorySnapshot(revision: UUID(), items: items)
-        let encryptionKey = try current.key ?? key(true)
-        let payload = try JSONEncoder().encode(next)
-        let sealed = try AES.GCM.seal(payload, using: encryptionKey, authenticating: Self.header)
-        guard let bytes = sealed.combined else { throw LocalMemoryError.writeFailed }
-        try write(Self.header + bytes, at: directoryFD)
-        return next
+    }
+
+    private func importSnapshot(_ snapshot: LocalMemorySnapshot, database: LocalMemoryDatabase,
+                                key: SymmetricKey) throws {
+        let replacing = try database.hasSchema()
+        try database.transaction(writing: true) {
+            try database.seed(snapshot, replacing: replacing, key: key)
+            guard try database.contents(key: key).snapshot == snapshot else { throw LocalMemoryError.corrupt }
+            #if NC_LOCAL_MEMORY_TEST
+            try checkpoint(.importing)
+            #endif
+        }
+        #if NC_LOCAL_MEMORY_TEST
+        try checkpoint(.imported)
+        #endif
+    }
+
+    private func checkDatabaseFiles(at fd: Int32) throws -> Bool {
+        let exists = try privateFile(Self.databaseFile, at: fd) != nil
+        let hasJournal = try privateFile(Self.databaseFile + "-journal", at: fd) != nil
+        let hasWAL = try privateFile(Self.databaseFile + "-wal", at: fd) != nil
+        let hasSHM = try privateFile(Self.databaseFile + "-shm", at: fd) != nil
+        guard !hasWAL, !hasSHM, exists || !hasJournal else { throw LocalMemoryError.corrupt }
+        return exists
+    }
+
+    private func openDatabase(at fd: Int32) throws -> LocalMemoryDatabase {
+        if try privateFile(Self.databaseFile, at: fd) == nil {
+            let file = openat(fd, Self.databaseFile, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard file >= 0 else { throw Self.writeError(errno) }
+            close(file)
+        }
+        // Use the canonical directory already checked and locked, including when
+        // the system temporary path was reached through /var's symlink.
+        var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        guard fcntl(fd, F_GETPATH, &path) == 0 else { throw LocalMemoryError.readFailed }
+        return try LocalMemoryDatabase(path: String(cString: path) + "/" + Self.databaseFile)
     }
 
     private func openDirectory(create: Bool) throws -> Int32? {
@@ -157,38 +261,66 @@ actor LocalMemoryStore {
         return fd
     }
 
-    private func read(_ directoryFD: Int32) throws -> (snapshot: LocalMemorySnapshot, key: SymmetricKey?) {
-        let fd = openat(directoryFD, Self.file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        if fd == -1, errno == ENOENT { return (.empty, nil) }
+    private func privateFile(_ name: String, at directoryFD: Int32) throws -> stat? {
+        var info = stat()
+        if fstatat(directoryFD, name, &info, AT_SYMLINK_NOFOLLOW) != 0 {
+            if errno == ENOENT { return nil }
+            throw LocalMemoryError.readFailed
+        }
+        guard Self.isPrivateFile(info) else { throw LocalMemoryError.corrupt }
+        return info
+    }
+
+    private static func isPrivateFile(_ info: stat) -> Bool {
+        info.st_mode & S_IFMT == S_IFREG && info.st_mode & 0o777 == 0o600
+            && info.st_uid == geteuid() && info.st_nlink == 1
+    }
+
+    private func legacyBytes(at directoryFD: Int32) throws -> Data? {
+        let fd = openat(directoryFD, Self.legacyFile, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        if fd == -1, errno == ENOENT { return nil }
         guard fd >= 0 else { throw LocalMemoryError.readFailed }
         defer { close(fd) }
         var info = stat()
-        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_mode & 0o777 == 0o600,
-              info.st_uid == geteuid(), info.st_nlink == 1,
-              info.st_size > Self.header.count, info.st_size <= Self.maxSize else { throw LocalMemoryError.corrupt }
+        guard fstat(fd, &info) == 0, Self.isPrivateFile(info),
+              info.st_size > Self.legacyHeader.count, info.st_size <= Self.maxLegacySize else {
+            throw LocalMemoryError.corrupt
+        }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-        guard let bytes = try handle.read(upToCount: Self.maxSize + 1),
-              bytes.count == Int(info.st_size), bytes.starts(with: Self.magic) else { throw LocalMemoryError.corrupt }
-        guard bytes.starts(with: Self.header) else { throw LocalMemoryError.futureVersion }
-        let encryptionKey = try key(false)
         do {
-            let box = try AES.GCM.SealedBox(combined: bytes.dropFirst(Self.header.count))
-            let payload = try AES.GCM.open(box, using: encryptionKey, authenticating: Self.header)
+            guard let bytes = try handle.read(upToCount: Self.maxLegacySize + 1),
+                  bytes.count == Int(info.st_size), bytes.starts(with: Self.magic) else {
+                throw LocalMemoryError.corrupt
+            }
+            return bytes
+        } catch let error as LocalMemoryError {
+            throw error
+        } catch {
+            throw LocalMemoryError.readFailed
+        }
+    }
+
+    private func decodeLegacy(_ bytes: Data, key existingKey: SymmetricKey? = nil)
+        throws -> (snapshot: LocalMemorySnapshot, key: SymmetricKey) {
+        guard bytes.starts(with: Self.legacyHeader) else { throw LocalMemoryError.futureVersion }
+        let encryptionKey = try existingKey ?? key(false)
+        do {
+            let box = try AES.GCM.SealedBox(combined: bytes.dropFirst(Self.legacyHeader.count))
+            let payload = try AES.GCM.open(box, using: encryptionKey, authenticating: Self.legacyHeader)
             let snapshot = try JSONDecoder().decode(LocalMemorySnapshot.self, from: payload)
-            guard snapshot.revision != nil, snapshot.items.count <= 100,
-                  Set(snapshot.items.map(\.id)).count == snapshot.items.count,
-                  Set(snapshot.items.map(\.text)).count == snapshot.items.count,
-                  try snapshot.items.allSatisfy({ try LocalMemoryRecord.normalized($0.text) == $0.text })
-            else { throw LocalMemoryError.corrupt }
+            guard snapshot.revision != nil else { throw LocalMemoryError.corrupt }
+            try LocalMemoryDatabase.validate(snapshot.items)
             return (snapshot, encryptionKey)
         } catch {
             throw LocalMemoryError.corrupt
         }
     }
 
-    private func write(_ bytes: Data, at directoryFD: Int32) throws {
-        guard bytes.count <= Self.maxSize else { throw LocalMemoryError.writeFailed }
-        let temporary = ".sealed-\(UUID().uuidString)"
+    private func installCutover(at directoryFD: Int32) throws {
+        let temporary = ".sqlite-cutover"
+        if try privateFile(temporary, at: directoryFD) != nil {
+            guard unlinkat(directoryFD, temporary, 0) == 0 else { throw Self.writeError(errno) }
+        }
         let fd = openat(directoryFD, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw Self.writeError(errno) }
         defer {
@@ -196,13 +328,13 @@ actor LocalMemoryStore {
             unlinkat(directoryFD, temporary, 0)
         }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-        do { try handle.write(contentsOf: bytes) } catch let error as NSError {
+        do { try handle.write(contentsOf: Self.cutover) } catch let error as NSError {
             if error.domain == NSCocoaErrorDomain && error.code == NSFileWriteOutOfSpaceError {
                 throw LocalMemoryError.diskFull
             }
             throw LocalMemoryError.writeFailed
         }
-        guard fsync(fd) == 0, renameat(directoryFD, temporary, directoryFD, Self.file) == 0 else {
+        guard fsync(fd) == 0, renameat(directoryFD, temporary, directoryFD, Self.legacyFile) == 0 else {
             throw Self.writeError(errno)
         }
     }

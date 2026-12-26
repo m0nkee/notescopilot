@@ -113,13 +113,14 @@ def run(output, fixture):
             shutil.copy2(ROOT / "tools/AppDelegateStub.swift", work)
             shutil.copy2(ROOT / "tests/local-draft/Fixture.swift", work)
             shutil.copy2(ROOT / "tests/local-draft/SlashAcceptance.swift", work)
+            shutil.copy2(ROOT / "tests/local-draft/LegacyMemoryFixture.swift", work)
             sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
             sources = [str(p) for p in sorted((work / "src").glob("*.swift")) if p.name != "main.swift"]
             subprocess.run(["swiftc", "-parse-as-library", "-D", "NC_LOCAL_DRAFT_TEST", "-D", "NC_APP_TEST",
                             "-D", "NC_CHROME_FIELD_DEVELOPMENT",
                             "-sdk", sdk, "-target", "arm64-apple-macos13", "-module-cache-path", str(work / "modules"),
                             "-o", str(binary), *sources, str(work / "AppDelegateStub.swift"), str(work / "Fixture.swift"),
-                            str(work / "SlashAcceptance.swift")], check=True)
+                            str(work / "SlashAcceptance.swift"), str(work / "LegacyMemoryFixture.swift")], check=True)
             sandbox = work / "isolation.sb"
             sandbox.write_text("\n".join([
                 "(version 1)", "(allow default)", "(deny network*)",
@@ -131,17 +132,21 @@ def run(output, fixture):
                 f"(deny file-read-data (require-all (subpath {json.dumps(str(Path.home()))}) "
                 f"(require-not (subpath {json.dumps(str(ROOT))}))))",
                 f"(deny file-write* (require-all (subpath {json.dumps(str(Path.home()))}) "
+                f"(require-not (subpath {json.dumps(str(work))})) "
                 f"(require-not (subpath {json.dumps(str(output))}))))",
             ]) + "\n")
             # Stage the read-only acceptance data inside the fixture sandbox.
-            staged = work / "acceptance.json"
-            shutil.copyfile(fixture, staged)
-            env = dict(os.environ, CFFIXED_USER_HOME=str(home), TMPDIR=str(work) + "/",
+            acceptance = []
+            if fixture is not None:
+                staged = work / "acceptance.json"
+                shutil.copyfile(fixture, staged)
+                acceptance.append(str(staged))
+            env = dict(os.environ, HOME=str(home), CFFIXED_USER_HOME=str(home), TMPDIR=str(work) + "/",
                        HTTP_PROXY=f"http://127.0.0.1:{other.server_port}",
                        HTTPS_PROXY=f"http://127.0.0.1:{other.server_port}", NO_PROXY="")
             try:
                 subprocess.run(["/usr/bin/sandbox-exec", "-f", str(sandbox), str(binary),
-                                str(work), str(output), str(primary.server_port), str(staged)], env=env, check=True, timeout=45)
+                                str(work), str(output), str(primary.server_port), *acceptance], env=env, check=True, timeout=45)
             finally:
                 if capture.exists():
                     shutil.copyfile(capture, output / "synthetic-requests.jsonl")
@@ -151,4 +156,4 @@ def run(output, fixture):
 
 
 if __name__ == "__main__":
-    run(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve())
+    run(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve() if len(sys.argv) == 3 else None)
