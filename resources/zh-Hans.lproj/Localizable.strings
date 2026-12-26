@@ -830,3 +830,6 @@
 "The writing session ended. You can edit or copy your draft here." = "写作会话已结束。你仍可在这里编辑或复制手改稿。";
 "Couldn’t open the local draft window. Try again." = "无法打开本机草稿窗口。请重试。";
 "Open NotesCopilot → Settings → Model to configure a local model." = "请前往 NotesCopilot → 设置 → 模型，配置本机模型。";
+"Notes slash command · instruction and %lld source characters" = "备忘录斜杠命令 · 指令及 %lld 字原稿";
+"This name is reserved by a slash command. Choose a different name." = "此名称已由斜杠命令保留，请改用其他名称。";
+"Name reserved. Choose this template explicitly in /templates." = "名称已保留。请从 /templates 中明确选择此模板。";

@@ -246,11 +246,43 @@ enum SlashQuery {
         case "tools", "tool", "工具": group = .tool
         default: group = nil
         }
-        let token = group == nil ? body : String(body.dropFirst(head.count)).trimmingCharacters(in: .whitespaces)
-        return (group, token.lowercased())
+        let token = group == nil ? body : String(body.dropFirst(head.count))
+        return (group, token.trimmingCharacters(in: .whitespaces).lowercased())
     }
 
     static func isCategory(_ query: String) -> Bool { parse(query).group != nil }
+
+    static func exactMatches(_ token: String, in commands: [SlashCommand]) -> [SlashCommand] {
+        commands.filter { command in
+            command.name.lowercased() == token || (!command.alias.isEmpty && command.alias.lowercased() == token)
+        }
+    }
+
+    static func requiresExplicitSelection(_ query: String, commands: [SlashCommand]) -> Bool {
+        let parsed = parse(query)
+        if parsed.group != nil { return true }
+        guard !parsed.token.isEmpty else { return false }
+        let exact = exactMatches(parsed.token, in: commands)
+        if !exact.isEmpty { return exact.count > 1 }
+        var keys = Set<String>()
+        for command in commands {
+            let matchingKeys = Set([command.name.lowercased(), command.alias.lowercased()])
+                .filter { $0.hasPrefix(parsed.token) }
+            if !keys.isDisjoint(with: matchingKeys) { return true }
+            keys.formUnion(matchingKeys)
+        }
+        return false
+    }
+
+    static func isReservedTemplateName(_ name: String, commands: [SlashCommand]) -> Bool {
+        let token = TemplateStore.commandKey(for: name)
+        let alias = token.alnum()
+        guard !token.isEmpty else { return false }
+        let other = commands.filter { $0.group != .template }
+        return isCategory("/" + token) || (!alias.isEmpty && isCategory("/" + alias))
+            || !exactMatches(token, in: other).isEmpty
+            || (!alias.isEmpty && !exactMatches(alias, in: other).isEmpty)
+    }
 
     static func candidates(for query: String, commands: [SlashCommand], limit: Int? = nil) -> [SlashCommand] {
         let parsed = parse(query)
@@ -1102,12 +1134,7 @@ final class KeywordListener {
 
     /// 斜杠命令匹配："/alias" 精确或前缀唯一匹配
     private func matchSlash(_ trigger: String) -> SlashCommand? {
-        guard trigger.hasPrefix("/"), trigger.count > 1 else { return nil }
-        let token = String(trigger.dropFirst()).lowercased()
-        let cmds = buildSlashCommands().filter { !$0.alias.isEmpty }
-        if let exact = cmds.first(where: { $0.alias.lowercased() == token }) { return exact }
-        let prefix = cmds.filter { $0.alias.lowercased().hasPrefix(token) }
-        return prefix.count == 1 ? prefix[0] : nil  // 前缀歧义则不触发
+        AXSlashWatcher.matchSlashToken(trigger)
     }
 
     /// 在捕获的 Notes 目标执行斜杠。独立动作在清理命令并验证目标后运行。
@@ -1202,16 +1229,11 @@ private static func executeGlobalSlash(_ cmd: SlashCommand, target: NotesBridge.
     case .run(let instruction):
         #if NC_APP
         guard let delegate = NSApp.delegate as? AppDelegate else { return }
-        let engine = delegate.engine
-        let context = NotesBridge.shared.readContextAroundCursor()
-        engine.setContext(context?.text ?? "", source: context?.source ?? "", noteID: target.noteID)
-        engine.autoInsertNext = true
         let writeTarget = NSWorkspace.shared.frontmostApplication.flatMap {
             SelectionScope.allowsResultWrite(in: $0) ? InstructionInsertionTarget.capture(in: $0, notesSelection: target) : nil
         }
-        engine.nextWriteTarget = writeTarget
         delegate.revealPanel(captureContext: false)
-        engine.run(prompt: instruction.prompt(for: engine.noteContext), writebackTarget: target, resultTarget: writeTarget)
+        delegate.engine.runNotesCommand(instruction, target: target, resultTarget: writeTarget)
         #endif
     case .insertTemplate:
         break // 模板已在删除命令之前绑定原始目标并执行。
@@ -1478,7 +1500,12 @@ final class AXSlashWatcher {
             guard !after.contains("\n"), !after.contains("\t"), after.count <= 256 else { return nil }
             return query
         }
-        // 段内出现空白/换行 = 已输入终止符，交给触发逻辑而非建议
+        // A terminated ambiguous token still lets the user pick the intended command.
+        let trimmed = after.trimmingCharacters(in: .whitespaces)
+        if after.hasSuffix(" "), !trimmed.contains(where: \.isWhitespace),
+           SlashQuery.requiresExplicitSelection(query, commands: buildSlashCommands()) {
+            return query
+        }
         guard !after.contains(" "), !after.contains("\n"), !after.contains("\t") else { return nil }
         // 查询段过长大概率不是命令输入
         guard after.count <= 24 else { return nil }
@@ -1546,10 +1573,10 @@ final class AXSlashWatcher {
         guard !SlashQuery.isCategory(trigger) else { return nil }
         let token = String(trigger.dropFirst()).lowercased()
         let cmds = buildSlashCommands()
-        if let exact = cmds.first(where: { !$0.alias.isEmpty && $0.alias.lowercased() == token }) { return exact }
-        // AX 正文支持直接键入中文命令名/模板名，例如 "/润色"。
-        // 命令名匹配让 IME 用户无需切英文输入法；中文名模板（alias 为空）也在此命中。
-        if let byName = cmds.first(where: { $0.name.lowercased() == token }) { return byName }
+        let matches = SlashQuery.exactMatches(token, in: cmds)
+        // A template may share a name or normalized alias with a command. Only
+        // an explicit menu choice can choose between the two.
+        if !matches.isEmpty { return matches.count == 1 ? matches.first : nil }
         let prefix = cmds.filter { !$0.alias.isEmpty && $0.alias.lowercased().hasPrefix(token) }
         return prefix.count == 1 ? prefix[0] : nil
     }

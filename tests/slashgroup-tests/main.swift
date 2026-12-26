@@ -74,6 +74,34 @@ do {
           "切回中文即时更新原有命令清单且保留英文别名")
 }
 
+do {
+    let previousTemplates = TemplateStore.templates
+    defer { TemplateStore.templates = previousTemplates }
+    let staticPolish = TemplateNote(name: "polish", content: "synthetic static template")
+    TemplateStore.templates = [staticPolish]
+    let commands = buildSlashCommands()
+    check(SlashQuery.isReservedTemplateName("polish", commands: commands) &&
+          SlashQuery.isReservedTemplateName("po-lish", commands: commands) &&
+          SlashQuery.isReservedTemplateName("templates", commands: commands),
+          "现有命令、正规化别名和分类键均保留")
+    check(AXSlashWatcher.matchAXSlashTail("正文 /polish ") == nil &&
+          AXSlashWatcher.matchAXSlashTail("正文 /pol ") == nil &&
+          AXSlashWatcher.activeSlashQuery("正文 /polish ") == "/polish ",
+          "同名固定模板不能静默发送 AI，按空格后仍可显式选择")
+    let rows = SlashSuggestPanel.buildRows(AXSlashWatcher.suggestCandidates(for: "/polish "))
+    check(SlashSuggestPanel.initialCmdRow(for: "/polish ", rows: rows) == nil &&
+          SlashQuery.requiresExplicitSelection("/pol", commands: commands),
+          "冲突建议没有默认执行行，前缀也要求显式选择")
+    let template = AXSlashWatcher.suggestCandidates(for: "/templates polish").first
+    if case .insertTemplate(let selected)? = template?.action {
+        check(selected == staticPolish, "同名旧模板保留并能从模板分类显式选用")
+    } else {
+        check(false, "同名模板应仍可选择")
+    }
+    check(AXSlashWatcher.matchAXSlashTail("正文 /summarize ")?.cmd.group == .ai,
+          "无冲突的斜杠命令继续直接执行")
+}
+
 // ---- 1. group 由 action 推导 ----
 do {
     let cmds = buildSlashCommands()
