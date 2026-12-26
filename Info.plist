@@ -45,6 +45,6 @@
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSAppleEventsUsageDescription</key>
-	<string>NotesCopilot needs the ID of the current Apple Notes note to verify the selection and where to insert AI results. It also uses Apple events to create new notes.</string>
+	<string>NotesCopilot verifies the current note for Notes commands and supported templates. It also uses Apple events to create a separate note when you choose Save as New Note.</string>
 </dict>
 </plist>

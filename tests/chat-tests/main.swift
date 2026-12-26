@@ -117,6 +117,14 @@ private final class ChatTests {
         ], forName: UserDefaults.argumentDomain)
     }
 
+    func connectionDestinationMasksCredentials() {
+        let profile = ModelProfile(name: "fixture", baseURL: "https://user:password@fixture.invalid/tenant-secret/v1",
+                                   apiKey: "auth-secret", model: "synthetic")
+        let destination = (try? AIRequestConfiguration.configured(for: profile)).flatMap(AIService.connectionTestDestination)
+        check(destination == "https://fixture.invalid/…/v1/chat/completions",
+              "connection preview shows the protocol and public route without credentials or private path values")
+    }
+
     func notesCommandUsesOnlyItsBoundSource() async {
         configure()
         ChatTestProtocol.reset()
@@ -581,12 +589,16 @@ private final class ChatTests {
         await wait("retry original ends") { !engine.busy }
         engine.images = []
         check(engine.recoveryMaterials?.imageCount == 0, "the retry summary excludes a removed attachment")
+        var draft = "next unsent task"
+        let update = engine.$submittedPrompt.dropFirst().sink { draft = $0 }
+        defer { update.cancel() }
         engine.retryLastRequest()
         await wait("retry starts") { ChatTestProtocol.count == 2 }
         let request = ChatTestProtocol.capturedRequest(1)
         let body = request?.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
         let messages = body?["messages"] as? [[String: Any]]
         check(messages?.last?["content"] as? String == "【笔记上下文】\noriginal context\n\n【任务】\nretry me", "retry restores the original prompt and note context")
+        check(draft == "next unsent task", "retrying a prior request preserves the new unsent input")
         engine.stop()
         await settle()
     }
@@ -933,6 +945,7 @@ private final class ChatTests {
     }
 
     func run() async {
+        connectionDestinationMasksCredentials()
         await notesCommandUsesOnlyItsBoundSource()
         await replacingRequestKeepsNewRequestBusy()
         await resettingSessionCancelsAndClearsState()
