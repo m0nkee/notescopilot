@@ -259,10 +259,12 @@ struct Fixture {
     private static func serviceRecoveryAndRevision(store: LocalMemoryStore, independent: LocalMemoryStore) async throws {
         let options = Options()
         let late = LateReplies()
-        let panel = SelectionAIPanel()
+        let panel = SelectionAIPanel(request: SelectionAIRequest { _, _ in "Ordinary Services fixture" })
         panel.presentOffscreen = { _ in }
-        var retained: [String] = []
-        panel.keepLocalDraftForTests = { text, _ in retained.append(text) }
+        var retained: [(String, Bool)] = []
+        var retainedOrdinary: [(String, Bool)] = []
+        panel.keepLocalDraftForTests = { text, concealed in retained.append((text, concealed)) }
+        panel.keepOrdinaryDraftForTests = { text, concealed in retainedOrdinary.append((text, concealed)) }
         panel.makeLocalDraftForTests = { text in
             LocalDraftSession(original: text, store: store, skills: { options.skills }, targets: { options.targets }, generate: late.generate)
         }
@@ -272,6 +274,10 @@ struct Fixture {
         panel.openSelectionWritingTools(board, userData: nil, error: nil)
         try check(panel.isServiceSession && !panel.isChromeSession && panel.original == source,
                   "macOS Services selection did not open the ordinary service entry")
+        panel.run(selectionQuickActions[1])
+        try await eventually("ordinary Services review") { panel.phase == .review }
+        panel.updateResult("Retained ordinary Services draft")
+        panel.chooseAnotherTool()
         panel.openLocalDraft()
         guard let workspace = panel.localDraft else { throw Failure("Services skill entry did not open") }
         try await eventually("service memory") { workspace.snapshot?.items.isEmpty == false }
@@ -294,12 +300,30 @@ struct Fixture {
         workspace.requestDraft()
         workspace.acceptConfirmation(close: {})
         try await eventually("service replacement requested") { late.jobs.count == 2 }
-        DistributedNotificationCenter.default().postNotificationName(LocalDraftSession.featureDisabled,
-            object: nil, userInfo: nil, deliverImmediately: true)
+        // Invoke the settings handler directly. The isolated fixture must not
+        // broadcast a preference change to another NotesCopilot process.
+        panel.suspendLocalDraft()
         try await eventually("Settings toggle stopped service draft") { panel.localDraft == nil }
         late.reply(1, .success("Late Services response"))
-        try check(retained == ["Retained Service draft"] && workspace.draft == nil && !workspace.running,
-                  "Feature toggle discarded edited draft or kept working inputs")
+        try check(retained.map(\.0) == ["Retained Service draft"] && workspace.draft == nil && !workspace.running &&
+                  panel.result == "Retained ordinary Services draft" && panel.phase == .review,
+                  "Feature toggle discarded one of the edits or kept working inputs")
+        panel.chooseAnotherTool()
+        panel.openLocalDraft()
+        guard let concealed = panel.localDraft else { throw Failure("Missing concealed local workspace") }
+        concealed.chooseSkill(.replyV1)
+        concealed.chooseTarget(options.a.id)
+        concealed.confirmOffline(true)
+        concealed.requestDraft()
+        try await eventually("draft before simulated lock") { late.jobs.count == 3 }
+        late.reply(2, .success("Before simulated lock"))
+        try await eventually("review before simulated lock") { concealed.isReviewing }
+        concealed.editDraft("Concealed local edit")
+        panel.suspendLocalDraft(concealed: true)
+        try check(retained.last?.0 == "Concealed local edit" && retained.last?.1 == true &&
+                  retainedOrdinary.count == 1 && retainedOrdinary.first?.0 == "Retained ordinary Services draft" &&
+                  retainedOrdinary.first?.1 == true && panel.original.isEmpty && panel.result.isEmpty,
+                  "The simulated lock retains both edits concealed without their original or prompt")
         let manager = LocalDraftSession(store: store)
         try await eventually("load memory manager") { manager.snapshot != nil }
         manager.requestClearMemory()
