@@ -114,6 +114,16 @@ do {
     }
     check(AXSlashWatcher.matchAXSlashTail("正文 /summarize ")?.cmd.group == .ai,
           "无冲突的斜杠命令继续直接执行")
+    TemplateStore.templates = [.init(name: "daily", content: "exact template")]
+    CustomAICommandStore.commands = [.init(name: "dailyAI", prompt: "prefix only")]
+    let dailyCommands = buildSlashCommands()
+    let daily = AXSlashWatcher.suggestCandidates(for: "/DAILY")
+    let dailyRows = SlashSuggestPanel.buildRows(daily)
+    let highlighted = SlashSuggestPanel.initialCmdRow(for: "/DAILY", rows: dailyRows, commands: dailyCommands)
+    if let highlighted, case .cmd(let command) = dailyRows[highlighted] {
+        check(command.group == .template && daily.first?.id == command.id,
+              "精确模板仍优先于同前缀 AI，即使 Notes 把 AI 分组排在前面")
+    } else { check(false, "精确模板应该高亮") }
 }
 
 // ---- 1. group 由 action 推导 ----
@@ -250,8 +260,9 @@ do {
     check(visited == category.map(\.name), "分类列表下方向键可遍历全部十二个模板并跳过标题")
     let last = SlashSuggestPanel.nextCmdRow(from: initial, delta: -1, rows: rows)
     check(last == rows.count - 1, "未选中时上方向键可从最后一个模板开始导航")
+    let exact = AXSlashWatcher.suggestCandidates(for: "/Entry-12")
     check(SlashSuggestPanel.initialCmdRow(for: "/Entry", rows: rows, commands: commands) == nil &&
-          SlashSuggestPanel.initialCmdRow(for: "/Entry-12", rows: rows, commands: commands) == 1,
+          SlashSuggestPanel.initialCmdRow(for: "/Entry-12", rows: SlashSuggestPanel.buildRows(exact), commands: commands) == 1,
           "多个前缀项需要明确选择，唯一精确命令可保留默认选择")
 }
 

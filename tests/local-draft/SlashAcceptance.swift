@@ -188,6 +188,21 @@ enum SlashAcceptance {
         if case .insertTemplate(let latest) = panelChoices.last?.action {
             try require(latest.content == "panel-rescan-marker", "main panel chose stale template body")
         } else { throw Failure("main panel mouse selected the wrong action") }
+        for _ in 0..<80 where engine.busy { try await Task.sleep(for: .milliseconds(15)) }
+        try require(!engine.busy, "The explicit main panel request did not settle")
+        let beforeExact = bodies().count
+        TemplateStore.templates.append(.init(name: "daily", content: "unique-exact-template"))
+        CustomAICommandStore.commands.append(.init(name: "dailyAI", prompt: "must-not-send-prefix-match"))
+        show("/DAILY")
+        try await key(36)
+        try await Task.sleep(for: .milliseconds(30))
+        try require(note.hasSuffix("unique-exact-template"), "a grouped Notes AI prefix displaced the exact template")
+        type("/DAILY")
+        editor.doCommand(by: enter)
+        if case .insertTemplate(let exact) = panelChoices.last?.action {
+            try require(panelChoices.count == 3 && exact.content == "unique-exact-template" && bodies().count == beforeExact,
+                        "the main panel dispatched an AI prefix instead of the exact template")
+        } else { throw Failure("main panel did not default to the unique exact template") }
         print("SLASH: native Notes table keyboard and mouse, full-catalogue collisions, stale input, scan, main-panel editor and isolated requests passed")
     }
 }
