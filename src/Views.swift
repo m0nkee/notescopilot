@@ -524,7 +524,7 @@ struct PanelView: View {
         return ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(suggestions.enumerated()), id: \.offset) { i, cmd in
+                    ForEach(Array(suggestions.enumerated()), id: \.element.id) { i, cmd in
                         Button { accept?(cmd) } label: {
                             HStack(spacing: 8) {
                                 Text(cmd.displayName)
@@ -544,14 +544,14 @@ struct PanelView: View {
                         .buttonStyle(.plain)
                         .background(i == selectedIdx ? Color.accentColor.opacity(0.25) : .clear)
                         .accessibilityAddTraits(i == selectedIdx ? .isSelected : [])
-                        .id(i)
+                        .id(cmd.id)
                     }
                 }
             }
             .frame(height: min(140, CGFloat(suggestions.count) * 28))
             .onChange(of: selectedIdx) { index in
                 guard suggestions.indices.contains(index) else { return }
-                proxy.scrollTo(index, anchor: .center)
+                proxy.scrollTo(suggestions[index].id, anchor: .center)
             }
         }
         .padding(4)

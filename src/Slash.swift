@@ -273,6 +273,13 @@ enum SlashQuery {
         }
     }
 
+    static func soleExactMatch(for query: String, commands: [SlashCommand]) -> SlashCommand? {
+        let parsed = parse(query)
+        guard parsed.group == nil, !parsed.token.isEmpty else { return nil }
+        let matches = exactMatches(parsed.token, in: commands)
+        return matches.count == 1 ? matches.first : nil
+    }
+
     static func requiresExplicitSelection(_ query: String, commands: [SlashCommand]) -> Bool {
         let parsed = parse(query)
         if parsed.group != nil { return true }
@@ -309,13 +316,17 @@ enum SlashQuery {
                 command.name.lowercased().contains(token) || command.alias.lowercased().contains(token)
             }
         }
+        let exact = parsed.group == nil ? exactMatches(parsed.token, in: matching) : []
+        let exactIDs = Set(exact.map(\.id))
         let prefix = matching.filter {
-            (!$0.alias.isEmpty && $0.alias.lowercased().hasPrefix(firstToken)) || $0.name.lowercased().hasPrefix(firstToken)
+            guard !exactIDs.contains($0.id) else { return false }
+            return $0.alias.lowercased().hasPrefix(firstToken) || $0.name.lowercased().hasPrefix(firstToken)
         }
+        let leadingIDs = exactIDs.union(prefix.map(\.id))
         let rest = matching.filter { command in
-            !prefix.contains(where: { $0.id == command.id })
+            !leadingIDs.contains(command.id)
         }
-        let matches = prefix + rest
+        let matches = exact + prefix + rest
         // Keep every ambiguous choice reachable in the scrolling menu. A row
         // cap must never hide the template that makes a command ambiguous.
         guard let limit, !requiresExplicitSelection(query, commands: commands) else { return matches }

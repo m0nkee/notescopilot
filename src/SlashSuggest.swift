@@ -261,7 +261,14 @@ final class SlashSuggestPanel: NSObject, NSWindowDelegate {
 
     /// 分类名打开列表后需先用方向键选中，直接回车只保持列表展开。
     nonisolated static func initialCmdRow(for query: String, rows: [Row], commands: [SlashCommand]) -> Int? {
-        return SlashQuery.requiresExplicitSelection(query, commands: commands) ? nil : rows.firstIndex { !$0.isHeader }
+        guard !SlashQuery.requiresExplicitSelection(query, commands: commands) else { return nil }
+        if let exact = SlashQuery.soleExactMatch(for: query, commands: commands) {
+            return rows.firstIndex { row in
+                guard case .cmd(let command) = row else { return false }
+                return command.id == exact.id
+            }
+        }
+        return rows.firstIndex { !$0.isHeader }
     }
 
     /// 从当前行出发按方向找下一个命令行（跳过分组头）
