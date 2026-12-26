@@ -23,7 +23,7 @@ struct SignedKeychainFixture {
         let password = "synthetic isolated keychain password"
         var keychain: SecKeychain?
         let account = work.lastPathComponent
-        if action == "create" {
+        if action == "create" || action == "create-interrupted" {
             try require(SecKeychainCreate(keychainPath, UInt32(password.utf8.count), password, false, nil, &keychain))
         } else {
             try require(SecKeychainOpen(keychainPath, &keychain))
@@ -37,10 +37,19 @@ struct SignedKeychainFixture {
         })
         let synthetic = "青岚 fixture · 100 units only"
         switch action {
-        case "create":
+        case "create", "create-existing":
             let empty = try await store.snapshot()
             precondition(empty.items.isEmpty)
             _ = try await store.commit(.add(synthetic), expected: empty.revision)
+        #if NC_LOCAL_MEMORY_TEST
+        case "create-interrupted":
+            await store.onMigration { phase in
+                if case .importing = phase { throw LocalMemoryError.diskFull }
+            }
+            do { _ = try await store.commit(.add(synthetic), expected: nil); preconditionFailure("First write did not roll back") }
+            catch LocalMemoryError.diskFull {}
+            precondition(!FileManager.default.fileExists(atPath: directory.appendingPathComponent("v1.sealed").path))
+        #endif
         case "denied":
             do { _ = try await store.snapshot(); preconditionFailure("Different app identity read the key") }
             catch LocalMemoryError.keyUnavailable { print("unrelated signed app: denied") }

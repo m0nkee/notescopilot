@@ -118,9 +118,9 @@ final class LocalMemoryDatabase {
                         snapshot: LocalMemorySnapshot(revision: metadata.revision, items: records))
     }
 
-    func seed(_ snapshot: LocalMemorySnapshot, replacing: Bool, key: SymmetricKey) throws {
-        if replacing {
-            guard try !metadata(key: key).active else { throw LocalMemoryError.conflict }
+    func seed(_ snapshot: LocalMemorySnapshot, replacing identity: UUID?, active: Bool, key: SymmetricKey) throws {
+        if let identity {
+            guard try metadata(key: key).identity == identity else { throw LocalMemoryError.conflict }
             try execute("DELETE FROM records", writing: true)
         } else {
             try execute("""
@@ -130,7 +130,7 @@ final class LocalMemoryDatabase {
                 PRAGMA user_version=\(Self.schemaVersion);
                 """, writing: true)
         }
-        let metadata = Metadata(identity: UUID(), active: false, revision: snapshot.revision,
+        let metadata = Metadata(identity: UUID(), active: active, revision: snapshot.revision,
                                 recordRevisions: snapshot.items.map(\.revision))
         for (index, record) in snapshot.items.enumerated() {
             try insert(record, position: Int64(snapshot.items.count - index), metadata: metadata, key: key)

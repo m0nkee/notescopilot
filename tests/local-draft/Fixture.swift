@@ -844,6 +844,28 @@ struct Fixture {
             stale.dispose()
         }
         search.dispose()
+
+        let mismatched = LocalDraftSession(original: source, store: store, targets: { [target] }, generate: {
+            try await LocalDraftClient.generate($0, fixturePort: port)
+        })
+        try await eventually("load before database replacement") { mismatched.snapshot != nil }
+        mismatched.chooseTarget(local.id)
+        mismatched.confirmOffline(true)
+        mismatched.updateInstruction("Respond to the selection.")
+        mismatched.toggle(selectedRecord.id)
+        let foreignPath = work.appendingPathComponent("ForeignBoundaryMemory")
+        let foreign = LocalMemoryStore(directory: foreignPath, key: { try key.use($0) })
+        _ = try await foreign.commit(.add("foreign-fusion-marker"), expected: nil)
+        let filename = "memory.sqlite3"
+        let database = directory.appendingPathComponent(filename)
+        let originalBytes = try Data(contentsOf: database)
+        try Data(contentsOf: foreignPath.appendingPathComponent(filename)).write(to: database)
+        mismatched.requestDraft()
+        try await eventually("wrong library rejected before generation") { mismatched.status != nil && !mismatched.running }
+        try check(try bodies().count == beforeStaleSearch, "A selection reached the wire after a mismatched database restore")
+        try originalBytes.write(to: database)
+        mismatched.dispose()
+
         let removed = try await store.commit(.delete(unrelatedRecord.id), expected: try await store.snapshot().revision)
         _ = try await store.commit(.add(unselectedMarker), expected: removed.revision)
         let baselineAfterSearch = try bodies().count
@@ -878,7 +900,7 @@ struct Fixture {
         draft.requestDraft()
         try await eventually("local wire response") { draft.isReviewing }
         try checkLatest(draft, memory: [selectedMarker])
-        print("Migrated memory search: multiple matches, zero/one/two selected, preview matches wire, edit and delete block stale selections")
+        print("Migrated memory search: multiple matches, preview matches wire, edits, deletions and a mismatched database block stale selections")
         draft.copy(draft.draft!, message: "copied", to: keyBoard)
         try check(keyBoard.string(forType: .string) == draft.draft, "Local copy returns the local draft")
         keyBoard.setString("clipboard-fusion-marker", forType: .string)

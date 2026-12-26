@@ -34,7 +34,7 @@ NEW="$WORK/Current/NotesCopilot.app"
 MOVED="$WORK/Moved/NotesCopilot.app"
 OTHER="$WORK/Other/NotesCopilot.app"
 PROBE="$NEW/Contents/MacOS/NotesCopilot"
-make_bundle "$NEW" local.notescopilot.app src/LocalMemory*.swift
+make_bundle "$NEW" local.notescopilot.app -D NC_LOCAL_MEMORY_TEST src/LocalMemory*.swift
 mkdir -p "$WORK/fresh"
 "$PROBE" "$WORK/fresh" create
 "$PROBE" "$WORK/fresh" read >/dev/null
@@ -57,6 +57,14 @@ for version in v2.19.1 v2.20.0; do
   test "$(sqlite3 -readonly -init /dev/null "$directory/Memory/memory.sqlite3" \
     'PRAGMA integrity_check; SELECT count(*) FROM records;')" = $'ok\n1'
   echo "$version signed upgrade and reopen: full snapshot matches; integrity_check ok; one row"
+  "$binary" "$WORK/fresh" legacy-fenced
+  retry="$directory/FirstWriteRetry"
+  mkdir "$retry"
+  "$PROBE" "$retry" create-interrupted
+  "$binary" "$retry" create-existing
+  test "$("$binary" "$retry" read)" = "$("$PROBE" "$retry" read)"
+  "$binary" "$retry" legacy-fenced
+  echo "$version can make its first save after the new store rolls back its first transaction"
 done
 mkdir -p "$(dirname "$MOVED")"
 ditto "$NEW" "$MOVED"

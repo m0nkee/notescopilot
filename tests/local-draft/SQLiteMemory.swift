@@ -23,14 +23,29 @@ struct SQLiteMemoryFixture {
                 case .importing: stage = "importing"
                 case .imported: stage = "imported"
                 case .fenced: stage = "fenced"
+                case .mutating: stage = "mutating"
                 }
-                if stage == mode { _exit(77) }
+                if stage == mode || "fresh-\(stage)" == mode { _exit(77) }
+                if mode == "fresh-hold", stage == "fenced" {
+                    try Data().write(to: root.appendingPathComponent("ready"))
+                    for _ in 0..<1000 {
+                        if FileManager.default.fileExists(atPath: root.appendingPathComponent("resume").path) { return }
+                        usleep(10_000)
+                    }
+                    throw LocalMemoryError.conflict
+                }
             }
-            _ = try await store.snapshot()
+            if mode.hasPrefix("fresh-") {
+                _ = try await store.commit(.add(text), expected: nil)
+            } else {
+                _ = try await store.snapshot()
+            }
             return
         }
         try await fresh(root)
         try await interruptions(root)
+        try await firstWrites(root)
+        try await restoreBoundaries(root)
         try await migrationErrors(root)
         print("SQLite memory: fresh install, row CRUD, integrity, locking, migration and interruption recovery passed")
     }
@@ -41,6 +56,14 @@ struct SQLiteMemoryFixture {
 
     private static func db(_ directory: URL) -> URL { directory.appendingPathComponent("memory.sqlite3") }
     private static func old(_ directory: URL) -> URL { directory.appendingPathComponent("v1.sealed") }
+
+    private static func fixtureChild(_ directory: URL, mode: String) throws -> Process {
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+        child.arguments = [directory.path, mode]
+        try child.run()
+        return child
+    }
 
     private static func reject(_ expected: LocalMemoryError, _ action: () async throws -> LocalMemorySnapshot) async throws {
         do {
@@ -152,10 +175,7 @@ struct SQLiteMemoryFixture {
             let store = makeStore(directory)
             try LegacyMemoryFixture.write(initial, to: directory, key: key)
             let original = try Data(contentsOf: old(directory))
-            let child = Process()
-            child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
-            child.arguments = [directory.path, mode]
-            try child.run()
+            let child = try fixtureChild(directory, mode: mode)
             child.waitUntilExit()
             precondition(child.terminationStatus == 77, "Missed interruption at \(mode)")
             try inspect(directory, records: items)
@@ -187,6 +207,142 @@ struct SQLiteMemoryFixture {
             try await reject(.corrupt) { try await makeStore(directory).snapshot() }
             precondition(!FileManager.default.fileExists(atPath: db(directory).path))
         }
+    }
+
+    private static func firstWrites(_ root: URL) async throws {
+        let failure = root.appendingPathComponent("FreshRollback")
+        let failedStore = makeStore(failure)
+        await failedStore.onMigration { phase in
+            if case .importing = phase { throw LocalMemoryError.diskFull }
+        }
+        try await reject(.diskFull) { try await failedStore.commit(.add(text), expected: nil) }
+        try await expect(makeStore(failure).snapshot(), .empty)
+        precondition(!FileManager.default.fileExists(atPath: old(failure).path))
+        let blankDB = try sql(db(failure), "PRAGMA user_version; SELECT count(*) FROM sqlite_schema")
+        precondition(blankDB == "0\n0")
+        let clean = makeStore(failure)
+        let first = try await clean.commit(.add(text), expected: nil)
+        try await expect(makeStore(failure).snapshot(), first)
+
+        for phase in ["importing", "imported", "fenced"] {
+            let directory = root.appendingPathComponent("fresh-\(phase)")
+            let child = try fixtureChild(directory, mode: "fresh-\(phase)")
+            child.waitUntilExit()
+            precondition(child.terminationStatus == 77)
+            let store = makeStore(directory)
+            precondition(FileManager.default.fileExists(atPath: old(directory).path) == (phase == "fenced"))
+            if phase == "importing" {
+                try await expect(store.snapshot(), .empty)
+                _ = try await store.commit(.add(text), expected: nil)
+            }
+            let recovered = try await store.snapshot()
+            precondition(recovered.items.map(\.text) == [text] && recovered.revision != nil)
+            try await reject(.conflict) { try await store.commit(.add("stale first writer"), expected: nil) }
+            try inspect(directory, records: recovered.items)
+        }
+
+        let oldWriter = root.appendingPathComponent("FreshThenLegacy")
+        let interrupted = try fixtureChild(oldWriter, mode: "fresh-imported")
+        interrupted.waitUntilExit()
+        precondition(interrupted.terminationStatus == 77 && !FileManager.default.fileExists(atPath: old(oldWriter).path))
+        try LegacyMemoryFixture.write(initial, to: oldWriter, key: key)
+        try await expect(makeStore(oldWriter).snapshot(), initial)
+
+        let racing = root.appendingPathComponent("RacingFirstWrite")
+        let child = try fixtureChild(racing, mode: "fresh-hold")
+        defer { if child.isRunning { child.terminate(); child.waitUntilExit() } }
+        let ready = racing.appendingPathComponent("ready")
+        for _ in 0..<500 {
+            if FileManager.default.fileExists(atPath: ready.path) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        precondition(FileManager.default.fileExists(atPath: ready.path))
+        try await reject(.conflict) { try await makeStore(racing).commit(.add("competing first writer"), expected: nil) }
+        let lock = Process()
+        lock.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+        lock.arguments = ["-batch", "-bail", "-init", "/dev/null", db(racing).path]
+        let commands = Pipe(), output = Pipe()
+        lock.standardInput = commands
+        lock.standardOutput = output
+        try lock.run()
+        defer {
+            try? commands.fileHandleForWriting.close()
+            lock.waitUntilExit()
+        }
+        try commands.fileHandleForWriting.write(contentsOf: Data("BEGIN IMMEDIATE;\n.shell echo held\n".utf8))
+        precondition(output.fileHandleForReading.readData(ofLength: 5) == Data("held\n".utf8))
+        try Data().write(to: racing.appendingPathComponent("resume"))
+        child.waitUntilExit()
+        precondition(child.terminationStatus == 0, "The first write tried to use SQLite after the fence")
+        try commands.fileHandleForWriting.write(contentsOf: Data("ROLLBACK;\n.quit\n".utf8))
+        lock.waitUntilExit()
+        let reopened = try await makeStore(racing).snapshot()
+        precondition(reopened.items.map(\.text) == [text])
+        print("SQLite first write: rollback before fence, all interruption phases, legacy writer recovery and real post-fence contention passed")
+    }
+
+    private static func restoreBoundaries(_ root: URL) async throws {
+        let directory = root.appendingPathComponent("Restored")
+        let foreign = root.appendingPathComponent("Foreign")
+        try LegacyMemoryFixture.write(initial, to: directory, key: key)
+        let store = makeStore(directory)
+        try await expect(store.snapshot(), initial)
+        let backup = try Data(contentsOf: db(directory))
+        let bound = try Data(contentsOf: old(directory))
+        let other = try await makeStore(foreign).commit(.add("Other library, same key"), expected: nil)
+        let otherDB = try Data(contentsOf: db(foreign))
+        try otherDB.write(to: db(directory))
+        try await reject(.corrupt) { try await store.snapshot() }
+        try await reject(.corrupt) { try await store.commit(.clear, expected: other.revision) }
+        let untouched = try Data(contentsOf: db(directory))
+        let originalFence = try Data(contentsOf: old(directory))
+        precondition(untouched == otherDB && originalFence == bound)
+        try backup.write(to: db(directory))
+        try FileManager.default.removeItem(at: old(directory))
+        try await reject(.corrupt) { try await store.snapshot() }
+        precondition(FileManager.default.createFile(atPath: old(directory).path, contents: bound,
+                                                    attributes: [.posixPermissions: 0o600]))
+        try await expect(store.snapshot(), initial)
+
+        let paired = root.appendingPathComponent("RestoredPair")
+        try FileManager.default.copyItem(at: directory, to: paired)
+        try await expect(makeStore(paired).snapshot(), initial)
+
+        await store.onMigration { phase in
+            if case .mutating = phase { throw LocalMemoryError.diskFull }
+        }
+        try await reject(.diskFull) { try await store.commit(.clear, expected: initial.revision) }
+        try await expect(makeStore(directory).snapshot(), initial)
+        let rebound = try Data(contentsOf: old(directory))
+        precondition(rebound == bound, "A failed clear changed the fence")
+        await store.onMigration { _ in }
+        let cleared = try await store.commit(.clear, expected: initial.revision)
+        try await expect(makeStore(directory).snapshot(), cleared)
+        precondition(cleared.items.isEmpty)
+        let last = try await store.commit(.add("Last entry"), expected: cleared.revision)
+        let deleted = try await store.commit(.delete(last.items[0].id), expected: last.revision)
+        try await expect(makeStore(directory).snapshot(), deleted)
+        let count = try sql(db(directory), "PRAGMA integrity_check; SELECT count(*) FROM records")
+        precondition(count == "ok\n0" && deleted.items.isEmpty)
+        let afterDeletion = try Data(contentsOf: db(directory))
+        let finalFence = try Data(contentsOf: old(directory))
+        precondition(finalFence == bound, "Normal changes must write only SQLite")
+
+        // An older complete SQLite snapshot from the same library retains the
+        // same identity. Its external restoration is outside SQLite's transactions.
+        try backup.write(to: db(directory))
+        try await expect(store.snapshot(), initial)
+        try afterDeletion.write(to: db(directory))
+        try await expect(store.snapshot(), deleted)
+
+        // A marker written by the first SQLite preview is bound on first open.
+        try Data("NCMEM\u{02}SQLITE".utf8).write(to: old(directory))
+        try await expect(store.snapshot(), deleted)
+        let upgradedFence = try Data(contentsOf: old(directory))
+        precondition(upgradedFence.count == bound.count)
+        try otherDB.write(to: db(directory))
+        try await reject(.corrupt) { try await store.snapshot() }
+        print("SQLite restore boundary: foreign and missing fence rejected, consistent pair restored, clear rollback and last deletion passed")
     }
 
     private static func migrationErrors(_ root: URL) async throws {

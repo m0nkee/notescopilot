@@ -72,14 +72,15 @@ actor LocalMemoryStore {
     private static let databaseFile = "memory.sqlite3"
     private static let magic = Data("NCMEM".utf8)
     private static let legacyHeader = magic + Data([1])
-    // A valid-looking future header makes v2.19.1/v2.20.0 refuse both reads and writes.
-    private static let cutover = magic + Data([2]) + Data("SQLITE".utf8)
+    // A future header makes v2.19.1/v2.20.0 refuse both reads and writes.
+    private static let cutoverHeader = magic + Data([2]) + Data("SQLITE".utf8)
+    private static let preparedCutover = ".sqlite-cutover"
     private static let maxLegacySize = 256 * 1024
     private let directory: URL
     private let key: @Sendable (Bool) throws -> SymmetricKey
 
     #if NC_LOCAL_MEMORY_TEST
-    enum Checkpoint { case importing, imported, fenced }
+    enum Checkpoint { case importing, imported, fenced, mutating }
     private var checkpoint: (Checkpoint) throws -> Void = { _ in }
 
     func onMigration(_ checkpoint: @escaping @Sendable (Checkpoint) throws -> Void) {
@@ -103,65 +104,135 @@ actor LocalMemoryStore {
     private func access(change: LocalMemoryChange?, expected: UUID?) throws -> LocalMemorySnapshot {
         guard let fd = try openDirectory(create: change != nil) else { return .empty }
         defer { close(fd) }
-        let legacy = try legacyBytes(at: fd)
+        let legacy = try memoryFile(Self.legacyFile, at: fd)
+        let fence = legacy.flatMap { $0.starts(with: Self.cutoverHeader) ? $0 : nil }
         let existing = try checkDatabaseFiles(at: fd) ? openDatabase(at: fd) : nil
-        let initialized = try existing?.hasSchema() ?? false
-        var verifiedSource: LocalMemorySnapshot?
-        let encryptionKey: SymmetricKey
-        if initialized {
-            encryptionKey = try key(false)
-        } else if legacy == Self.cutover {
-            throw LocalMemoryError.corrupt
-        } else if let legacy {
-            let source = try decodeLegacy(legacy)
-            encryptionKey = source.key
-            verifiedSource = source.snapshot
-        } else {
-            guard let change else { return .empty }
-            // Validate before creating a key or database for a new library.
-            _ = try Self.mutation(change, expected: expected, current: .empty)
-            encryptionKey = try key(true)
+        if let database = existing, try database.hasSchema() {
+            let key = try key(false)
+            let metadata = try database.metadata(key: key)
+            let bound: Data
+            if let fence {
+                bound = metadata.active && fence != Self.cutoverHeader
+                    ? fence : try finishMigration(database, fence: fence, at: fd, key: key)
+            } else {
+                let current = try database.transaction { try database.contents(key: key) }
+                let prepared = try metadata.active ? recoverPrepared(current, at: fd, key: key) : nil
+                if let legacy {
+                    // Until the legacy path is fenced, the last valid old commit wins.
+                    let source = try decodeLegacy(legacy, key: key).snapshot
+                    if metadata.active || source != current.snapshot {
+                        try importSnapshot(source, database: database, replacing: metadata.identity, key: key)
+                    }
+                    bound = try finishMigration(database, fence: nil, at: fd, key: key)
+                } else if let prepared {
+                    try publishCutover(at: fd)
+                    bound = prepared
+                } else {
+                    // The first SQLite preview could leave an empty provisional
+                    // database before it attempted its first mutation.
+                    guard current.snapshot == .empty else { throw LocalMemoryError.corrupt }
+                    guard let change else { return .empty }
+                    let first = try Self.firstSnapshot(change, expected: expected)
+                    return try create(first, database: database, replacing: metadata.identity, at: fd, key: key)
+                }
+            }
+            return try access(database, change: change, expected: expected, fence: bound, key: key)
         }
 
-        let database = try existing ?? openDatabase(at: fd)
-        if try !initialized || !database.metadata(key: encryptionKey).active {
-            // The committed import is provisional until the legacy path is fenced.
-            // An old process may have saved after an interruption before the fence.
-            if legacy != Self.cutover {
-                if initialized {
-                    let source = try legacy.map { try decodeLegacy($0, key: encryptionKey).snapshot }
-                    let initial = try database.transaction {
-                        try database.contents(key: encryptionKey).snapshot
-                    }
-                    guard source != nil || initial == .empty else { throw LocalMemoryError.corrupt }
-                    if let source, source != initial {
-                        try importSnapshot(source, database: database, key: encryptionKey)
-                    }
-                } else {
-                    try importSnapshot(verifiedSource ?? .empty, database: database, key: encryptionKey)
-                }
-                try installCutover(at: fd)
-            }
-            // Sync the directory even when resuming after the atomic rename.
+        guard fence == nil else { throw LocalMemoryError.corrupt }
+        if let legacy {
+            let source = try decodeLegacy(legacy)
+            let database = try existing ?? openDatabase(at: fd)
+            try importSnapshot(source.snapshot, database: database, replacing: nil, key: source.key)
+            let bound = try finishMigration(database, fence: nil, at: fd, key: source.key)
+            return try access(database, change: change, expected: expected, fence: bound, key: source.key)
+        }
+        guard let change else { return .empty }
+        let first = try Self.firstSnapshot(change, expected: expected)
+        let key = try key(true)
+        return try create(first, database: existing ?? openDatabase(at: fd), replacing: nil, at: fd, key: key)
+    }
+
+    private func recoverPrepared(_ contents: LocalMemoryDatabase.Contents, at fd: Int32, key: SymmetricKey) throws -> Data {
+        // Only a durable prepared marker for this committed first write
+        // permits recovery without a published marker.
+        guard let prepared = try memoryFile(Self.preparedCutover, at: fd) else { throw LocalMemoryError.corrupt }
+        try Self.verifyCutover(prepared, identity: contents.metadata.identity, key: key)
+        return prepared
+    }
+
+    private func access(_ database: LocalMemoryDatabase, change: LocalMemoryChange?, expected: UUID?,
+                        fence: Data, key: SymmetricKey) throws -> LocalMemorySnapshot {
+        try database.transaction(writing: change != nil) {
+            let current = try database.contents(key: key)
+            guard current.metadata.active else { throw LocalMemoryError.corrupt }
+            try Self.verifyCutover(fence, identity: current.metadata.identity, key: key)
+            guard let change else { return current.snapshot }
+            let mutation = try Self.mutation(change, expected: expected, current: current.snapshot)
+            let result = try database.apply(mutation, current: current, key: key)
+            #if NC_LOCAL_MEMORY_TEST
+            try checkpoint(.mutating)
+            #endif
+            return result
+        }
+    }
+
+    private static func firstSnapshot(_ change: LocalMemoryChange, expected: UUID?) throws -> LocalMemorySnapshot {
+        let mutation = try mutation(change, expected: expected, current: .empty)
+        switch mutation {
+        case .add(let record): return LocalMemorySnapshot(revision: UUID(), items: [record])
+        case .clear: return LocalMemorySnapshot(revision: UUID(), items: [])
+        case .edit, .delete: throw LocalMemoryError.conflict
+        }
+    }
+
+    private func create(_ first: LocalMemorySnapshot, database: LocalMemoryDatabase, replacing identity: UUID?,
+                        at fd: Int32, key: SymmetricKey) throws -> LocalMemorySnapshot {
+        try database.transaction(writing: true) {
+            try database.seed(first, replacing: identity, active: true, key: key)
+            let verified = try database.contents(key: key)
+            guard verified.snapshot == first else { throw LocalMemoryError.corrupt }
+            _ = try prepareCutover(identity: verified.metadata.identity, at: fd, key: key)
+            #if NC_LOCAL_MEMORY_TEST
+            try checkpoint(.importing)
+            #endif
+        }
+        #if NC_LOCAL_MEMORY_TEST
+        try checkpoint(.imported)
+        #endif
+        try publishCutover(at: fd)
+        #if NC_LOCAL_MEMORY_TEST
+        try checkpoint(.fenced)
+        #endif
+        // The first mutation and schema already committed together. Publishing
+        // the fence requires no further SQLite write or lock acquisition.
+        return first
+    }
+
+    private func finishMigration(_ database: LocalMemoryDatabase, fence: Data?,
+                                 at fd: Int32, key: SymmetricKey) throws -> Data {
+        let current = try database.transaction { try database.contents(key: key) }
+        let bound: Data
+        if let fence, fence != Self.cutoverHeader {
+            try Self.verifyCutover(fence, identity: current.metadata.identity, key: key)
             guard fsync(fd) == 0 else { throw Self.writeError(errno) }
+            bound = fence
+        } else {
+            bound = try prepareCutover(identity: current.metadata.identity, at: fd, key: key)
+            try publishCutover(at: fd)
+        }
+        if !current.metadata.active {
             #if NC_LOCAL_MEMORY_TEST
             try checkpoint(.fenced)
             #endif
             try database.transaction(writing: true) {
-                var contents = try database.contents(key: encryptionKey)
-                contents.metadata.active = true
-                try database.save(contents.metadata, key: encryptionKey)
+                var verified = try database.contents(key: key)
+                try Self.verifyCutover(bound, identity: verified.metadata.identity, key: key)
+                verified.metadata.active = true
+                try database.save(verified.metadata, key: key)
             }
-        } else {
-            guard legacy == Self.cutover else { throw LocalMemoryError.corrupt }
         }
-
-        return try database.transaction(writing: change != nil) {
-            let current = try database.contents(key: encryptionKey)
-            guard let change else { return current.snapshot }
-            let mutation = try Self.mutation(change, expected: expected, current: current.snapshot)
-            return try database.apply(mutation, current: current, key: encryptionKey)
-        }
+        return bound
     }
 
     private static func mutation(_ change: LocalMemoryChange, expected: UUID?,
@@ -188,10 +259,9 @@ actor LocalMemoryStore {
     }
 
     private func importSnapshot(_ snapshot: LocalMemorySnapshot, database: LocalMemoryDatabase,
-                                key: SymmetricKey) throws {
-        let replacing = try database.hasSchema()
+                                replacing identity: UUID?, key: SymmetricKey) throws {
         try database.transaction(writing: true) {
-            try database.seed(snapshot, replacing: replacing, key: key)
+            try database.seed(snapshot, replacing: identity, active: false, key: key)
             guard try database.contents(key: key).snapshot == snapshot else { throw LocalMemoryError.corrupt }
             #if NC_LOCAL_MEMORY_TEST
             try checkpoint(.importing)
@@ -276,8 +346,8 @@ actor LocalMemoryStore {
             && info.st_uid == geteuid() && info.st_nlink == 1
     }
 
-    private func legacyBytes(at directoryFD: Int32) throws -> Data? {
-        let fd = openat(directoryFD, Self.legacyFile, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+    private func memoryFile(_ file: String, at directoryFD: Int32) throws -> Data? {
+        let fd = openat(directoryFD, file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         if fd == -1, errno == ENOENT { return nil }
         guard fd >= 0 else { throw LocalMemoryError.readFailed }
         defer { close(fd) }
@@ -316,25 +386,51 @@ actor LocalMemoryStore {
         }
     }
 
-    private func installCutover(at directoryFD: Int32) throws {
-        let temporary = ".sqlite-cutover"
+    private static func verifyCutover(_ bytes: Data, identity: UUID, key: SymmetricKey) throws {
+        guard bytes.starts(with: cutoverHeader), bytes.count == cutoverHeader.count + 36 + 28 else {
+            throw LocalMemoryError.corrupt
+        }
+        do {
+            let box = try AES.GCM.SealedBox(combined: bytes.dropFirst(cutoverHeader.count))
+            let decoded = try AES.GCM.open(box, using: key, authenticating: cutoverHeader)
+            guard decoded == Data(identity.uuidString.utf8) else { throw LocalMemoryError.corrupt }
+        } catch {
+            throw LocalMemoryError.corrupt
+        }
+    }
+
+    private func prepareCutover(identity: UUID, at directoryFD: Int32, key: SymmetricKey) throws -> Data {
+        let sealed = try AES.GCM.seal(Data(identity.uuidString.utf8), using: key, authenticating: Self.cutoverHeader)
+        guard let payload = sealed.combined else { throw LocalMemoryError.writeFailed }
+        let bytes = Self.cutoverHeader + payload
+        let temporary = Self.preparedCutover
         if try privateFile(temporary, at: directoryFD) != nil {
             guard unlinkat(directoryFD, temporary, 0) == 0 else { throw Self.writeError(errno) }
         }
         let fd = openat(directoryFD, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw Self.writeError(errno) }
+        var ready = false
         defer {
             close(fd)
-            unlinkat(directoryFD, temporary, 0)
+            if !ready { unlinkat(directoryFD, temporary, 0) }
         }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-        do { try handle.write(contentsOf: Self.cutover) } catch let error as NSError {
+        do { try handle.write(contentsOf: bytes) } catch let error as NSError {
             if error.domain == NSCocoaErrorDomain && error.code == NSFileWriteOutOfSpaceError {
                 throw LocalMemoryError.diskFull
             }
             throw LocalMemoryError.writeFailed
         }
-        guard fsync(fd) == 0, renameat(directoryFD, temporary, directoryFD, Self.legacyFile) == 0 else {
+        guard fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0, fsync(directoryFD) == 0 else {
+            throw Self.writeError(errno)
+        }
+        ready = true
+        return bytes
+    }
+
+    private func publishCutover(at directoryFD: Int32) throws {
+        guard renameat(directoryFD, Self.preparedCutover, directoryFD, Self.legacyFile) == 0,
+              fsync(directoryFD) == 0 else {
             throw Self.writeError(errno)
         }
     }
