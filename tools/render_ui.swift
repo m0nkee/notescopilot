@@ -133,7 +133,7 @@ struct RenderUI {
         var accepted: [SlashCommand] = []
         let promptView = PromptTextView(
             text: Binding(get: { prompt }, set: { prompt = $0 }), commands: { buildSlashCommands() },
-            onSuggestions: { list, reset in
+            onSuggestions: { list, reset, _ in
                 suggestions = list
                 if let reset { selectedIndex = reset }
             },
@@ -282,7 +282,7 @@ struct RenderUI {
         var suggestions: [SlashCommand] = []
         let promptView = PromptTextView(
             text: Binding(get: { prompt }, set: { prompt = $0 }), commands: { buildSlashCommands() },
-            onSuggestions: { list, _ in suggestions = list }, onMove: { _ in }, onAccept: { _ in }, onRun: {},
+            onSuggestions: { list, _, _ in suggestions = list }, onMove: { _ in }, onAccept: { _ in }, onRun: {},
             onCancelSuggestions: { suggestions = [] }, selectedIndex: { 0 })
         let coordinator = promptView.makeCoordinator()
         let textView = NSTextView()

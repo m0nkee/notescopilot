@@ -70,6 +70,9 @@ final class SlashSuggestPanel: NSObject, NSWindowDelegate {
     private var items: [SlashCommand] = []
     private var rows: [Row] = []
     private var displayedLocale: Locale?
+    private var awaitingTemplateScan = false
+    private var requiresChoice = false
+    private var presentationID = UUID()
     /// 当前查询串（如 "/polish"），选中执行时删除它
     private var query = ""
     private var target: NotesBridge.SelectionSnapshot?
@@ -82,19 +85,64 @@ final class SlashSuggestPanel: NSObject, NSWindowDelegate {
     /// 这期间轮询仍能读到旧文本，不抑制会重新弹面板
     private var suppressUntil: Date?
 
-    var isVisible: Bool { panel?.isVisible ?? false }
+    var isVisible: Bool {
+        #if NC_APP_TEST
+        if fixtureHost != nil { return fixtureVisible }
+        #endif
+        return panel?.isVisible ?? false
+    }
+
+    #if NC_APP_TEST
+    struct FixtureHost {
+        let snapshot: () -> NotesBridge.SelectionSnapshot?
+        let scanning: () -> Bool
+        let dispatch: (SlashCommand, NotesBridge.SelectionSnapshot, String) -> Void
+    }
+    var fixtureHost: FixtureHost?
+    private var fixtureVisible = false
+    var fixtureContent: NSView? { panel?.contentView }
+    var fixtureTable: NSTableView? { tableView }
+    #endif
+
+    private var hostIsActive: Bool {
+        #if NC_APP_TEST
+        if fixtureHost != nil { return true }
+        #endif
+        return NotesBridge.isFrontmostNotes() && Self.slashEnabled
+    }
+
+    private func readHostTarget() -> NotesBridge.SelectionSnapshot? {
+        #if NC_APP_TEST
+        if let fixtureHost { return fixtureHost.snapshot() }
+        #endif
+        return NotesBridge.shared.readTextSnapshot()
+    }
+
+    private func targetIsCurrent(_ target: NotesBridge.SelectionSnapshot) -> Bool {
+        #if NC_APP_TEST
+        if let fixtureHost { return fixtureHost.snapshot()?.matches(target) == true }
+        #endif
+        return NotesBridge.shared.isCurrent(target)
+    }
 
     // MARK: - 外部接口（AXSlashWatcher 轮询驱动）
 
-    func update(items newItems: [SlashCommand], query newQuery: String, cursorRect: CGRect?) {
-        guard NotesBridge.isFrontmostNotes(), Self.slashEnabled else { hide(); return }
+    func update(query newQuery: String, cursorRect: CGRect?, requiresConfirmation: Bool = false) {
+        guard hostIsActive else { hide(); return }
         if dismissedQuery == newQuery { return }
         dismissedQuery = nil
         if let until = suppressUntil, Date() < until { return }
         suppressUntil = nil
-        guard let target = NotesBridge.shared.readTextSnapshot() else { hide(); return }
-        let queryChanged = query != newQuery
-        let sameItems = itemsEqual(newItems)
+        guard let target = readHostTarget() else { hide(); return }
+        let commands = buildSlashCommands()
+        let newItems = SlashQuery.candidates(for: newQuery, commands: commands, limit: 8)
+        let scanning = isScanningTemplates
+        let explicit = requiresConfirmation || SlashQuery.requiresExplicitSelection(newQuery, commands: commands)
+        let changed = query != newQuery || self.target?.matches(target) != true ||
+            items.map(\.id) != newItems.map(\.id) || requiresChoice != explicit || awaitingTemplateScan != scanning
+        requiresChoice = explicit
+        awaitingTemplateScan = scanning
+        if changed { presentationID = UUID() }
         let locale = L10n.shared.locale
         self.target = target
         self.query = newQuery
@@ -103,7 +151,7 @@ final class SlashSuggestPanel: NSObject, NSWindowDelegate {
         rows = Self.buildRows(items)
         refreshKeyboardHint()
         // 内容未变且面板已在：仅跟随光标移动，避免每 120ms 重绘
-        if !queryChanged, sameItems, displayedLocale == locale, let p = panel, p.isVisible {
+        if !changed, displayedLocale == locale, isVisible {
             relocateIfNeeded(cursorRect)
             return
         }
@@ -123,8 +171,8 @@ final class SlashSuggestPanel: NSObject, NSWindowDelegate {
         suppressSelection = true
         displayedLocale = locale
         tableView?.reloadData()
-        if queryChanged || !sameItems || !panel.isVisible {
-            selectedRow = Self.initialCmdRow(for: newQuery, rows: rows)
+        if changed || !isVisible {
+            selectedRow = scanning || requiresConfirmation ? nil : Self.initialCmdRow(for: newQuery, rows: rows, commands: commands)
         }
         if let selectedRow {
             tableView?.selectRowIndexes(IndexSet(integer: selectedRow), byExtendingSelection: false)
@@ -133,7 +181,10 @@ final class SlashSuggestPanel: NSObject, NSWindowDelegate {
         }
         suppressSelection = false
         refreshKeyboardHint()
-        if !panel.isVisible {
+        #if NC_APP_TEST
+        if fixtureHost != nil { fixtureVisible = true; return }
+        #endif
+        if !isVisible {
             // nonactivating + canHide 取消：show 不夺焦点、Esc 不自动隐藏
             panel.orderFront(nil)
             NCLog.log("建议面板弹出：\(items.count) 项，查询 \(newQuery)")
@@ -141,6 +192,10 @@ final class SlashSuggestPanel: NSObject, NSWindowDelegate {
     }
 
     func hide() {
+        presentationID = UUID()
+        #if NC_APP_TEST
+        fixtureVisible = false
+        #endif
         panel?.orderOut(nil)
         failurePanel?.close()
         failurePanel = nil
@@ -172,10 +227,18 @@ final class SlashSuggestPanel: NSObject, NSWindowDelegate {
     }
 
     /// 点选/回车执行捕获的命令，是否清理由统一执行入口决定。
-    private func perform(_ cmd: SlashCommand) {
-        guard NotesBridge.isFrontmostNotes(), Self.slashEnabled,
-              let target, NotesBridge.shared.isCurrent(target) else { hide(); return }
+    private func perform(_ cmd: SlashCommand, presentation: UUID) {
+        guard presentation == presentationID, !awaitingTemplateScan, !isScanningTemplates,
+              buildSlashCommands().contains(where: { $0.id == cmd.id }) else { return }
+        guard hostIsActive, let target, targetIsCurrent(target) else { hide(); return }
         let deleteCount = query.count
+        #if NC_APP_TEST
+        if let fixtureHost {
+            hide()
+            fixtureHost.dispatch(cmd, target, query)
+            return
+        }
+        #endif
         hide()
         suppressUntil = Date().addingTimeInterval(1.5)
         NCLog.log("建议面板执行：\(cmd.name)")
@@ -189,11 +252,7 @@ final class SlashSuggestPanel: NSObject, NSWindowDelegate {
     }
 
     /// 分类名打开列表后需先用方向键选中，直接回车只保持列表展开。
-    nonisolated static func initialCmdRow(for query: String, rows: [Row]) -> Int? {
-        let commands = rows.compactMap { row -> SlashCommand? in
-            if case .cmd(let command) = row { return command }
-            return nil
-        }
+    nonisolated static func initialCmdRow(for query: String, rows: [Row], commands: [SlashCommand]) -> Int? {
         return SlashQuery.requiresExplicitSelection(query, commands: commands) ? nil : rows.firstIndex { !$0.isHeader }
     }
 
@@ -212,23 +271,27 @@ final class SlashSuggestPanel: NSObject, NSWindowDelegate {
 
     /// 可见时接管 ↑↓/⏎/esc；返回 true = 已消费（吞掉事件，不透传给 Notes）
     func routeKeyIfVisible(_ code: CGKeyCode) -> Bool {
-        guard NotesBridge.isFrontmostNotes(), Self.slashEnabled else { hide(); return false }
-        guard panel?.isVisible == true, !rows.isEmpty, !Self.isIMEComposing else { return false }
+        guard hostIsActive else { hide(); return false }
+        guard isVisible, !rows.isEmpty, !isComposing else { return false }
         switch code {
         case 125:   // ↓
+            guard !awaitingTemplateScan, !isScanningTemplates else { return true }
             moveSelection(+1); return true
         case 126:   // ↑
+            guard !awaitingTemplateScan, !isScanningTemplates else { return true }
             moveSelection(-1); return true
         case 36:    // ⏎
+            guard !awaitingTemplateScan, !isScanningTemplates else { return true }
             if let selectedRow, rows.indices.contains(selectedRow), case .cmd(let c) = rows[selectedRow] {
                 if case .insertOutput = c.action { return false }
                 #if NC_APP
                 if case .saveAsNote = c.action, (NSApp.delegate as? AppDelegate)?.engine.canSaveOutput != true { return false }
                 #endif
-                DispatchQueue.main.async { self.perform(c) }
+                let presentation = presentationID
+                DispatchQueue.main.async { self.perform(c, presentation: presentation) }
                 return true
             }
-            return SlashQuery.isCategory(query)
+            return requiresChoice
         case 53:    // esc：关闭面板，并抑制重弹（用户明确关闭后，光标前残留的 / 不应马上弹回）
             dismissedQuery = query
             hide(); return true
@@ -242,6 +305,24 @@ final class SlashSuggestPanel: NSObject, NSWindowDelegate {
         return defaults.object(forKey: "nc.slash.global") == nil || defaults.bool(forKey: "nc.slash.global")
     }
 
+    private var isScanningTemplates: Bool {
+        #if NC_APP_TEST
+        if let fixtureHost { return fixtureHost.scanning() }
+        #endif
+        #if NC_APP
+        return (NSApp.delegate as? AppDelegate)?.isCheckingNotesTemplateCommands == true
+        #else
+        return false
+        #endif
+    }
+
+    private var isComposing: Bool {
+        #if NC_APP_TEST
+        if fixtureHost != nil { return false }
+        #endif
+        return Self.isIMEComposing
+    }
+
     private func moveSelection(_ delta: Int) {
         guard let next = Self.nextCmdRow(from: selectedRow, delta: delta, rows: rows) else { return }
         selectedRow = next
@@ -253,13 +334,6 @@ final class SlashSuggestPanel: NSObject, NSWindowDelegate {
     }
 
     // MARK: - 面板构建
-
-    private func itemsEqual(_ newItems: [SlashCommand]) -> Bool {
-        guard newItems.count == items.count else { return false }
-        return zip(items, newItems).allSatisfy { a, b in
-            a.id == b.id || (a.alias == b.alias && a.name == b.name && a.detail == b.detail && a.group == b.group)
-        }
-    }
 
     private func buildPanel(width: CGFloat) {
         let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: width, height: 240),
@@ -293,7 +367,7 @@ final class SlashSuggestPanel: NSObject, NSWindowDelegate {
         table.dataSource = self
         table.onRowMouseDown = { [weak self] row in
             guard let self, self.rows.indices.contains(row), case .cmd(let c) = self.rows[row] else { return }
-            self.perform(c)
+            self.perform(c, presentation: self.presentationID)
         }
         let col = NSTableColumn(identifier: .init("cmd"))
         col.width = width
@@ -340,6 +414,10 @@ final class SlashSuggestPanel: NSObject, NSWindowDelegate {
     }
 
     private func refreshKeyboardHint() {
+        if awaitingTemplateScan {
+            keyboardHint?.stringValue = L10n.text("Loading Notes templates…")
+            return
+        }
         keyboardHint?.stringValue = KeywordListener.shared.isRunning
             ? (SlashQuery.isCategory(query) && selectedRow == nil
                 ? L10n.text("↑↓ Select first  ⏎ Run  Esc Close  Click to run")
@@ -551,15 +629,15 @@ extension SlashSuggestPanel: NSTableViewDataSource, NSTableViewDelegate {
         !(rows.indices.contains(row) && rows[row].isHeader)
     }
 
-    /// 单击选中即执行（suppressSelection 区分程序性选择）
+    /// Accessibility selection changes the highlighted row. Only Return or a
+    /// mouse press commits it; reloading a table never invokes a command.
     func tableViewSelectionDidChange(_ notification: Notification) {
-        guard !suppressSelection,
+        guard !suppressSelection, !awaitingTemplateScan, !isScanningTemplates,
               let tv = notification.object as? NSTableView,
               tv == tableView,
               let row = tv.selectedRowIndexes.first,
-              rows.indices.contains(row), case .cmd(let cmd) = rows[row] else { return }
-        // 键盘导航已同步 selectedRow；selection 与 selectedRow 一致时跳过（避免双触发）
+              rows.indices.contains(row), case .cmd = rows[row] else { return }
         selectedRow = row
-        perform(cmd)
+        refreshKeyboardHint()
     }
 }
