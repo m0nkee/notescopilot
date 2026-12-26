@@ -300,9 +300,15 @@ struct SelectionToolsView: View {
                 generationActions
             }
             if model.localDraft == nil, model.phase == .review {
-                ViewThatFits(in: .horizontal) {
-                    reviewActions(compact: false)
-                    reviewActions(compact: true)
+                Group {
+                    if model.confirmingDetachedDiscard {
+                        detachedDiscardConfirmation
+                    } else {
+                        ViewThatFits(in: .horizontal) {
+                            reviewActions(compact: false)
+                            reviewActions(compact: true)
+                        }
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .trailing)
                 .disabled(model.writing)
@@ -558,7 +564,10 @@ struct SelectionToolsView: View {
             if model.explaining && !model.isChromeSession && model.hasSentExplain {
                 explainContext
             }
-            if model.isChromeSession {
+            if model.isDetachedBrowserReview {
+                Text(L10n.text("The browser session ended. Your edited draft is available to copy."))
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if model.isChromeSession {
                 Text(model.browserFieldReviewHint)
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -639,7 +648,7 @@ struct SelectionToolsView: View {
                     .frame(minHeight: 44, idealHeight: 124, maxHeight: .infinity)
                     .scrollContentBackground(.hidden)
                     .background(.background.opacity(0.5), in: RoundedRectangle(cornerRadius: 5))
-                    .disabled(model.writing)
+                    .disabled(model.writing || model.confirmingDetachedDiscard)
                     .accessibilityLabel(L10n.text("Edit AI Result"))
                     .accessibilityHint(L10n.text("Press Esc to preview your edits"))
                 }
@@ -648,9 +657,24 @@ struct SelectionToolsView: View {
         }
     }
 
+    private var detachedDiscardConfirmation: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(L10n.text("Discard your edited draft?")).font(.caption)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 6) {
+                Button(L10n.text("Cancel"), action: model.cancelDetachedDiscard)
+                Spacer(minLength: 4)
+                Button(L10n.text("Discard Draft"), role: .destructive, action: model.discardDetachedDraft)
+            }
+            .buttonStyle(.bordered)
+        }
+        .padding(8)
+        .background(.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+    }
+
     private func reviewActions(compact: Bool) -> some View {
         HStack(spacing: compact ? 4 : 6) {
-            if model.needsConfiguration && model.result.isEmpty && !model.isChromeSession {
+            if model.needsConfiguration && model.result.isEmpty && !model.isChromeSession && !model.isDetachedBrowserReview {
                 Button(L10n.text("Model Settings…")) {
                     model.hide()
                     NotificationCenter.default.post(name: .init("nc.openSettings"), object: nil)

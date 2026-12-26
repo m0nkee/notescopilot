@@ -546,6 +546,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     private(set) var isDetachedBrowserReview = false
+    @Published private(set) var confirmingDetachedDiscard = false
     private var detachedReviewClosed: (() -> Void)?
     private var chromeTarget: ChromeTarget?
     private var insertionTarget: InstructionInsertionTarget?
@@ -699,7 +700,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     var result: String { request.resultText }
     var resultEdited: Bool { request.resultEdited }
     var reviewModes: [ReviewMode] {
-        guard phase == .review, !result.isEmpty || resultEdited else { return [] }
+        guard phase == .review, isDetachedBrowserReview || !result.isEmpty || resultEdited else { return [] }
         return original.isEmpty || result.isEmpty ? [.preview, .edit] : [.preview, .edit, .original, .changes]
     }
 
@@ -710,7 +711,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         if reviewMode == .edit && mode != .edit { panel?.makeFirstResponder(nil) }
         reviewMode = (mode == .changes || mode == .original) && reviewMode == mode ? .preview : mode
         if mode == .edit {
-            panel?.cancelEditing = { [weak self] in self?.selectReviewMode(.preview) }
+            panel?.cancelEditing = { [weak self] in self?.escape() }
             panel?.focusResultEditor()
         } else { panel?.cancelEditing = nil }
         return true
@@ -926,6 +927,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
 
     private func resetSession() {
         isDetachedBrowserReview = false
+        confirmingDetachedDiscard = false
         let detachedReviewClosed = self.detachedReviewClosed
         self.detachedReviewClosed = nil
         removeLocalDraftDisabledObserver()
@@ -1041,6 +1043,10 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     // Closing a tool leaves the source selection intact. Wait for the next
     // gesture before offering it again; retain no excerpt while dismissed.
     func dismiss() {
+        if isDetachedBrowserReview {
+            confirmingDetachedDiscard = true
+            return
+        }
         if let localDraft {
             closeWritingToolsWithLocalDraft = true
             localDraft.closeRequested(close: completeLocalDraftClose)
@@ -1058,6 +1064,23 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         }
         hide()
         dismissedSource = source
+    }
+
+    func cancelDetachedDiscard() {
+        guard confirmingDetachedDiscard else { return }
+        confirmingDetachedDiscard = false
+        if reviewMode == .edit { panel?.focusResultEditor() }
+    }
+
+    func discardDetachedDraft() {
+        guard isDetachedBrowserReview, confirmingDetachedDiscard else { return }
+        hide()
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard sender === panel, isDetachedBrowserReview else { return true }
+        dismiss()
+        return false
     }
 
     func isWaitingAfterDismissal(in front: NSRunningApplication?, candidate: TextSelectionAnchor?) -> Bool {
@@ -1246,7 +1269,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     /// only the review draft in memory, with no source, pending response or write route.
     @discardableResult
     func keepEditedBrowserReview(onClose: (() -> Void)? = nil) -> Bool {
-        guard isChromeSession, resultEdited, ResultWriteAction.hasOutput(result) else { return false }
+        guard isChromeSession, resultEdited else { return false }
         preserveEditedLocalDraft()
         let text = result
         let mode = reviewMode
@@ -1257,7 +1280,6 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         request.keepEditedDraftForCopy(text)
         userSize = size
         reviewMode = mode == .edit ? .edit : .preview
-        status = L10n.text("The browser session ended. Your edited draft is available to copy.")
         present(.review)
         return true
     }
@@ -1323,7 +1345,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func performToolKey(_ key: String) -> Bool {
-        guard localDraft == nil else { return false }
+        guard localDraft == nil, !confirmingDetachedDiscard else { return false }
         switch phase {
         case .menu:
             if key == SelectionKeyPanel.instructionKey { return panel?.focusInstruction() == true }
@@ -1413,7 +1435,8 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     private func escape() {
-        if localDraft != nil { closeLocalDraft() }
+        if confirmingDetachedDiscard { cancelDetachedDiscard() }
+        else if localDraft != nil { closeLocalDraft() }
         else if phase == .working && hasPreviousDraft { stopGeneration() }
         else if phase == .menu && hasPreviousDraft { returnToDraft() }
         else if phase == .review && reviewMode == .edit { selectReviewMode(.preview) }
@@ -1472,7 +1495,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         objectWillChange.send()
         request.editResult(text)
         resultVersion = UUID()
-        if !staleSelection {
+        if !isDetachedBrowserReview && !staleSelection {
             status = request.resultEdited ? L10n.text("Result edited") : ""
         }
     }
@@ -1732,6 +1755,11 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         layout(window)
         window.title = SelectionLauncherButton.displayName
         window.acceptsKeyboard = phase != .launcher
+        if (phase == .review && reviewMode == .edit) || phase == .menu || phase == .working {
+            window.cancelEditing = { [weak self] in self?.escape() }
+        } else {
+            window.cancelEditing = nil
+        }
         #if NC_APP_TEST
         if let presentOffscreen { presentOffscreen(window); return }
         #endif
@@ -1761,12 +1789,6 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
             }
         } else if phase == .review && reviewMode == .edit {
             window.focusResultEditor()
-        }
-        window.cancelEditing = nil
-        if phase == .review && reviewMode == .edit {
-            window.cancelEditing = { [weak self] in self?.selectReviewMode(.preview) }
-        } else if phase == .menu || phase == .working {
-            window.cancelEditing = { [weak self] in self?.escape() }
         }
     }
 
@@ -1828,7 +1850,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         switch phase {
         case .menu where isStandaloneSession && isComposingFollowUp: minHeight = 124
         case .menu, .working: minHeight = isStandaloneSession ? 64 : 180
-        case .review where !result.isEmpty || resultEdited: minHeight = isStandaloneSession ? 124 : 180
+        case .review where !reviewModes.isEmpty: minHeight = isStandaloneSession ? 124 : 180
         default: minHeight = 64
         }
         window.maxSize = available

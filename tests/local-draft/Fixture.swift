@@ -157,12 +157,13 @@ struct Fixture {
                 var finished = 0
                 var duration: Duration?
                 var advance: CheckedContinuation<Void, Never>?
+                var ordinaryWindow: SelectionKeyPanel?
                 let message = ChromeFieldDesktopMessage(type: "desktop-open", id: id, text: source,
                                                        selected: true, workflow: .writing)
                 let harness = ChromeFieldDesktopSession.Harness(canOpen: { true }, ownsFocus: { true }, restore: { true },
                     completion: { _, _ in "Original ordinary browser reply" }, inspectPanel: { panel, _ in
                         model = panel
-                        panel.presentOffscreen = { _ in }
+                        panel.presentOffscreen = { ordinaryWindow = $0; $0.contentView?.layoutSubtreeIfNeeded() }
                         panel.makeLocalDraftForTests = { text in
                             LocalDraftSession(original: text, store: store, skills: { options.skills },
                                               targets: { options.targets }, generate: late.generate)
@@ -233,7 +234,43 @@ struct Fixture {
                 try check(board.string(forType: .string) == ordinaryEdit, "Ordinary recovery copied the local draft")
                 retained.copy(to: board)
                 try check(board.string(forType: .string) == expected, "Recovery did not copy the edited local draft")
-                model.hide()
+                guard let ordinaryWindow else { throw Failure("Missing ordinary review window") }
+                if safari && ending == "disconnect" {
+                    try check(ordinaryWindow.performToolKey?("e") == true, "Detached E did not enter editing")
+                    guard let editor = ordinaryWindow.resultEditor else { throw Failure("Missing detached native editor") }
+                    ordinaryWindow.focusResultEditor()
+                    editor.insertText("", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+                    try await eventually("empty ordinary draft") { model.result.isEmpty }
+                    try check(model.reviewMode == .edit && model.reviewModes == [.preview, .edit] &&
+                              ordinaryWindow.resultEditor === editor, "Clearing the detached draft removed its editor")
+                    try await Task.sleep(for: .milliseconds(30))
+                    editor.undoManager?.undo()
+                    try await eventually("native undo restores the detached edit") { model.result == ordinaryEdit }
+                    editor.insertText("Retyped ordinary draft", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+                    try await eventually("typing after empty and undo") { model.result == "Retyped ordinary draft" }
+                    ordinaryWindow.cancelOperation(nil)
+                    try check(model.reviewMode == .preview && !model.confirmingDetachedDiscard,
+                              "First Escape in edit should preview the edited text")
+                    ordinaryWindow.cancelOperation(nil)
+                    try check(model.confirmingDetachedDiscard && retained.text == expected,
+                              "Escape from preview must ask before discarding, independently of the local draft")
+                    try snapshot(model, size: NSSize(width: 320, height: 330), "09-detached-ordinary-confirm", output)
+                    ordinaryWindow.cancelOperation(nil)
+                    try check(!model.confirmingDetachedDiscard && model.result == "Retyped ordinary draft",
+                              "Escape did not cancel discard and retain the edit")
+                    model.copyPreview(to: board)
+                    try check(board.string(forType: .string) == "Retyped ordinary draft", "Retyped ordinary text did not copy")
+                    try check(ordinaryWindow.performToolKey?("g") == false && ordinaryWindow.performToolKey?("o") == false &&
+                              !model.performResultKey(.insert), "Detached review revived an old browser or model action")
+                }
+                model.dismiss()
+                try check(model.confirmingDetachedDiscard && model.isDetachedBrowserReview && retained.text == expected,
+                          "The close button silently dropped an ordinary edit or changed the local draft")
+                model.cancelDetachedDiscard()
+                try check(!model.confirmingDetachedDiscard && model.isDetachedBrowserReview,
+                          "Cancel must keep the ordinary review")
+                model.dismiss()
+                model.discardDetachedDraft()
                 try check(finished == 1 && retained.text == expected, "Closing the ordinary recovery affected the retained local draft")
                 if let window = retained.window {
                     try check(!retained.windowShouldClose(window) && retained.confirmingDiscard,
