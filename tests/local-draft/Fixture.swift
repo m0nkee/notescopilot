@@ -862,6 +862,17 @@ struct Fixture {
         let afterStale = try bodies().count
         try check(tools.phase == .menu && tools.explainExpanded && afterStale == beforeStale,
                   "G with stale Explain references asks for explicit review and sends no request")
+        liveReference = reference
+        tools.run(explain)
+        await request.task?.value
+        let beforeDestinationChange = try bodies().count
+        let newDestination = ModelProfile(name: "Changed fixture profile", baseURL: ordinary.baseURL,
+                                          model: "new fixture model")
+        try configure([newDestination, local])
+        tools.regenerate()
+        let afterDestinationChange = try bodies().count
+        try check(tools.phase == .menu && tools.explainExpanded && afterDestinationChange == beforeDestinationChange,
+                  "A changed destination requires explicit review before resending Explain references")
         print("FUSION: remote-only migration, Plus, I, Explain, main panel, return focus, cancellation, G and stale references verified over isolated wire")
     }
 
