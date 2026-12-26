@@ -271,8 +271,9 @@ enum SlashAcceptance {
             }, dispatch: { command, _, target, token in execute(command, target: target, token: token, explicit: false) })
         }
         func arm(_ before: NotesBridge.SelectionSnapshot) throws {
-            guard let space = CGEvent(keyboardEventSource: nil, virtualKey: 49, keyDown: true),
-                  let delimiter = AXSlashWatcher.forwardedSlashDelimiter(space) else { throw Failure("missing space event") }
+            guard let space = CGEvent(keyboardEventSource: nil, virtualKey: 49, keyDown: true) else { throw Failure("missing space event") }
+            space.flags = []
+            guard let delimiter = AXSlashWatcher.forwardedSlashDelimiter(space) else { throw Failure("space did not qualify") }
             poller.recordForwardedDelimiter(delimiter, in: before, now: time)
         }
         func insertSpace(after before: NotesBridge.SelectionSnapshot) -> NotesBridge.SelectionSnapshot {
@@ -319,6 +320,9 @@ enum SlashAcceptance {
         current = snapshot("focus-marker " + token, window: AXUIElementCreateApplication(getpid() + 2))
         try require(!poll(), "a key from an old window dispatched in a different window")
         try arm(switchBefore)
+        current = snapshot("focus-marker " + token, note: "other-note-same-editor")
+        try require(!poll(), "a key from an old note dispatched in a different note sharing the editor")
+        try arm(switchBefore)
         current = snapshot("retyped-text " + token)
         try require(!poll(), "a different resulting document passed the single-insertion check")
         try arm(switchBefore)
@@ -327,22 +331,30 @@ enum SlashAcceptance {
         try require(!poll(), "old key evidence did not expire")
         try require(writes.isEmpty && bodies().count == baseline, "the negative polling cases deleted text or sent a request")
 
+        current = duringScan
+        try require(!poll(), "retyping the same canceled command dispatched before its delimiter")
+        try arm(duringScan)
+        current = insertSpace(after: duringScan)
+        try require(poll() && writes == [token], "a newly typed delimiter on the previously canceled token did not execute")
+        for _ in 0..<80 where bodies().count == baseline { try await Task.sleep(for: .milliseconds(15)) }
+        try require(bodies().count == baseline + 1 && bodies().last?.contains("scan-marker") == true,
+                    "retyping the canceled command did not send its own note context")
         let fresh = snapshot("fresh-notes-key-marker /summarize")
         current = fresh
         try require(!poll(), "an unfinished token dispatched before a delimiter")
         try arm(fresh)
         _ = poll() // An AX poll may run before Notes has applied the key.
         current = insertSpace(after: fresh)
-        try require(poll() && writes == [token], "a freshly typed, verified space did not remove exactly its own command")
-        for _ in 0..<80 where bodies().count == baseline { try await Task.sleep(for: .milliseconds(15)) }
-        try require(bodies().count == baseline + 1 && bodies().last?.contains("fresh-notes-key-marker") == true,
+        try require(poll() && writes == [token, token], "a freshly typed, verified space did not remove exactly its own command")
+        for _ in 0..<80 where bodies().count < baseline + 2 { try await Task.sleep(for: .milliseconds(15)) }
+        try require(bodies().count == baseline + 2 && bodies().last?.contains("fresh-notes-key-marker") == true,
                     "the fresh delimiter did not send the verified note context")
         let manual = snapshot("explicit-notes-menu-marker " + token, note: "poll-explicit-note")
         current = manual
         try require(!poll() && menu.routeKeyIfVisible(36), "a preexisting command must wait for an explicit choice")
         try require(menu.routeKeyIfVisible(125) && menu.routeKeyIfVisible(36), "manual menu choice did not reach the dispatcher")
-        for _ in 0..<80 where bodies().count < baseline + 2 { try await Task.sleep(for: .milliseconds(15)) }
-        try require(writes == [token, token] && bodies().count == baseline + 2 &&
+        for _ in 0..<80 where bodies().count < baseline + 3 { try await Task.sleep(for: .milliseconds(15)) }
+        try require(writes == [token, token, token] && bodies().count == baseline + 3 &&
                     bodies().last?.contains("explicit-notes-menu-marker") == true,
                     "the explicit command did not use the same verified cleanup and send path")
         print("SLASH AX POLL: no cleanup or HTTP for scan, cursor return, same-paragraph edit, two identical tokens, focus, reopened note, or expired evidence; fresh and explicit input worked")
