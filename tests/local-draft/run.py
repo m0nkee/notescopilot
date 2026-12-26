@@ -107,12 +107,14 @@ def run(output, fixture):
             shutil.copytree(ROOT / "src", work / "src")
             shutil.copy2(ROOT / "tools/AppDelegateStub.swift", work)
             shutil.copy2(ROOT / "tests/local-draft/Fixture.swift", work)
+            shutil.copy2(ROOT / "tests/local-draft/SlashAcceptance.swift", work)
             sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
             sources = [str(p) for p in sorted((work / "src").glob("*.swift")) if p.name != "main.swift"]
             subprocess.run(["swiftc", "-parse-as-library", "-D", "NC_LOCAL_DRAFT_TEST", "-D", "NC_APP_TEST",
                             "-D", "NC_CHROME_FIELD_DEVELOPMENT",
                             "-sdk", sdk, "-target", "arm64-apple-macos13", "-module-cache-path", str(work / "modules"),
-                            "-o", str(binary), *sources, str(work / "AppDelegateStub.swift"), str(work / "Fixture.swift")], check=True)
+                            "-o", str(binary), *sources, str(work / "AppDelegateStub.swift"), str(work / "Fixture.swift"),
+                            str(work / "SlashAcceptance.swift")], check=True)
             sandbox = work / "isolation.sb"
             sandbox.write_text("\n".join([
                 "(version 1)", "(allow default)", "(deny network*)",

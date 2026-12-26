@@ -110,6 +110,7 @@ struct Fixture {
         let reference = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: arguments[4]))) as! [String: Any]
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
+        try await SlashAcceptance.run(port: port, work: work, output: output)
 
         let key = FixtureKey()
         let directory = work.appendingPathComponent("Memory")

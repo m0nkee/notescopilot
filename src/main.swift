@@ -26,6 +26,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var notesStoreError: String? { notesStoreFailure?.localizedDescription }
     private(set) var notesStoreLoading = false
     private(set) var notesTemplatesLoading = false
+    private var notesTemplatesHaveLoaded = false
+    var isCheckingNotesTemplateCommands: Bool {
+        startBackgroundServices && notesStoreFailure == nil && (!notesTemplatesHaveLoaded || notesTemplatesLoading)
+    }
     private var templateRefreshID = UUID()
     /// FSEvents 监听：NoteStore.sqlite 变更后自动重索引（对应 ProNotes 的 fsEventStream）
     private var storeWatcher: StoreWatcher?
@@ -585,6 +589,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let window = libraryWindow { present(window) }
     }
 
+    func ensureNotesTemplatesLoaded() {
+        guard notesStoreFailure == nil else { return }
+        retryNotesStore()
+    }
+
     @objc func retryNotesStore() {
         guard startBackgroundServices, notesStore == nil, !notesStoreLoading else { return }
         notesStoreLoading = true
@@ -622,6 +631,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.async {
                 guard let self, self.templateRefreshID == requestID, self.notesStore === store else { return }
                 self.notesTemplatesLoading = false
+                self.notesTemplatesHaveLoaded = true
                 TemplateStore.updateNotesTemplates(templates)
                 NCLog.log("Notes 模板已更新：\(templates.count) 个")
             }
