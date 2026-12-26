@@ -4,14 +4,21 @@
 
 # NotesCopilot
 
-**选中一句话，双按 M，直接把译文写回原处。**<br>
-**没有选中文字？双按 M 起草，继续追问，再把满意的回答插入光标处。**
+Apple 备忘录与其他 Mac 应用里的原生写作工具，可连接自己的云端或本机模型。
 
-Apple 备忘录与其他 Mac 应用里的原生写作工具，可连接自己的云端或本地模型。
-
-[下载 v2.16.3 · Apple Silicon](https://github.com/m0nkee/notescopilot/releases/download/v2.16.3/NotesCopilot-2.16.3-arm64.dmg) · [发布说明](https://github.com/m0nkee/notescopilot/releases/tag/v2.16.3) · [SHA-256](https://github.com/m0nkee/notescopilot/releases/download/v2.16.3/NotesCopilot-2.16.3-arm64.dmg.sha256) · [English](README.en.md)
+[下载最新稳定版 · Apple Silicon](https://github.com/m0nkee/notescopilot/releases/latest) · [English](README.en.md)
 
 </div>
+
+## v2.21.0 功能与架构
+
+双按 `M` 可处理选区或打开自定义写作。生成后可以审稿、继续追问、上滑回看，再复制当前稿。兼顾备忘录的斜杠命令、模板和本机笔记库，选区内还可主动打开「技能与记忆」用自备本机模型起草。
+
+[![NotesCopilot v2.21.0 架构总图，展示写作与追问、备忘录、技能与加密记忆，以及设置和更新路径](docs/architecture/v2.21.0/notescopilot-v2.21.0.png)](docs/architecture/v2.21.0/notescopilot-v2.21.0.png)
+
+[版本架构与权限说明](docs/architecture/v2.21.0/README.md) · [下载离线交互图（ZIP）](docs/architecture/v2.21.0/notescopilot-v2.21.0-offline.zip?raw=true)
+
+> 上图对应 [v2.21.0 发行版](https://github.com/m0nkee/notescopilot/releases/tag/v2.21.0)。下文保留默认分支 v2.16.3 的源码指南。自动校对已在 v2.18.0 移除，v2.21.0 普通写作结果请复制后粘贴。
 
 ## 本地中文校对（预览）
 

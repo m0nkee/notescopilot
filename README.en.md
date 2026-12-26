@@ -4,14 +4,21 @@
 
 # NotesCopilot
 
-**Select a sentence, tap M twice, and put its translation right back where you were writing.**<br>
-**Need a first draft? With no text selected, tap M twice to ask, follow up, and insert the answer at your cursor.**
-
 A native writing tool for Apple Notes and other Mac apps. Connect your own cloud or local model.
 
-[Download v2.16.3 for Apple silicon](https://github.com/m0nkee/notescopilot/releases/download/v2.16.3/NotesCopilot-2.16.3-arm64.dmg) · [Release notes](https://github.com/m0nkee/notescopilot/releases/tag/v2.16.3) · [SHA-256](https://github.com/m0nkee/notescopilot/releases/download/v2.16.3/NotesCopilot-2.16.3-arm64.dmg.sha256) · [简体中文](README.md)
+[Download the latest stable release for Apple silicon](https://github.com/m0nkee/notescopilot/releases/latest) · [简体中文](README.md)
 
 </div>
+
+## v2.21.0 features and architecture
+
+Double-press `M` to work with a selection or start a custom prompt. Review, follow up, scroll back through the session, and copy the current draft. Apple Notes tools include slash commands, templates, and a local library. A selection can also open Skills & Memory for drafting with your own local model.
+
+[![NotesCopilot v2.21.0 architecture diagram in Simplified Chinese showing writing, Apple Notes, local skills and encrypted memory, settings, and updates](docs/architecture/v2.21.0/notescopilot-v2.21.0.png)](docs/architecture/v2.21.0/notescopilot-v2.21.0.png)
+
+[Version architecture and permissions (Simplified Chinese)](docs/architecture/v2.21.0/README.md) · [Download the offline diagram (ZIP)](docs/architecture/v2.21.0/notescopilot-v2.21.0-offline.zip?raw=true)
+
+> The diagram covers the [v2.21.0 release](https://github.com/m0nkee/notescopilot/releases/tag/v2.21.0). The guide below describes the default branch’s v2.16.3 source. Automatic proofreading was removed in v2.18.0. In v2.21.0, copy ordinary writing results and paste them into the source app.
 
 ## Local Chinese Proofreading (Preview)
 
