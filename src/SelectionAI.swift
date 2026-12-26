@@ -523,7 +523,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     var presentOffscreen: ((SelectionKeyPanel) -> Void)?
     var makeLocalDraftForTests: ((String) -> LocalDraftSession)?
     var keepLocalDraftForTests: ((String, Bool) -> Void)?
-    var keepOrdinaryDraftForTests: ((String) -> Void)?
+    var keepOrdinaryDraftForTests: ((String, Bool) -> Void)?
     func localDraftKeyForTests(_ event: NSEvent) -> Bool { handleLocalDraftKey(event) }
     #endif
     private var userSize: NSSize?
@@ -746,7 +746,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     private func prepareLauncher(at anchor: TextSelectionAnchor, onNewDrag: @escaping () -> Void = {}) {
-        preserveEditedLocalDraft()
+        preserveReviewsBeforeLeavingLocalDraft()
         resetSession()
         self.anchor = anchor
         placement = Self.screenRect(for: anchor.bounds)
@@ -1074,7 +1074,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     func hide() {
         dismissedSource = nil
         let restore = panelIsKey && !isChromeSession ? returnApplication : nil
-        preserveEditedLocalDraft()
+        preserveReviewsBeforeLeavingLocalDraft()
         resetSession()
         panel?.orderOut(nil)
         panel?.contentView = nil
@@ -1140,8 +1140,9 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     func suspendLocalDraft(concealed: Bool = false) {
         guard localDraft != nil else { return }
         if concealed {
-            if resultEdited, ResultWriteAction.hasOutput(result) { preserveOrdinaryReviewConcealed() }
-            preserveEditedLocalDraft(concealed: true)
+            preserveReviewsBeforeLeavingLocalDraft(concealed: true)
+            // Prevent a second recovery after the concealed copies have been retained.
+            localDraft = nil
             let chromeCancel = chromeTarget?.cancel
             hide()
             chromeCancel?()
@@ -1157,11 +1158,18 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         }
     }
 
-    private func preserveOrdinaryReviewConcealed() {
+    private func preserveReviewsBeforeLeavingLocalDraft(concealed: Bool = false) {
+        guard localDraft != nil else { return }
+        preserveOrdinaryDraft(concealed: concealed)
+        preserveEditedLocalDraft(concealed: concealed)
+    }
+
+    private func preserveOrdinaryDraft(concealed: Bool = false) {
+        guard resultEdited, ResultWriteAction.hasOutput(result) else { return }
         #if NC_APP_TEST
-        if let keepOrdinaryDraftForTests { keepOrdinaryDraftForTests(result); return }
+        if let keepOrdinaryDraftForTests { keepOrdinaryDraftForTests(result, concealed); return }
         #endif
-        LocalDraftRecovery.shared.keep(result, concealed: true)
+        LocalDraftRecovery.shared.keep(result, concealed: concealed)
     }
 
     private func preserveEditedLocalDraft(concealed: Bool = false) {
@@ -1195,8 +1203,10 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
             endIndependentDraft = nil
             hide()
             finish()
-        } else if closeTools { dismiss() }
-        else if hasPreviousDraft { returnToDraft() }
+        } else if closeTools {
+            preserveOrdinaryDraft()
+            dismiss()
+        } else if hasPreviousDraft { returnToDraft() }
         else {
             returnedFromLocalDraft = true
             present(.menu)

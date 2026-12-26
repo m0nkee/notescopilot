@@ -39,6 +39,7 @@ final class LocalDraftRecovery {
             self?.windows.removeAll { $0 === window }
             onDiscard?()
         }
+        guard NSApp.activationPolicy() != .prohibited else { return }
         if NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() && !locked {
             window.window?.makeKeyAndOrderFront(nil)
         }

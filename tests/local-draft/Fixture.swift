@@ -147,7 +147,7 @@ struct Fixture {
 
     private static func browserRecovery(store: LocalMemoryStore, output: URL) async throws {
         for safari in [false, true] {
-            for ending in ["expiry", "application switch", "cancel", "disconnect"] {
+            for ending in ["expiry", "application switch", "cancel", "disconnect", "hide entry"] {
                 let options = Options()
                 let late = LateReplies()
                 let id = UUID().uuidString
@@ -160,7 +160,7 @@ struct Fixture {
                 let message = ChromeFieldDesktopMessage(type: "desktop-open", id: id, text: source,
                                                        selected: true, workflow: .writing)
                 let harness = ChromeFieldDesktopSession.Harness(canOpen: { true }, ownsFocus: { true }, restore: { true },
-                    completion: nil, inspectPanel: { panel, _ in
+                    completion: { _, _ in "Original ordinary browser reply" }, inspectPanel: { panel, _ in
                         model = panel
                         panel.presentOffscreen = { _ in }
                         panel.makeLocalDraftForTests = { text in
@@ -179,6 +179,11 @@ struct Fixture {
                 try check(model.isChromeSession && model.isSafariFieldSession == safari &&
                           model.canOpenLocalDraftModelSettings == safari && model.original == source,
                           "Real browser handoff lost source or settings routing")
+                model.run(selectionQuickActions[1])
+                try await eventually("ordinary browser review") { model.phase == .review }
+                let ordinaryEdit = "Edited ordinary browser review · " + ending
+                model.updateResult(ordinaryEdit)
+                model.chooseAnotherTool()
                 model.openLocalDraft()
                 guard let workspace = model.localDraft else { throw Failure("Browser skill entry did not open") }
                 try await eventually("configured 90-second browser deadline") { advance != nil }
@@ -203,9 +208,11 @@ struct Fixture {
                     let info: [AnyHashable: Any] = application.map { [NSWorkspace.applicationUserInfoKey: $0] } ?? [:]
                     events.post(name: NSWorkspace.didActivateApplicationNotification, object: nil, userInfo: info)
                 case "disconnect": session.readChannel { nil }
+                case "hide entry": model.suspendLocalDraft()
                 default: session.receive(.init(type: "desktop-cancel", id: id))
                 }
-                try await eventually("browser desktop session finished") { finished == 1 }
+                try await eventually("browser binding ended") { model.isDetachedBrowserReview && !model.isChromeSession }
+                try check(finished == (safari ? 1 : 0), "Only Safari releases the independent browser controller immediately")
                 advance?.resume()
                 advance = nil
                 guard let retained = LocalDraftRecovery.shared.lastWindowForTests else { throw Failure("Missing native recovery window") }
@@ -218,12 +225,16 @@ struct Fixture {
                 late.reply(1, .success("Late browser model result"))
                 session.receive(.init(type: "desktop-handoff", id: id))
                 try await Task.sleep(for: .milliseconds(20))
-                try check(retained.text == expected && workspace.draft == nil && finished == 1 && sent.count == 2,
-                          "Late browser inputs revived a finished lease")
+                try check(retained.text == expected && workspace.draft == nil && model.result == ordinaryEdit && sent.count == 2,
+                          "Late browser inputs never replace either draft or revive the finished lease")
                 let board = NSPasteboard.withUniqueName()
                 defer { board.releaseGlobally() }
+                model.copy(original: false, to: board)
+                try check(board.string(forType: .string) == ordinaryEdit, "Ordinary recovery copied the local draft")
                 retained.copy(to: board)
-                try check(board.string(forType: .string) == expected, "Recovery did not copy the edited draft")
+                try check(board.string(forType: .string) == expected, "Recovery did not copy the edited local draft")
+                model.hide()
+                try check(finished == 1 && retained.text == expected, "Closing the ordinary recovery affected the retained local draft")
                 if let window = retained.window {
                     try check(!retained.windowShouldClose(window) && retained.confirmingDiscard,
                               "Closing recovery silently discarded the edit")
@@ -242,7 +253,7 @@ struct Fixture {
                 reopened.hide()
             }
         }
-        print("Browser lifecycle: Chrome and Safari handoff, 90-second deadline, app switch, cancel, EOF disconnect, copy, explicit discard and clean reopen")
+        print("Browser lifecycle: separate ordinary and local drafts survive the 90-second deadline, app switch, cancel, EOF disconnect and hide; no browser write survives")
     }
 
     private static func serviceRecoveryAndRevision(store: LocalMemoryStore, independent: LocalMemoryStore) async throws {
