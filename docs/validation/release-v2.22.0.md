@@ -11,6 +11,14 @@ DMG 为 5,505,873 字节，SHA-256 为 `42a5a8c1a26aed2196d85f0fea82d2b528f45aff
 - 多槽 AI 模板对每个槽检查本次许可。失败重试只列出实际待发槽，允许重新选短句。普通模板确认后只把短句写到本机正文末尾。浏览器原生字段仍需已有连接和站点授权。[详细用法](../USAGE.md#copilot-共用本机记忆)
 - 从 v2.20.0 等旧封存格式升级时，首次主动打开并读取旧记忆库会迁移到 SQLite，即使只查看。测试覆盖迁移中断、旧库版本门禁及临时钥匙串访问。迁移后的库无法由旧版直接读写，回滚应用不会回滚数据库格式。v2.21.0 已经使用 SQLite。[SQLite 迁移说明](local-memory-sqlite.md)
 
+## 架构与使用场景
+
+[![NotesCopilot v2.22.0 共用本机记忆架构图](https://raw.githubusercontent.com/m0nkee/notescopilot/9d20abfb070bef52de9c1d1f714d81666c20f404/docs/architecture/v2.22.0/notescopilot-v2.22.0.png)](https://raw.githubusercontent.com/m0nkee/notescopilot/9d20abfb070bef52de9c1d1f714d81666c20f404/docs/architecture/v2.22.0/notescopilot-v2.22.0.png)
+
+[各场景的使用入口](https://github.com/m0nkee/notescopilot/blob/9d20abfb070bef52de9c1d1f714d81666c20f404/docs/architecture/v2.22.0/README.md#从哪里打开) · [验证场景表](https://github.com/m0nkee/notescopilot/blob/9d20abfb070bef52de9c1d1f714d81666c20f404/docs/architecture/v2.22.0/README.md#验证场景) · [下载离线交互图（ZIP）](https://github.com/m0nkee/notescopilot/blob/9d20abfb070bef52de9c1d1f714d81666c20f404/docs/architecture/v2.22.0/notescopilot-v2.22.0-offline.zip?raw=true)
+
+离线版解压后可用浏览器打开 HTML 查看架构和使用入口。
+
 ## 本地验收
 
 - 最终提交的隔离合成回环捕获 37 条请求，重定向目标收到零条。另一个自建可见窗口夹具捕获 4 条请求，验证主面板和 F 都能在明确选择后使用手改上一稿。独立复验另覆盖 134 条合成回环请求，包括同一笔记的 `/stop`、模板并发和独立 Notes 结果与主面板历史隔离。
