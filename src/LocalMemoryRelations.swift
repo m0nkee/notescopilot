@@ -48,7 +48,7 @@ struct LocalMemoryRelations {
     private static let numberToken = try! NSRegularExpression(pattern: number)
     private static let place = try! NSRegularExpression(pattern:
         #"(?:地点[：:]\s*|(?:^|[，,；;\s])(?:在|到|于)?)[\p{Han}]{2,8}(?:广场|公园|车站|机场|大厅|校门|南门|北门|东门|西门)(?=集合|见面|碰面|[，。；：,;\s]|$)"#)
-    private static let permission = #"尚未(?:获得|得到)?(?:获准|获批|批准|授权|许可)|未(?:经|获|被)(?:准许|准|批准|批|授权|许可)|(?:须经|待|需要)(?:批准|授权|许可)|禁止|不(?:得|准|允许|可以)|必须|仅限|(?:仅|只)(?:允许|可|能)|已(?:获准|获批|批准|授权)|允许|准许|可以|获准|\b(?:not yet approved|must not|may not|not allowed|may|must|permitted|authorized|approved)\b"#
+    private static let permission = #"尚未(?:获得|得到)?(?:获准|获批|批准|授权|许可)|未(?:经|获|被)(?:准许|准|批准|批|授权|许可)|(?:须经|待|需要)(?:批准|授权|许可)|禁止|不(?:得|准|允许|可以|能|可)|(?:请勿|勿|别|不要|不应)(?=(?:把|将)?[^，。；!！?？]{0,36}(?:发送|发给|发布|交给|转发|提交|上传|执行))|必须|仅限|(?:仅|只)(?:允许|可|能)|已(?:获准|获批|批准|授权)|允许|准许|可以|获准|\b(?:not yet approved|must not|may not|not allowed|do not|don't|never|may|must|permitted|authorized|approved)\b"#
     private static let constraint = try! NSRegularExpression(pattern: scalars + "|(?<permission>" + permission + ")" +
         #"|(?<assertion>(?:暂时|已经|确已|明确)?不(?=确认|执行|提交|发出|发送|启用|签收)|(?:暂时|已经|确已|明确)(?=确认|执行|提交|发出|发送|启用|签收))"#
         + #"|(?<state>启用|停用|开启|禁用|\b(?:enable|disable|re-enable|activate|deactivate)\b)"#)
@@ -80,11 +80,18 @@ struct LocalMemoryRelations {
         #"(?:把|将)([^，。！？]{2,45}?)(?:放|写|移|排)(?:在|到)?(?:第一句|第一段|首句|首段|开头|开篇)|(?:第一句|第一段|首句|首段|开头|开篇)(?:要|应|先|须)?(?:写|说|交代|说明|列出|列|放|强调)([^，。！？]{2,45})$"#)
     private static let boundary = CharacterSet(charactersIn: "，,。；;！？!?\n")
     private static let groupingComma = try! NSRegularExpression(pattern: #"(?<=\d),(?=\d{3}(?:\D|$))"#)
-    private static let sentenceBreak = CharacterSet(charactersIn: "。；;！？!?\n")
+    private static let sentence = try! NSRegularExpression(pattern: #"[^。；;！？!?\n]+[。；;！？!?]?"#)
+    private static let inquiry = try! NSRegularExpression(pattern:
+        #"[?？]$|(?:吗|么)[。！!]?$|^(?:请问|能否|可否|是否|能不能|\b(?:can|could|should|may|whether|is it)\b)"#)
+    private static let politeDelivery = try! NSRegularExpression(pattern:
+        #"^(?:(?:能否|可以)?(?:请)?(?:您)?(?:帮忙|麻烦)(?:把|将)|\b(?:(?:could|can|would|will) you)\s+(?:please\s+)?(?:send|share|forward|submit|upload|publish)\b)"#)
+    private static let imperative = try! NSRegularExpression(pattern:
+        #"^(?:(?:(?:请|烦请|麻烦)(?:您|先)?(?:帮忙|协助)?)?(?:(?:把|将)[^，。]{2,64}?)?(?:发送|发给|转发|交给|交付|提交|发布|传达|上传|执行)|\b(?:please\s+)?(?:send|forward|share|publish|hand over|submit|upload|release)\b)"#)
     private static let edgeWords: Set<String> = ["完成", "集合", "开始", "结束", "发生", "为准", "进行", "左右", "以上", "以下",
         "日期", "日期为", "时间", "时间为", "安排", "暂定", "约定"]
 
     private var bindings: [Binding] = []
+    private var requestedActions: [Binding] = []
     private var order: [Order] = []
     private var opening: [String] = []
 
@@ -96,12 +103,15 @@ struct LocalMemoryRelations {
             || text.contains("负责") || text.contains("承担") || text.contains("经办")
             || ["周", "星期", "礼拜", "天", "甲", "乙", "丙", "丁", "准", "批", "授权", "许可", "允许", "可以",
                 "必须", "仅限", "不得", "禁止", "不", "暂时", "已经", "启用", "停用", "开启", "禁用",
-                "enable", "disable", "may", "must", "authorized", "approved", "permitted", "allowed"]
+                "请", "转发", "发给", "发送", "交给", "提交", "发布", "上传",
+                "enable", "disable", "may", "must", "authorized", "approved", "permitted", "allowed",
+                "send", "share", "forward", "upload", "publish", "submit", "release", "do not", "don't", "never"]
                 .contains(where: text.contains)
         let hasOrder = ["先", "前", "后", "第一句", "第一段", "首句", "首段", "开头", "开篇",
                         "before", "after", "prior to", "following"].contains(where: text.contains)
         guard hasBindings || hasOrder else { return }
-        for sentence in text.components(separatedBy: Self.sentenceBreak) {
+        for sentence in LocalMemorySignals.fragments(Self.sentence, in: text) {
+            let isInquiry = Self.isRuleInquiry(sentence)
             let pieces: [String]
             if let condition = LocalMemorySignals.leadingCondition(in: sentence) {
                 pieces = [String(sentence[..<condition.bodyStart]), String(sentence[condition.bodyStart...])]
@@ -114,7 +124,7 @@ struct LocalMemoryRelations {
             for (index, clause) in clauses.enumerated() {
                 let next = index + 1 < clauses.count ? clauses[index + 1] : ""
                 let previous = index > 0 ? clauses[index - 1] : ""
-                if hasBindings { addBindings(clause, previous: previous, next: next) }
+                if hasBindings { addBindings(clause, previous: previous, next: next, isInquiry: isInquiry) }
                 if hasOrder {
                     if let match = LocalMemorySignals.matches(Self.openingPlacement, in: clause).first,
                        let range = (1...2).compactMap({ Range(match.range(at: $0), in: clause) }).first {
@@ -128,6 +138,10 @@ struct LocalMemoryRelations {
                 }
             }
         }
+    }
+
+    static func isRuleInquiry(_ text: String) -> Bool {
+        !LocalMemorySignals.matches(inquiry, in: text.trimmingCharacters(in: .whitespacesAndNewlines)).isEmpty
     }
 
     private static func joinsOrder(_ first: String, _ second: String) -> Bool {
@@ -176,7 +190,7 @@ struct LocalMemoryRelations {
         Kind.allCases.first { $0 != .role && match.range(withName: $0.rawValue).location != NSNotFound }
     }
 
-    private mutating func addBindings(_ clause: String, previous: String, next: String) {
+    private mutating func addBindings(_ clause: String, previous: String, next: String, isInquiry: Bool) {
         if let match = LocalMemorySignals.matches(Self.role, in: clause).first,
            let full = Range(match.range, in: clause),
            let key = (1..<match.numberOfRanges).compactMap({ Range(match.range(at: $0), in: clause) }).first {
@@ -187,8 +201,14 @@ struct LocalMemoryRelations {
             guard let kind = Self.kind(of: match), let span = Range(match.range, in: clause) else { return nil }
             return (kind, span)
         }
+        let polite = !LocalMemorySignals.matches(Self.politeDelivery, in: clause).isEmpty
+        if !located.contains(where: { $0.0 == .permission }) &&
+            (polite || (!isInquiry && !LocalMemorySignals.matches(Self.imperative, in: clause).isEmpty)) {
+            requestedActions.append(Binding(kind: .permission, value: "allowed", scope: Self.context(clause[...]), leadingScope: ""))
+        }
         for (index, match) in located.enumerated() {
             let (kind, span) = match
+            if isInquiry && kind == .permission { continue }
             let right = index + 1 == located.count ? clause.endIndex : located[index + 1].1.lowerBound
             let left = index == 0 ? clause.startIndex : located[index - 1].1.upperBound
             var suffix = clause[span.upperBound..<right].drop(while: \.isWhitespace)
@@ -254,7 +274,8 @@ struct LocalMemoryRelations {
         if kind == .assertion { return text.contains("不") ? "negative" : "affirmed" }
         if kind == .state { return ["停用", "禁用", "disable", "deactivate"].contains(text) ? "inactive" : "active" }
         if kind == .permission {
-            if ["不得", "不准", "不允许", "不可以", "禁止", "must not", "may not", "not allowed"].contains(text) {
+            if ["不得", "不准", "不允许", "不可以", "不能", "不可", "禁止", "请勿", "勿", "别", "不要", "不应",
+                "must not", "may not", "not allowed", "do not", "don't", "never"].contains(text) {
                 return "prohibited"
             }
             if text.hasPrefix("未") || text.hasPrefix("尚未") || text.hasPrefix("待") || text == "not yet approved" {
@@ -378,13 +399,13 @@ struct LocalMemoryRelations {
     }
 
     func conflicts(with candidate: @autoclosure () -> Self) -> Bool {
-        guard !bindings.isEmpty || !order.isEmpty || !opening.isEmpty else { return false }
+        guard !bindings.isEmpty || !requestedActions.isEmpty || !order.isEmpty || !opening.isEmpty else { return false }
         let other = candidate()
-        for binding in bindings {
+        for binding in bindings + requestedActions {
             guard !binding.scope.isEmpty else { continue }
             if binding.kind == .permission && other.bindings.contains(where: { Self.opposesExclusiveMode(binding, $0) }) { return true }
             let numeric = [.money, .count, .mass, .volume, .duration, .rate].contains(binding.kind)
-            let peers = other.bindings.filter {
+            let peers = (other.bindings + other.requestedActions).filter {
                 $0.kind == binding.kind && (Self.sameScope($0.scope, binding.scope)
                     || (numeric && !binding.leadingScope.isEmpty && Self.sameScope($0.leadingScope, binding.leadingScope)))
             }

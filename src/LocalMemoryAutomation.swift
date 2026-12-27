@@ -18,6 +18,7 @@ final class LocalMemoryAutomation: ObservableObject {
         static let port = "nc.memory.extractPort"
         static let destination = "nc.memory.referenceDestination"
         static let approval = "nc.memory.referenceApproval"
+        static let replayPolicy = "nc.memory.automaticReplayPolicy"
     }
 
     private static let pauseAutomaticPattern = #"(?:暂停|关闭|停用|禁用|不要)(?:本次|本轮)?自动(?:使用|引用)?记忆|\b(?:pause|disable|turn off|skip) automatic memory\b|\b(?:do not|don't) automatically (?:use|include) (?:saved )?memory\b"#
@@ -54,6 +55,12 @@ final class LocalMemoryAutomation: ObservableObject {
         referenceEnabled = defaults.bool(forKey: Key.reference)
         learningEnabled = defaults.bool(forKey: Key.learning)
         destination = defaults.stringArray(forKey: Key.destination)
+        if defaults.integer(forKey: Key.replayPolicy) < 1 {
+            // Drafts from older extraction rules may contain material that
+            // the current admission rule would not allow.
+            if destination != nil { defaults.set(UUID().uuidString, forKey: Key.approval) }
+            defaults.set(1, forKey: Key.replayPolicy)
+        }
         let workspace = NSWorkspace.shared.notificationCenter
         let distributed = DistributedNotificationCenter.default()
         workspace.publisher(for: NSWorkspace.willSleepNotification)
@@ -161,7 +168,8 @@ final class LocalMemoryAutomation: ObservableObject {
                                     configured: Bool) -> (applies: Bool, missingMaterial: Bool) {
         let options: String.CompareOptions = [.regularExpression, .caseInsensitive]
         let inline = LocalMemoryMatching.separateInlineMaterial(in: intent)
-        let task = inline.task
+        let task = inline.task.replacingOccurrences(
+            of: #"(?<![A-Za-z0-9_-])[A-Z]{1,12}[0-9]+(?:-[A-Z0-9]+)+(?![A-Za-z0-9_-])"#, with: " ", options: .regularExpression)
         let replay = refersToEarlierDraft(task) || task.range(
             of: #"这(?:段|篇|稿|份|封)|续写|缩短|精简|继续写|接着写|\b(?:this|that|previous)\s+(?:draft|text|paragraph|message|answer)\b|\b(?:continue writing|shorten|summarize it|summarise it)\b"#,
             options: options) != nil
@@ -169,10 +177,10 @@ final class LocalMemoryAutomation: ObservableObject {
             LocalMemoryMatching.withoutProjectMentions(source).filter(\.isLetter).count >= 4 ||
             inline.material.filter(\.isLetter).count >= 4
         let transform = #"摘要|总结|概括|润色|翻译|改写|校对|润饰|续写|精简|扩写|缩短|压缩|简化|\b(?:summarize|summarise|summary|polish|translate|rewrite|proofread|continue writing|shorten|condense|rephrase|edit|revise)\b"#
-        let draft = #"(?:起草|草拟|拟写|撰写|编写|写明|写一(?:封|份|篇|则)|写.{0,12}(?:周报|月报|公告|预警|通知|邮件|报告|纪要|回信|文案|提纲))|(?:整理|做成|生成|写成).{0,10}(?:周报|月报|公告|通知|邮件|报告|纪要|提纲)|\b(?:draft|compose|write|outline)\s+\S"#
+        let draft = #"(?:起草|草拟|拟写|撰写|编写|写明|写一(?:封|份|篇|则)|写.{0,12}(?:周报|月报|简报|公告|预警|通知|邮件|报告|纪要|回信|文案|提纲))|(?:整理|做成|生成|写成).{0,10}(?:周报|月报|简报|公告|通知|邮件|报告|纪要|提纲)|\b(?:draft|compose|write|outline)\s+\S|\bprepare\s+.{0,30}\b(?:email|report|notice|announcement|memo|note|brief|update|outline)\b"#
         let edits = task.range(of: transform, options: options) != nil
         if edits && !material {
-            let artifact = #"(?:起草|拟写|草拟|撰写|编写|写).{0,12}(?:邮件|报告|通知|公告|预警)|\b(?:draft|compose|write)\s+.{0,25}\b(?:email|report|notice|announcement|memo)\b"#
+            let artifact = #"(?:起草|拟写|草拟|撰写|编写|写).{0,12}(?:邮件|报告|简报|周报|通知|公告|预警|纪要|文案)|\b(?:draft|compose|write|prepare)\s+.{0,30}\b(?:email|report|notice|announcement|memo|note|brief|update)\b"#
             let drafting = task.range(of: artifact, options: options) != nil
             return (applies: drafting, missingMaterial: !drafting)
         }

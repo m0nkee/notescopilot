@@ -67,7 +67,7 @@ actor LocalMemoryRecall {
     ].map { try! NSRegularExpression(pattern: $0, options: .caseInsensitive) }
     private static let writingGenres = [
         #"邮件|电邮|回信|\b(?:emails?|mails?|letters?)\b"#,
-        #"周报|月报|日报|报告|汇报|\b(?:weekly|monthly|daily)\s+(?:reports?|updates?)\b|\breports?\b"#,
+        #"周报|月报|日报|报告|汇报|更新简报|进度简报|\b(?:weekly|monthly|daily|progress|status)\s+(?:reports?|updates?|briefs?|briefings?)\b|\breports?\b"#,
         #"公告|通告|通知|通报|预警|\b(?:announcements?|notices?|bulletins?|notifications?|alerts?)\b"#,
         #"会议纪要|会议记录|会议议程|\b(?:meeting minutes|meeting agendas?)\b"#
     ].map { try! NSRegularExpression(pattern: $0, options: .caseInsensitive) }
@@ -264,6 +264,7 @@ actor LocalMemoryRecall {
             let relations = LocalMemoryRelations(LocalMemoryRecord.searchText(record.text))
             guard selected.allSatisfy({ !relations.conflicts(with: LocalMemoryRelations(LocalMemoryRecord.searchText($0.record.text))) }) else { continue }
             selected.append(candidate.match)
+            break
         }
         lastQuery = (intent, source, globals, selected)
         return selected

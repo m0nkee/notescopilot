@@ -197,13 +197,15 @@ enum LocalMemoryMatching {
         func automaticEvidence(intent: String, source: String) -> (queries: [String], candidates: [AutomaticEvidence]) {
             let task = queryProfile(intent)
             let selection = queryProfile(source)
-            let taskRelations = LocalMemoryRelations(task.folded)
+            let action = LocalMemoryMatching.foldedText(LocalMemoryMatching.separateInlineMaterial(in: intent).task)
+            let taskRelations = LocalMemoryRelations(action)
             let taskFacts = LocalMemorySignals.ExplicitFacts(task.folded)
             let sourceRelations = LocalMemoryRelations(selection.folded)
             let switches = task.signals.changesProject(from: selection.signals)
-            let restricted = LocalMemorySignals.hasSubstantiveRestriction(task.folded)
-            let requiresAction = task.folded.range(of: #"允许|必须|务必|可以|\b(?:allow|permit|must|required|always)\b"#,
-                                                   options: .regularExpression) != nil
+            let restricted = LocalMemorySignals.hasSubstantiveRestriction(action)
+            let requiresAction = !LocalMemoryRelations.isRuleInquiry(action) &&
+                action.range(of: #"允许|必须|务必|可以|\b(?:allow|permit|must|required|always)\b"#,
+                             options: .regularExpression) != nil
             let projects = task.signals.projects.isEmpty ? selection.signals.projects : task.signals.projects
             let queryProfiles = switches ? [task] : [task, selection]
             let queryTexts = switches ? [intent] : [intent, source]
@@ -222,7 +224,7 @@ enum LocalMemoryMatching {
                 if requiresAction && candidate.signals.negative && !task.signals.negative { continue }
                 guard !task.signals.conflicts(with: candidate.signals, fallback: selection.signals),
                       !taskRelations.conflicts(with: relations), switches || !sourceRelations.conflicts(with: relations),
-                      !LocalMemorySignals.explicitStyleConflict(task.folded, candidate.folded) else { continue }
+                      !LocalMemorySignals.explicitStyleConflict(action, candidate.folded) else { continue }
                 if record.scope == .situational,
                    taskFacts.conflicts(with: entry.facts ?? LocalMemorySignals.ExplicitFacts(candidate.folded)) { continue }
                 var available = AutomaticEvidence(record: record)

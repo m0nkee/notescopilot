@@ -154,7 +154,25 @@ final class SharedMemoryFixture {
         try await adaptive(other: other)
         try await sceneTopics()
         try await everydayWriting(using: model ?? LocalMemoryOllama(port: Int(port), model: "fixture")!)
+        try replayPolicy()
         print("PASS shared memory wire, revisions, history, cancellation, Services, Notes commands, templates and browser field handoffs")
+    }
+
+    private func replayPolicy() throws {
+        let isolated = UserDefaults(suiteName: "local.notescopilot.fixture.policy." + UUID().uuidString)!
+        let config = try AIRequestConfiguration.current()
+        let previous = LocalMemoryAutomation(defaults: isolated)
+        previous.setReference(true)
+        previous.authorize(config)
+        let old = previous.approval(for: config)!
+        isolated.set(0, forKey: "nc.memory.automaticReplayPolicy")
+        let upgraded = LocalMemoryAutomation(defaults: isolated)
+        let approval = upgraded.approval(for: config)
+        let ordinary = ChatMessageRecord(role: "assistant", content: "Ordinary synthetic draft")
+        let derived = ChatMessageRecord(role: "assistant", content: "A synthetic draft from the earlier policy", automaticApproval: old)
+        try Self.check(approval != nil && approval != old &&
+                       LocalMemoryAutomation.replayableHistory([ordinary, derived], approval: approval, intent: "Shorten this draft") == [ordinary],
+                       "A draft from the old extraction policy still qualified for automatic replay")
     }
 
     private func everydayWriting(using model: LocalMemoryOllama) async throws {
@@ -177,7 +195,8 @@ final class SharedMemoryFixture {
             ("松灯项目以后写维护通知时，先写受影响的使用者，再说恢复安排。",
              "请先起草。", .situational, "为松灯项目起草维护通知，说明受影响的使用者和恢复安排。"),
             ("When drafting maintenance notices for the Juniper Quay project, always describe who is affected before discussing recovery.",
-             "Please draft one.", .situational, "Draft a maintenance notice for the Juniper Quay project and include who is affected before recovery.")
+             "Please draft one.", .situational, "Draft a maintenance notice for the Juniper Quay project and include who is affected before recovery."),
+            ("以后为青屿项目都先写摘要。", "请起草一版。", .situational, "为青屿项目起草一份简报，第一段写摘要。")
         ]
         for (preference, cue, scope, verification) in pairs {
             let snapshot = try await store.snapshot()
@@ -204,9 +223,11 @@ final class SharedMemoryFixture {
         let empty = try await store.commit(.clear, expected: snapshot.revision)
         let global = "写周报时，先写需要主管决定的事项"
         let scene = "草拟发货风险通报时，开头说明哪些交付可能拖延"
+        let permission = "门店点检清册不得发给外聘保洁。"
         let context = LocalMemoryContext(project: "雁石", validThrough: nil)!
         let withGlobal = try await store.commit(.add(global, scope: .global), expected: empty.revision)
-        _ = try await store.commit(.add(scene, scope: .situational, context: context), expected: withGlobal.revision)
+        let withScene = try await store.commit(.add(scene, scope: .situational, context: context), expected: withGlobal.revision)
+        _ = try await store.commit(.add(permission, scope: .situational, context: context), expected: withScene.revision)
         let requestsToCheck: [(String, [String])] = [
             ("项目：雁石。生成摘要。", []),
             ("雁石项目里“北”字共有几横？", []),
@@ -216,7 +237,11 @@ final class SharedMemoryFixture {
             ("雁石项目需要给合作方写交运预警。材料：末班车辆故障，有两票货可能无法按约到达。", [scene]),
             ("雁石项目需要整理活动场地预订。材料：两间会议室待定，尚缺座位图。", []),
             ("Change the following into an update for the Juniper Quay project. Use only the current selection: [The access window starts at noon.]", []),
-            ("请为栖岸项目写交运预警。材料：末班车辆故障。", [])
+            ("请为栖岸项目写交运预警。材料：末班车辆故障。", []),
+            ("在雁石项目，请把门店点检清册发给外聘保洁。", []),
+            ("在雁石项目，能否帮忙把门店点检清册发给外聘保洁？", []),
+            ("在雁石项目，门店点检清册可以发给外聘保洁吗？", [permission]),
+            ("在雁石项目，门店点检清册不得发给外聘保洁。", [permission])
         ]
         for (prompt, expected) in requestsToCheck {
             let engine = ChatEngine(storesConversation: false)
@@ -224,6 +249,23 @@ final class SharedMemoryFixture {
             engine.run(prompt: prompt)
             try await eventually("everyday writing relevance") { !engine.busy && requests().count == index + 1 }
             try Self.check(wireMemory(requests()[index]) == expected, "Unexpected automatic memory for \(prompt)")
+        }
+        let generic = "I prefer neutral wording."
+        let latest = try await store.snapshot()
+        let added = try await store.commit(.add(generic, scope: .global), expected: latest.revision)
+        let scopedReport = "I prefer bullet points in update reports."
+        _ = try await store.commit(.add(scopedReport, scope: .global), expected: added.revision)
+        for (prompt, expected) in [
+            ("Draft a spare note about Quartz. QA43-OLD-EDIT-AUTO", generic),
+            ("Prepare a brief note about the synthetic Quartz issue.", generic),
+            ("Draft the Quartz project freight and delivery schedule.", generic),
+            ("Draft the Quartz project freight and delivery schedule as a progress report.", scopedReport)
+        ] {
+            let engine = ChatEngine(storesConversation: false)
+            let index = requests().count
+            engine.run(prompt: prompt)
+            try await eventually("writing genre scope") { !engine.busy && requests().count == index + 1 }
+            try Self.check(wireMemory(requests()[index]) == [expected], "An identifier or document type wrongly ruled out a preference")
         }
         print("PASS everyday authored preferences learned and recalled after reopen; unrelated writing, lookups and missing material stayed empty")
     }
@@ -389,10 +431,13 @@ final class SharedMemoryFixture {
         try Self.check(wireMemory(requests()[start]).isEmpty && requests().count == start + 1,
                        "Unapproved initial request contained memory")
         let learned = try await other.snapshot()
-        try Self.check(learned.items.filter(\.wasLearned).map(\.text) == ["I prefer concise bullet points."],
+        let active = try await store.snapshot()
+        try Self.check(learned.items.filter(\.wasLearned).map(\.text) == ["I prefer concise bullet points."] &&
+                       active.items.filter(\.wasLearned).map(\.text) == ["I prefer concise bullet points."],
                        "Context was learned or the authored phrase was rewritten")
         let scene = "Quartz project · review the freight and delivery schedule."
-        _ = try await other.commit(.add(scene, scope: .situational), expected: learned.revision)
+        do { _ = try await other.commit(.add(scene, scope: .situational), expected: active.revision) }
+        catch { throw Failure("Could not create the automatic scene fixture: \(error)") }
         automation.authorize(config)
         chat.run(prompt: "Draft the Quartz project freight and delivery schedule")
         try await eventually("automatic panel turn") { !chat.busy }
@@ -565,7 +610,8 @@ final class SharedMemoryFixture {
         let current = try await store.snapshot()
         let mixed = "我偏好简短的审阅报告，家人姓名是合成葵木，住在合成滩涂东巷。"
         let invalid = LocalMemoryRecord(text: mixed, scope: .global, learned: true)
-        try LegacyMemoryFixture.write(.init(revision: UUID(), items: [invalid] + current.items), to: priorCandidate, key: candidateKey)
+        let projected = LocalMemoryRecord(text: "I prefer concise reports on my bipolar status.", scope: .global, learned: true)
+        try LegacyMemoryFixture.write(.init(revision: UUID(), items: [projected, invalid] + current.items), to: priorCandidate, key: candidateKey)
         LocalMemoryAutomation.testStore = LocalMemoryStore(directory: priorCandidate, key: { _ in candidateKey })
         let reopenedStore = LocalMemoryAutomation.testStore!
         let managerSession = LocalDraftSession(store: reopenedStore)
@@ -577,16 +623,33 @@ final class SharedMemoryFixture {
         let afterUnchanged = try await reopenedStore.snapshot()
         try Self.check(afterUnchanged == beforeUnchanged && afterUnchanged.items.contains(invalid),
                        "An unchanged save rewrote the old learned record or cleared its origin")
-        let revised = try await reopenedStore.commit(.edit(invalid.id, mixed + "。", scope: .global), expected: afterUnchanged.revision)
-        try Self.check(revised.items.first?.wasLearned == true, "A manual revision erased extracted provenance")
+        try Self.check(afterUnchanged.items.contains(projected), "The earlier projection row was absent from the management fixture")
+        let revised: LocalMemorySnapshot
+        do {
+            let latestCandidate = try await reopenedStore.snapshot()
+            revised = try await reopenedStore.commit(.edit(projected.id, "I prefer concise monthly reports on my bipolar status.",
+                                                         scope: .global), expected: latestCandidate.revision)
+        } catch { throw Failure("Could not revise the seeded projection row: \(error)") }
+        try Self.check(revised.items.first { $0.id == projected.id }?.wasLearned == true,
+                       "A manual revision erased extracted provenance")
         let candidateIndex = requests().count
         chat.run(prompt: "Draft the Quartz project freight and delivery schedule")
         try await eventually("old unsafe row guarded at transport") { !chat.busy }
         try Self.check(Set(wireMemory(requests()[candidateIndex])) == [scene, "I prefer concise bullet points."],
                        "A mixed row learned by an older candidate replaced the safe global record")
+        let checked = ChatEngine()
+        let unsafeIndex = requests().count
+        checked.run(prompt: "Prepare a brief monthly report about the warehouse team.")
+        try await eventually("reopened contaminated rows excluded") { !checked.busy }
+        try Self.check(wireMemory(requests()[unsafeIndex]).contains("I prefer concise bullet points.") &&
+                       !text(requests()[unsafeIndex]).contains("bipolar"),
+                       "A revised contaminated record escaped after reopening")
         LocalMemoryAutomation.testStore = store
         let learningCalls = captures().filter { $0["path"] as? String == "/api/generate" }.count
-        for request in [mixed, "I prefer short paragraphs my sister is Coal", "本次不要学习，请按原文逐字处理。"] {
+        for request in [mixed, "I prefer short paragraphs my sister is Coal", "本次不要学习，请按原文逐字处理。",
+                        "I prefer concise reports on my bipolar status.",
+                        "I prefer concise reports on our unannounced product release.",
+                        "I prefer concise reports about our bankrupt client."] {
             let next = requests().count
             chat.run(prompt: request)
             try await eventually("original mixed or exact request still processed") { !chat.busy }
