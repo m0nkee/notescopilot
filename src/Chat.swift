@@ -494,6 +494,28 @@ enum TokenMath {
 struct ChatMessageRecord: Codable, Equatable {
     let role: String
     let content: String
+    var automaticApproval: UUID?
+
+    init(role: String, content: String, automaticApproval: UUID? = nil) {
+        self.role = role
+        self.content = content
+        self.automaticApproval = automaticApproval
+    }
+
+    init?(_ message: [String: Any]) {
+        guard let role = message["role"] as? String, let content = message["content"] as? String else { return nil }
+        self.init(role: role, content: content, automaticApproval: message["ncAutomaticApproval"] as? UUID)
+    }
+
+    var wire: [String: String] { ["role": role, "content": content] }
+
+    var sessionEntry: [String: Any] {
+        var result: [String: Any] = wire
+        result["ncAutomaticApproval"] = automaticApproval
+        return result
+    }
+
+    func canReplay(under approval: UUID?) -> Bool { automaticApproval == nil || automaticApproval == approval }
 }
 
 /// Display data for the live results area. Requests and session storage use their own formats.
@@ -507,6 +529,7 @@ struct ConversationTurn: Identifiable, Equatable {
 struct ChatSessionRecord: Codable, Equatable {
     var history: [ChatMessageRecord] = []
     var output = ""
+    var outputAutomaticApproval: UUID?
     var submittedPrompt = ""
     var noteContext = ""
     var contextSource = ""
@@ -540,6 +563,7 @@ enum ChatSessionStore {
 @MainActor
 final class ChatEngine: ObservableObject {
     private var learningOwner = UUID()
+    private var outputAutomaticApproval: UUID?
     nonisolated static let historyMessageLimit = 12
     let storesConversation: Bool
 
@@ -663,20 +687,18 @@ final class ChatEngine: ObservableObject {
 
     var outgoingHistory: [ChatMessageRecord] {
         guard let configuration = try? AIRequestConfiguration.current() else { return [] }
-        return historyForRequest(configuration).compactMap {
-            guard let role = $0["role"] as? String, let content = $0["content"] as? String else { return nil }
-            return .init(role: role, content: content)
-        }
+        return historyForRequest(configuration)
     }
 
     var previousMemoryDraft: String? {
         notesCommandContextCount == nil && outputMayContainMemory && !output.isEmpty ? output : nil
     }
 
-    private func historyForRequest(_ configuration: AIRequestConfiguration) -> [[String: Any]] {
+    private func historyForRequest(_ configuration: AIRequestConfiguration) -> [ChatMessageRecord] {
         guard continuous, notesCommandContextCount != nil || !outputMayContainMemory,
               sessionProfileIdentity == nil || sessionProfileIdentity == configuration.profileIdentity else { return [] }
-        return Array(history.suffix(Self.historyMessageLimit))
+        let approval = LocalMemoryAutomation.shared.approval(for: configuration)
+        return history.suffix(Self.historyMessageLimit).compactMap(ChatMessageRecord.init).filter { $0.canReplay(under: approval) }
     }
 
     static func historyDisplayContent(_ message: [String: Any]) -> String {
@@ -864,12 +886,9 @@ final class ChatEngine: ObservableObject {
             return
         }
         let record = ChatSessionRecord(
-            history: history.compactMap { message in
-                guard let role = message["role"] as? String,
-                      let content = message["content"] as? String else { return nil }
-                return ChatMessageRecord(role: role, content: content)
-            },
+            history: history.compactMap(ChatMessageRecord.init),
             output: output,
+            outputAutomaticApproval: outputAutomaticApproval,
             submittedPrompt: submittedPrompt,
             noteContext: noteContext,
             contextSource: contextSource,
@@ -884,8 +903,9 @@ final class ChatEngine: ObservableObject {
 
     private func restoreSession() {
         guard continuous, let record = ChatSessionStore.load() else { return }
-        history = record.history.map { ["role": $0.role, "content": $0.content] }
+        history = record.history.map(\.sessionEntry)
         output = record.output
+        outputAutomaticApproval = record.outputAutomaticApproval
         submittedPrompt = record.submittedPrompt
         noteContext = record.noteContext
         contextSource = record.contextSource
@@ -906,6 +926,7 @@ final class ChatEngine: ObservableObject {
         clearDisplayConversation()
         output = ""
         outputMayContainMemory = false
+        outputAutomaticApproval = nil
         memoryUsage = nil
         lastError = nil
         lastRequest = nil
@@ -996,6 +1017,11 @@ final class ChatEngine: ObservableObject {
     private func restoreLastRequest(continuing: Bool, memory: CopilotMemoryPermit?) {
         guard canReviewRecovery(), let previous = lastRequest else { return }
         guard !continuing || !outputMayContainMemory || memory?.previousDraft == output else { return }
+        if continuing, let approval = outputAutomaticApproval,
+           approval != LocalMemoryAutomation.shared.approval(for: previous.configuration), memory?.previousDraft != output {
+            lastError = CopilotMemoryError.changed.localizedDescription
+            return
+        }
         let prefix = continuing ? output : ""
         if previous.isolatedNotesCommand {
             start(prompt: previous.prompt, writebackTarget: previous.target,
@@ -1091,6 +1117,7 @@ final class ChatEngine: ObservableObject {
         let context = (notesCommandContext ?? noteContext).trimmingCharacters(in: .whitespacesAndNewlines)
         let sentHistory = isNotesCommand ? [] : historyForRequest(configuration)
         let priorWasPrivate = notesCommandContextCount == nil && outputMayContainMemory
+        let prefixApproval = continuationPrefix.isEmpty ? nil : outputAutomaticApproval
         let originalContext = noteContext
         let originalSource = contextSource
         let originalContinuous = continuous
@@ -1103,6 +1130,7 @@ final class ChatEngine: ObservableObject {
         let displaySession = self.displaySession
         output = continuationPrefix
         outputMayContainMemory = memory != nil
+        outputAutomaticApproval = prefixApproval
         memoryUsage = nil
         lastError = nil
         busy = true
@@ -1144,18 +1172,26 @@ final class ChatEngine: ObservableObject {
                     intent: prompt, source: context, configuration: configuration) : []
                 let snippets = try await memory?.prepare(for: configuration, while: current) ?? matches.map(\.record.text)
                 guard self.currentRequestID == requestID, !Task.isCancelled else { return }
-                if !matches.isEmpty && (!current() || !automation.isAuthorized(configuration)) { throw CopilotMemoryError.changed }
-                protected = memory != nil || !snippets.isEmpty
-                self.outputMayContainMemory = protected
+                let approval = automation.approval(for: configuration)
+                if !matches.isEmpty && (!current() || approval == nil) { throw CopilotMemoryError.changed }
+                if let prefixApproval, approval != prefixApproval && memory?.previousDraft != continuationPrefix {
+                    throw CopilotMemoryError.changed
+                }
+                let replay = sentHistory.filter { $0.canReplay(under: approval) }
+                let inheritsAutomatic = prefixApproval != nil || replay.contains { $0.automaticApproval != nil }
+                let ordinaryApproval = memory == nil && (!matches.isEmpty || inheritsAutomatic) ? approval : nil
+                protected = memory != nil || ordinaryApproval != nil
+                self.outputMayContainMemory = memory != nil
+                self.outputAutomaticApproval = ordinaryApproval
                 self.memoryUsage = automation.recordUsage(matches, manual: memory?.records.count ?? 0)
                 guard isSourceCurrent?() != false else {
                     throw APIError(status: -1, message: L10n.text("The original note changed. Return to it or run the command again."))
                 }
-                if protected && !isNotesCommand {
+                if memory != nil && !isNotesCommand {
                     self.history = []
                     if self.storesConversation { ChatSessionStore.clear() }
                 }
-                var references = sentHistory
+                var references: [[String: Any]] = replay.map(\.wire)
                 if let draft = memory?.previousDraft, draft != continuationPrefix {
                     references.append(["role": "assistant", "content": draft])
                 }
@@ -1214,9 +1250,11 @@ final class ChatEngine: ObservableObject {
                 let sentImageIDs = Set(images.map(\.id))
                 self.images.removeAll { sentImageIDs.contains($0.id) }
                 if requestContinuous && self.continuous {
-                    if !protected {
-                        self.history = requestHistory + [["role": "user", "content": userForHistory],
-                                                         ["role": "assistant", "content": result.output]]
+                    if memory == nil {
+                        self.history = requestHistory + [
+                            ChatMessageRecord(role: "user", content: userForHistory, automaticApproval: self.outputAutomaticApproval).sessionEntry,
+                            ChatMessageRecord(role: "assistant", content: result.output, automaticApproval: self.outputAutomaticApproval).sessionEntry
+                        ]
                     }
                     if self.displaySession == displaySession && ResultWriteAction.hasOutput(result.output) {
                         self.completedDisplayTurns.append(ConversationTurn(question: prompt, answer: result.output))

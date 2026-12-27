@@ -257,7 +257,8 @@ final class LocalDraftSession: ObservableObject {
         }
         do {
             let proposal = try LocalMemoryRecord.normalized(editor.text)
-            if let duplicate = LocalMemoryMatching.duplicate(of: proposal, in: snapshot.items, excluding: editor.record?.id) {
+            if proposal != editor.record?.text,
+               let duplicate = LocalMemoryMatching.duplicate(of: proposal, in: snapshot.items, excluding: editor.record?.id) {
                 self.duplicate = duplicate
                 memoryError = nil
                 return
@@ -336,6 +337,7 @@ final class LocalDraftSession: ObservableObject {
         Task { [weak self, store] in
             do {
                 let latest = try await store.commit(change, expected: expected)
+                LocalMemoryAutomation.shared.fenceEarlierDrafts()
                 NotificationCenter.default.post(name: Self.memoryChanged, object: self, userInfo: ["ids": affected])
                 guard let self, self.lifetime == lifetime else { return }
                 self.memoryBusy = false
@@ -601,6 +603,7 @@ final class LocalDraftSession: ObservableObject {
         memoryBusy = false
         status = nil
         memoryError = nil
+        memoryUsage = nil
     }
 
     private func suspend() {

@@ -30,6 +30,33 @@ actor LocalMemoryRecall {
         }
     }
 
+    // Only use bilingual terms across a shared literal project or identifier.
+    // Broad terms alone must not link similarly worded work for two customers.
+    private static let bilingualTopics = [
+        #"\b(?:ship(?:ment|ping)?|deliver(?:y|ies)?|dispatch)\b|交运|交付|交割|配送|发运|发货"#,
+        #"\b(?:freight|postage|shipping costs?)\b|运费|邮费|物流费用"#,
+        #"\b(?:risks?|bottlenecks?|delays?|blockers?)\b|风险|隐患|瓶颈|延期|延误|阻塞"#,
+        #"\b(?:milestones?|deadlines?|schedule|ship date|delivery date)\b|进度|节点|期限|日程|交付日期|发货日期"#,
+        #"\b(?:weekly|status report|progress report)\b|周报|周度|进度报告"#,
+        #"\b(?:quot(?:e|ation|ations)|estimates?)\b|报价|估价"#,
+        #"\b(?:invoic(?:e|es|ing)|reconciliation)\b|发票|对账|核销"#,
+        #"\b(?:billing|payments?|paid)\b|付款|支付|账款|实付"#,
+        #"\b(?:inventory|stock|warehous(?:e|ing)|packing list)\b|库存|仓储|库房|盘点|点货|装箱清单|核对箱内"#,
+        #"\b(?:retain|keep|archive|preserve)\b|留存|保管|归档|存档"#,
+        #"\b(?:warrant(?:y|ies)|returns?|refunds?)\b|保修|退货|退款"#,
+        #"\b(?:bullets?|numbered list|checklist)\b|要点|分点|清单"#,
+        #"\b(?:tables?|spreadsheet|grid)\b|表格|数据表|网格"#
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: .caseInsensitive) }
+
+    private static func topics(_ text: String) -> Set<Int> {
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return Set(bilingualTopics.indices.filter { bilingualTopics[$0].firstMatch(in: text, range: range) != nil })
+    }
+
+    private static func language(_ text: String) -> NLLanguage {
+        text.range(of: #"\p{Han}"#, options: .regularExpression) != nil ? .simplifiedChinese : .english
+    }
+
     private lazy var models = Self.embeddingModels()
     private var vectors: [UUID: Vector] = [:]
     private var evaluated: Set<UUID> = []
@@ -54,8 +81,7 @@ actor LocalMemoryRecall {
     private func vector(_ raw: String) -> Vector? {
         let text = String(raw.prefix(320))
         guard text.filter(\.isLetter).count >= 4 else { return nil }
-        let containsHan = text.range(of: #"\p{Han}"#, options: .regularExpression) != nil
-        let language: NLLanguage = containsHan ? .simplifiedChinese : .english
+        let language = Self.language(text)
         guard let values = models[language]?.vector(for: text) else { return nil }
         let norm = sqrt(values.reduce(0) { $0 + $1 * $1 })
         guard norm > 0, norm.isFinite else { return nil }
@@ -64,7 +90,7 @@ actor LocalMemoryRecall {
 
     func matches(_ snapshot: LocalMemorySnapshot, intent: String, source: String) -> [Match] {
         guard !Task.isCancelled else { return [] }
-        let records = snapshot.items.filter { $0.scope != .privateOnly }
+        let records = snapshot.items.filter(LocalMemoryExtraction.permitsRecall)
         guard !records.isEmpty else { clear(); return [] }
         let source = String(source.prefix(1600))
         let intent = String(intent.prefix(600))
@@ -81,10 +107,21 @@ actor LocalMemoryRecall {
         let lexicalIDs = Set(lexical.map(\.id))
         let queryTexts = library.switchesProject(intent: intent, source: source) ? [intent] : [intent, source]
         let queries = queryTexts.compactMap { text in vector(text).map { (text, $0) } }
+        let concepts = queryTexts.map { ($0, Self.language($0), Self.topics($0)) }
         var candidates: [(match: Match, score: Double)] = []
         for record in compatible where record.scope == .situational {
             guard !Task.isCancelled else { return [] }
-            let keyword = lexicalIDs.contains(record.id)
+            let language = Self.language(record.text)
+            let candidateTopics = Self.topics(record.text)
+            let anchoredTopics = concepts.filter { query, _, topics in
+                topics.intersection(candidateTopics).count >= 2 && library.sharesSubject(record, query: query) &&
+                    library.semanticGrounding(record, query: query)
+            }
+            let bilingual = anchoredTopics.contains { $0.1 != language }
+            let corroborated = anchoredTopics.contains { $0.1 == language }
+            let keyword = lexicalIDs.contains(record.id) || bilingual || queryTexts.contains {
+                library.sharesFocusedTopic(record, query: $0)
+            }
             let grounded = queries.filter { library.semanticGrounding(record, query: $0.0) }
             if !grounded.isEmpty, evaluated.insert(record.revision).inserted { vectors[record.revision] = vector(record.text) }
             let candidate = vectors[record.revision]
@@ -94,7 +131,8 @@ actor LocalMemoryRecall {
             let chinese = candidate?.language == .simplifiedChinese
             // Apple's Chinese sentence scores cluster near one, even for some
             // unrelated questions about the same subject.
-            guard keyword || similarity >= (chinese ? 0.975 : 0.78) else { continue }
+            let threshold = chinese ? (corroborated ? 0.93 : 0.975) : (corroborated ? 0.69 : 0.78)
+            guard keyword || similarity >= threshold else { continue }
             let reason: Reason = keyword ? (similarity >= (chinese ? 0.93 : 0.62) ? .mixed : .keywords) : .semantic
             candidates.append((Match(record: record, reason: reason), (keyword ? 1 : 0) + similarity))
         }

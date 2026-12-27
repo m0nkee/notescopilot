@@ -49,6 +49,7 @@ struct LocalDraftWorkspaceView: View {
     var snippetToSave: String? = nil
     @State private var details = false
     @State private var reviewDetails = false
+    @State private var memoryCategory: LocalMemoryScope?
     @FocusState private var memorySearchFocused: Bool
     @ObservedObject private var automation = LocalMemoryAutomation.shared
 
@@ -184,7 +185,7 @@ struct LocalDraftWorkspaceView: View {
         let canShowSuggestions = session.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && session.editor == nil
         let suggested = canShowSuggestions ? session.suggestions : []
         let suggestedIDs = Set(suggested.map(\.id))
-        let visible = session.visibleRecords
+        let visible = session.visibleRecords.filter { memoryCategory == nil || $0.scope == memoryCategory }
         let browse = visible.filter { !suggestedIDs.contains($0.id) }
         return VStack(alignment: .leading, spacing: 7) {
             HStack {
@@ -211,6 +212,12 @@ struct LocalDraftWorkspaceView: View {
                 TextField(L10n.text("Search Snippets"), text: $session.query)
                     .focused($memorySearchFocused)
                     .accessibilityIdentifier("localMemory.search")
+                if session.isManager {
+                    Picker(L10n.text("Memory Category"), selection: $memoryCategory) {
+                        Text(L10n.text("All Snippets")).tag(nil as LocalMemoryScope?)
+                        ForEach(LocalMemoryScope.allCases, id: \.self) { Text($0.title).tag(Optional($0)) }
+                    }.accessibilityIdentifier("localMemory.categoryFilter")
+                }
                 if canShowSuggestions && !session.isManager && !session.selectionChanged &&
                     (!suggested.isEmpty || !session.instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
                     HStack {

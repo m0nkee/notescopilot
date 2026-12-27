@@ -70,11 +70,16 @@ final class SharedMemoryFixture {
         UserDefaults.standard.setVolatileDomain(values, forName: UserDefaults.argumentDomain)
     }
 
-    private func requests() -> [[[String: Any]]] {
+    private func captures() -> [[String: Any]] {
         let captured = (try? String(contentsOf: work.appendingPathComponent("capture.jsonl"), encoding: .utf8)) ?? ""
         return captured.split(separator: "\n").compactMap { line in
-            guard let envelope = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any],
-                  let raw = envelope["body"] as? String,
+            (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any]
+        }
+    }
+
+    private func requests() -> [[[String: Any]]] {
+        captures().compactMap { envelope in
+            guard let raw = envelope["body"] as? String,
                   let body = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] else { return nil }
             return body["messages"] as? [[String: Any]]
         }
@@ -184,32 +189,135 @@ final class SharedMemoryFixture {
         let automatic = requests()[start + 1]
         try Self.check(Set(wireMemory(automatic)) == [scene, "I prefer concise bullet points."] && chat.memoryUsage != nil,
                        "Automatic panel request omitted a match or sent a private record")
+        let generated = chat.output
+        let edited = generated + "\nSynthesized hand edit for the next draft."
+        try Self.check(!chat.outputMayContainMemory && chat.history.count >= 4 && ChatSessionStore.load()?.output == generated,
+                       "Ordinary automatic memory cleared the ordinary session")
+        try Self.check(chat.applyOutputEdit(edited, replacing: generated, generation: chat.operationGeneration),
+                       "An ordinary auto-referenced draft could not be edited")
+        let restored = ChatEngine()
+        try Self.check(restored.output == edited && restored.outgoingHistory.last?.content == edited,
+                       "Restore lost the latest ordinary draft")
+        var index = requests().count
+        restored.run(prompt: "本次跳过记忆，请缩短上一稿。")
+        try await eventually("restored pause followed up") { !restored.busy }
+        try Self.check(wireMemory(requests()[index]).isEmpty &&
+                       requests()[index].contains { $0["role"] as? String == "assistant" && $0["content"] as? String == edited },
+                       "Pause repeated the injected block or dropped the edited prior draft")
+        index += 1
+        chat.run(prompt: "给 Quartz 项目写周报时不得列运费与交付安排。")
+        try await eventually("explicit restriction") { !chat.busy }
+        try Self.check(wireMemory(requests()[index]).isEmpty, "A contrary current instruction let older memory onto the wire")
+        index += 1
+        chat.run(prompt: "本次禁止引用记忆，请起草周报。")
+        try await eventually("explicit memory pause") { !chat.busy }
+        try Self.check(wireMemory(requests()[index]).isEmpty, "Current user prohibition did not disable automatic memory")
+        index += 1
         chat.run(prompt: "Same Quartz project freight and delivery schedule", allowAutomaticMemory: false)
         try await eventually("paused panel turn") { !chat.busy }
-        try Self.check(wireMemory(requests()[start + 2]).isEmpty && !text(requests()[start + 2]).contains("prior-draft marker"),
-                       "Pause sent memory or replayed a protected answer")
+        try Self.check(wireMemory(requests()[index]).isEmpty, "Pause sent an injected memory block")
 
         let selection = SelectionAIRequest()
         selection.select(.service(source))
         selection.run(instruction: "Outline the Quartz project freight and delivery schedule")
         await selection.task?.value
-        try Self.check(Set(wireMemory(requests()[start + 3])) == [scene, "I prefer concise bullet points."],
+        index += 1
+        try Self.check(Set(wireMemory(requests()[index])) == [scene, "I prefer concise bullet points."],
                        "Automatic selection missed approved memory")
         selection.run(instruction: "Use a fresh voice without memory")
         await selection.task?.value
-        try Self.check(wireMemory(requests()[start + 4]).isEmpty, "An explicit skip was ignored")
+        index += 1
+        try Self.check(wireMemory(requests()[index]).isEmpty, "An explicit skip was ignored")
+
+        let serviceRequest = SelectionAIRequest()
+        let service = SelectionAIPanel(request: serviceRequest, defaults: defaults)
+        service.presentOffscreen = { $0.contentView?.layoutSubtreeIfNeeded() }
+        defer { service.hide() }
+        showService(service, text: source)
+        service.customInstruction = "Outline the Quartz project freight and delivery schedule"
+        service.runCustom()
+        await serviceRequest.task?.value
+        index += 1
+        try Self.check(!wireMemory(requests()[index]).isEmpty, "Services skipped authorized automatic memory")
+        let latestEdit = service.result + "\nServices edited draft marker"
+        service.updateResult(latestEdit)
+        try Self.check(service.performToolKey("f"), "Could not start ordinary F")
+        service.customInstruction = "Shorten this draft without memory"
+        service.runCustom()
+        await serviceRequest.task?.value
+        index += 1
+        try Self.check(picker == nil && requests().count == index + 1 && wireMemory(requests()[index]).isEmpty &&
+                       requests()[index].contains { $0["role"] as? String == "assistant" && $0["content"] as? String == latestEdit },
+                       "Ordinary Services F lost the edited draft or opened a private review")
+
+        let port = port
+        let target = LocalDraftTarget(id: UUID(), baseURL: "http://127.0.0.1:11434/v1", model: "fixture", hasKey: false)!
+        let local = LocalDraftSession(original: source, store: store, targets: { [target] }, generate: { plan in
+            try await LocalDraftClient.generate(plan, fixturePort: port)
+        })
+        defer { local.dispose() }
+        local.chooseTarget(target.id)
+        local.confirmOffline(true)
+        local.updateInstruction("Outline the Quartz project freight and delivery schedule")
+        local.requestDraft()
+        try await eventually("automatic offline draft") { !local.running && local.draft != nil }
+        let localMessage = requests().last?.last?["content"] as? String ?? ""
+        let material = try JSONSerialization.jsonObject(with: Data(localMessage.utf8)) as? [String: Any]
+        try Self.check(Set(material?["memory"] as? [String] ?? []) == [scene, "I prefer concise bullet points."],
+                       "The offline draft omitted approved automatic records or sent private material")
+        index += 1
 
         let settings = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 470, height: 480),
                                 styleMask: [.titled], backing: .buffered, defer: false)
         settings.isReleasedWhenClosed = false
-        settings.contentView = NSHostingView(rootView: LocalMemoryAutomationSettings(expanded: true).padding(18))
+        let availableLanguages = await automation.recall.supportedLanguages()
+        settings.contentView = NSHostingView(rootView: LocalMemoryAutomationSettings(expanded: true, availableLanguages: availableLanguages).padding(18))
         try screenshot("05-学习与引用授权", window: settings, width: 480)
         settings.close()
 
+        let manager = CopilotMemoryPanel()
+        manager.show(.init(task: "", source: "", configuration: nil), manage: true) { _ in }
+        let classified = try await waitForPicker()
+        try screenshot("06-分类与来源", window: classified.window, width: 460)
+        classified.cancel()
+
+        let priorCandidate = work.appendingPathComponent("UnsafeCandidate")
+        let candidateKey = SymmetricKey(size: .bits256)
+        let current = try await store.snapshot()
+        let mixed = "我偏好简短的审阅报告，家人姓名是合成葵木，住在合成滩涂东巷。"
+        let invalid = LocalMemoryRecord(text: mixed, scope: .global, learned: true)
+        try LegacyMemoryFixture.write(.init(revision: UUID(), items: [invalid] + current.items), to: priorCandidate, key: candidateKey)
+        LocalMemoryAutomation.testStore = LocalMemoryStore(directory: priorCandidate, key: { _ in candidateKey })
+        let candidateIndex = requests().count
+        chat.run(prompt: "Draft the Quartz project freight and delivery schedule")
+        try await eventually("old unsafe row guarded at transport") { !chat.busy }
+        try Self.check(Set(wireMemory(requests()[candidateIndex])) == [scene, "I prefer concise bullet points."],
+                       "A mixed row learned by an older candidate replaced the safe global record")
+        LocalMemoryAutomation.testStore = store
+        let learningCalls = captures().filter { $0["path"] as? String == "/api/generate" }.count
+        for request in [mixed, "I prefer short paragraphs my sister is Coal", "本次不要学习，请按原文逐字处理。"] {
+            let next = requests().count
+            chat.run(prompt: request)
+            try await eventually("original mixed or exact request still processed") { !chat.busy }
+            try Self.check(requests().count == next + 1, "A rejected learning input interfered with the writing request")
+            if request.contains("逐字") {
+                try Self.check(wireMemory(requests()[next]).isEmpty, "Exact output injected memory")
+            }
+        }
+        try Self.check(captures().filter { $0["path"] as? String == "/api/generate" }.count == learningCalls,
+                       "A non-writing assertion, exact request, or mixed input reached the extraction service")
+
+        let beforeRevocation = chat.output
+        automation.authorize(nil)
+        try Self.check(chat.output == beforeRevocation && chat.outgoingHistory.allSatisfy { $0.automaticApproval == nil },
+                       "Revocation dropped the visible draft or exposed approved-only history")
+
         try profile(model: "changed-model")
+        let changedIndex = requests().count
         chat.run(prompt: "Draft the Quartz project freight and delivery schedule")
         try await eventually("destination change") { !chat.busy }
-        try Self.check(wireMemory(requests()[start + 5]).isEmpty, "Changing destinations carried the old approval")
+        try Self.check(wireMemory(requests()[changedIndex]).isEmpty && !text(requests()[changedIndex]).contains("prior-draft marker"),
+                       "Changing destinations carried the old approval or generated history")
         chat.run(prompt: "I prefer plain paragraphs for routine updates.")
         try await eventually("late extraction started") {
             FileManager.default.fileExists(atPath: work.appendingPathComponent("extraction-started").path)
@@ -741,6 +849,32 @@ final class SharedMemoryFixture {
         try Self.check(engine.pendingResult.isEmpty && engine.output.isEmpty,
                        "A canceled isolated command published a late answer during a different operation")
         print("PASS Notes /stop after anchor restoration, independent command cancellation and main-panel concurrency")
+
+        let automation = LocalMemoryAutomation.shared
+        let baseline = try await store.snapshot()
+        let phrase = "I prefer short outlines in writing."
+        let automatic = try await store.commit(.add(phrase, scope: .global), expected: baseline.revision)
+        LocalMemoryAutomation.testStore = store
+        automation.setReference(true)
+        automation.authorize(try AIRequestConfiguration.current())
+        defer { automation.setReference(false); LocalMemoryAutomation.testStore = nil }
+        current = snapshot(source + " " + token)
+        let autoStart = requests().count
+        invoke(liveCommand, token: token)
+        try await eventually("automatic independent Notes command") { requests().count == autoStart + 1 && !engine.busy }
+        try Self.check(wireMemory(requests()[autoStart]) == [phrase], "Notes command omitted automatic memory")
+
+        current = snapshot(source)
+        let automaticTemplate = TemplateRunner.runInNotes(ai, selection: source, bridge: notes, target: current)
+        await automaticTemplate?.value
+        try Self.check(requests().count == autoStart + 3 && requests()[autoStart + 1..<autoStart + 3].allSatisfy { wireMemory($0) == [phrase] },
+                       "AI template omitted automatic memory on a slot")
+        current = snapshot(source)
+        let literalAutomatic = TemplateRunner.runInNotes(literal, selection: source, bridge: notes, target: current)
+        await literalAutomatic?.value
+        try Self.check(requests().count == autoStart + 3 && writes.last == "Line one", "A pure template used automatic memory or AI")
+        _ = try await store.commit(.delete(automatic.items[0].id), expected: automatic.revision)
+        print("PASS independent Notes and two AI slots automatically referenced global memory; literal insertion stayed local")
     }
 
     private func nativeFields() async throws {

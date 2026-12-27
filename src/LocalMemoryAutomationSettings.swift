@@ -8,10 +8,13 @@ struct LocalMemoryAutomationSettings: View {
     @State private var modelStatus: String?
     @State private var authorization: AIRequestConfiguration?
     @State private var showAuthorization = false
-    @State private var languages: [String] = []
+    @State private var languages: [String]?
     @State private var isExpanded: Bool
 
-    init(expanded: Bool = false) { _isExpanded = State(initialValue: expanded) }
+    init(expanded: Bool = false, availableLanguages: [String]? = nil) {
+        _isExpanded = State(initialValue: expanded)
+        _languages = State(initialValue: availableLanguages)
+    }
 
     var body: some View {
         DisclosureGroup(L10n.text("Automatic Memory Settings"), isExpanded: $isExpanded) {
@@ -25,7 +28,9 @@ struct LocalMemoryAutomationSettings: View {
             port = String(automation.configuredPort)
             model = automation.configuredModel
         }
-        .task { languages = await automation.recall.supportedLanguages() }
+        .task(id: isExpanded) {
+            if isExpanded, languages == nil { languages = await automation.recall.supportedLanguages() }
+        }
         .onDisappear { check?.cancel(); check = nil }
     }
 
@@ -62,9 +67,11 @@ struct LocalMemoryAutomationSettings: View {
                 .accessibilityIdentifier("localMemory.enableReference")
             Text(L10n.text("Private snippets require confirmation every time. Automatic use is available for confirmed offline drafts and model destinations you approve here."))
                 .font(.caption).foregroundStyle(.secondary)
-            Text(languages.isEmpty ? L10n.text("Recall uses keywords on this Mac.") :
-                L10n.format("On-device sentence vectors: %@. Keyword fallback is available.", languages.joined(separator: ", ")))
-                .font(.caption).foregroundStyle(.secondary)
+            if let languages {
+                Text(languages.isEmpty ? L10n.text("Recall uses keywords on this Mac.") :
+                    L10n.format("On-device sentence vectors: %@. Keyword fallback is available.", languages.joined(separator: ", ")))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             if automation.referenceEnabled {
                 if let address = automation.destination?.dropFirst().first,
                    let name = automation.destination?.last {

@@ -162,7 +162,7 @@ def run(output, fixture, shared_memory=False):
                 delegate, marker, _ = (work / "src" / "main.swift").read_text().partition("// MARK: - 入口")
                 assert marker
                 (work / "AppDelegate.swift").write_text(delegate)
-                test_sources = [str(ROOT / "tests" / "local-draft" / "SharedMemory.swift")]
+                test_sources = [str(ROOT / "tests" / "local-draft" / name) for name in ("SharedMemory.swift", "LegacyMemoryFixture.swift")]
             subprocess.run(["swiftc", "-parse-as-library", "-D", "NC_LOCAL_DRAFT_TEST", "-D", "NC_APP_TEST",
                             *flags,
                             "-sdk", sdk, "-target", "arm64-apple-macos13", "-module-cache-path", str(work / "modules"),

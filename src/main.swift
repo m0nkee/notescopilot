@@ -523,6 +523,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func togglePanel(isOpen: Bool) {
         if isOpen {
+            engine.pauseMemoryLearning()
             panel.orderOut(nil)
             if NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier {
                 FrontmostTracker.shared.lastForeignApp?.activate()

@@ -16,6 +16,7 @@ final class LocalMemoryAutomation: ObservableObject {
         static let model = "nc.memory.extractModel"
         static let port = "nc.memory.extractPort"
         static let destination = "nc.memory.referenceDestination"
+        static let approval = "nc.memory.referenceApproval"
     }
 
     struct LearningTicket {
@@ -93,6 +94,11 @@ final class LocalMemoryAutomation: ObservableObject {
     func authorize(_ configuration: AIRequestConfiguration?) {
         destination = configuration.flatMap(Self.identity)
         defaults.set(destination, forKey: Key.destination)
+        defaults.set(destination.map { _ in UUID().uuidString }, forKey: Key.approval)
+    }
+
+    func fenceEarlierDrafts() {
+        if destination != nil { defaults.set(UUID().uuidString, forKey: Key.approval) }
     }
 
     private static func identity(_ configuration: AIRequestConfiguration) -> [String]? {
@@ -103,8 +109,14 @@ final class LocalMemoryAutomation: ObservableObject {
     }
 
     func isAuthorized(_ configuration: AIRequestConfiguration) -> Bool {
-        guard referenceEnabled, !locked, let destination else { return false }
-        return Self.identity(configuration) == destination && (try? AIRequestConfiguration.current()) == configuration
+        approval(for: configuration) != nil
+    }
+
+    func approval(for configuration: AIRequestConfiguration) -> UUID? {
+        guard referenceEnabled, !locked, let destination else { return nil }
+        guard defaults.bool(forKey: Key.reference), defaults.stringArray(forKey: Key.destination) == destination,
+              Self.identity(configuration) == destination, (try? AIRequestConfiguration.current()) == configuration else { return nil }
+        return defaults.string(forKey: Key.approval).flatMap(UUID.init(uuidString:))
     }
 
     func automatic(intent: String, source: String, configuration: AIRequestConfiguration?,
@@ -121,8 +133,9 @@ final class LocalMemoryAutomation: ObservableObject {
     }
 
     private static func allowsMemory(_ intent: String) -> Bool {
-        intent.range(of: #"不用记忆|不使用记忆|无需记忆|忽略.*记忆|不引用.*记忆|本次.*(?:停用|关闭).*记忆|\b(?:no|without) (?:saved )?memory\b|\b(?:ignore|skip|do not use|don't use) (?:my |any |saved )?(?:memory|preferences)\b"#,
-                     options: [.regularExpression, .caseInsensitive]) == nil
+        let chinese = #"(?:不用|不使用|无需|不引用|不要|不得|禁止|别|请勿|跳过|忽略|停用|关闭|禁用)(?:再|使用|引用|自动引用|自动使用|保存|学习|记住)?(?:本机|自动|已保存的|任何|之前的)*记忆|(?:不要|不再|禁止|别|停用|关闭|禁用)(?:自动|本机)?学习|(?:仅|只)(?:需|要)?(?:使用|依据|根据|处理)(?:我提供的|给定的)?原文|逐字|一字不(?:改|差)|原样(?:照抄|输出|转录|保留|复制)|照录|照抄"#
+        let english = #"\b(?:no|without) (?:any |saved |automatic )*memory\b|\b(?:ignore|skip|disable|turn off|do not use|don't use) (?:my |any |saved |automatic )*(?:memory|preferences|learning)\b|\b(?:do not|don't) learn\b|\b(?:use|include|process) (?:only|just) (?:the )?(?:original|source) (?:text|material)\b|\bverbatim\b|\bword[ -]for[ -]word\b|\b(?:copy|transcribe|reproduce) (?:it |this |the text )?exactly\b"#
+        return intent.range(of: chinese + "|" + english, options: [.regularExpression, .caseInsensitive]) == nil
     }
 
     func beginLearning(_ submitted: String?, owner: UUID, store: LocalMemoryStore? = nil) async -> LearningTicket? {

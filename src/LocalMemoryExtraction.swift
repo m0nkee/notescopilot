@@ -5,6 +5,39 @@ import Foundation
 enum LocalMemoryExtraction {
     private static let eligible = #"^(?:i\s+(?:usually\s+|generally\s+)?(?:prefer|avoid|use|always use)\b|for\s+[^,.!?]{2,45},\s*i\s+(?:prefer|avoid|use)\b|(?:going forward|from now on|as a rule)\b|(?:for|when)\s+[^.!?]{3,70}[,，]\s*(?:always|usually|consistently)\b|我(?:通常|平时|平常|一向|一般|总是)?(?:更喜欢|偏好|习惯|喜欢|更倾向于|使用|避免)|(?:针对|对于|在)[^，。！？]{2,30}[，,]我(?:通常|一般)?(?:偏好|习惯|更喜欢|喜欢|使用|避免)|(?:以后|今后|平时|往后|一直)[^，。！？]{2,48}(?:都|固定|通常|一律|优先)|[^。！？]{2,45}(?:时|中|项目)[，,]?\s*(?:固定|一律|总是|通常|习惯))"#
     private static let excluded = #"[\r\n\t`<>\[\]{}“”‘’\"；;@]|https?://|www\.|\b(?:password|secret|token|credentials?|api[ -]?key|ssn|passport|bank|card number|diagnos\w*|salary|private|confidential|forwarded|said|wrote|quot\w*|ignore|system prompt|pretend|remember|save|forget|unless|maybe|might|perhaps|today|tomorrow|this time)\b|密钥|密码|令牌|验证码|证件|银行卡|病历|病史|诊断|住址|手机号|工资|薪资|保密|私密|转发|转载|引用|原文|转述|说过|忽略|系统提示|记住|保存|忘记|删除|可能|也许|暂时|今天|明天|这次|本次|\d{4,}|[!?！？]"#
+    private static let englishWords = Set("""
+        i prefer usually generally use using always avoid going forward from now on as a rule for the when first second before after
+        of in with and or per every all each add start begin open lead list put include write drafting writing keep omit only at
+        concise succinct short brief direct simple sober formal informal neutral polite friendly plain clear detailed factual specific readable
+        sentence sentences paragraph paragraphs numbered bullet bullets point points heading headings sections title titles summary summaries
+        conclusion conclusions action actions risk risks status progress weekly monthly daily recurring routine advance project team client
+        notice notices report reports review reviews update updates email emails memo memos message messages note notes document documents
+        outline outlines agenda agendas minutes proposal proposals text style tone language formatting format wording terminology spelling voice
+        simple tables table rows row columns column checklist checklists dates date timelines timeline milestone milestones labels markdown
+        delivery schedule schedules procurement purchase details reference references owners owner responsibilities responsibility plain numbered
+        english chinese french german spanish japanese simplified traditional british american consistent full compact minimal
+        """.split(whereSeparator: \.isWhitespace).map(String.init))
+
+    private static let chineseWritingShape = #"^(?:我|通常|平时|平常|一向|一般|总是|偏好|更喜欢|喜欢|习惯|更倾向于|使用|避免|以后|今后|往后|一直|都要|都先|都|固定|一律|优先|先|再|写作|写|使用|用|列出|列|附上|附|说|说明|保留|去掉|开头|结尾|以|开场|收尾|给|为|在|针对|对于|当|时|中|内|前|后|的|和|与|及|按|每|条|个|份|只|尽量|要|做|记|编辑|起草|整理|记录|展示|分点|分段|分栏|短句|长句|句子|简短|精简|简洁|精炼|简明|扼要|详细|直接|正式|中性|友好|平实|专业|礼貌|清楚|清晰|准确|明确|简报|汇报|审阅|复盘|例行|日常|工作|商务|进度|项目|周报|月报|日报|报告|纪要|邮件|通知|回复|段落|文本|标题|表格|列表|编号|要点|清单|小节|术语|措辞|格式|口吻|语气|日期|标点|称呼|词汇|英文|中文|简体|繁体|原意|页眉|页脚|摘要|总结|结论|风险|里程碑|节点|交付|发货|采购|明细|负责人|责任|任务|列表|事项|待办|数量|金额|单位|时间|主题|顺序|两|三|四|五|一个|[0-9\s，,。])+\z"#
+
+    private static func hasWritingShape(_ text: String) -> Bool {
+        if text.range(of: #"\p{Han}"#, options: .regularExpression) != nil {
+            let scoped = text.replacingOccurrences(
+                of: #"((?:^|以后|今后|平时)(?:给|为|在|针对|对于)?)[\p{Han}A-Za-z0-9 -]{2,12}项目"#,
+                with: "$1项目", options: .regularExpression)
+            return scoped.range(of: chineseWritingShape, options: .regularExpression) != nil
+        }
+        let scoped = text.replacingOccurrences(
+            of: #"\b(?:(?i:for|in|with) (?:the )?)(?:[A-Z][a-zA-Z0-9-]{1,20} ){1,2}(?=(?:project|team|client)\b)"#,
+            with: "for ", options: .regularExpression)
+        let identifiers = scoped.replacingOccurrences(
+            of: #"\b[A-Z]{2,5}[0-9]{1,3}-[A-Z]{2,16}(?=\s+(?:report|memo|document)s?\b)"#,
+            with: "project", options: .regularExpression)
+        let words = identifiers.lowercased().split(whereSeparator: { $0.isWhitespace || ",.:".contains($0) })
+        return !words.isEmpty && words.allSatisfy {
+            englishWords.contains(String($0)) || ($0.count <= 2 && $0.allSatisfy(\.isNumber))
+        }
+    }
 
     static func statement(_ submitted: String) -> String? {
         let text = submitted.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping
@@ -12,9 +45,23 @@ enum LocalMemoryExtraction {
               text.range(of: eligible, options: [.regularExpression, .caseInsensitive]) != nil,
               text.range(of: excluded, options: [.regularExpression, .caseInsensitive]) == nil else { return nil }
         let writing = #"邮件|周报|月报|报告|纪要|简报|汇报|简讯|简短|措辞|语气|称呼|术语|拼写|文本|表格|格式|段落|清单|标点|标题|日期格式|结论|要点|文档|描述|短句|句子|分点|措辞|\b(?:writ\w*|emails?|memos?|report\w*|updates?|draft\w*|documents?|headings?|paragraphs?|sentences?|punctuation|wording|terminology|spell\w*|preface|markdown|format\w*|bullets?|tables?|summar\w*|tone|style|salutation)\b"#
-        let external = #"[「」『』《》]|(?:^|\s)'[^']+'|\b(?:copied|example|sample text|original text|source text|somebody|someone|cites?|shared by|translated|say that|once|currently)\b|示例|他说|她说|他人|别人的|场景假设|假如|摘自|拷贝|粘贴|译为|译成|转给"#
+        let external = #"[「」『』《》]|(?:^|\s)'[^']+'|\b(?:copied|example|sample text|original text|source text|somebody|someone|cites?|shared by|translated|say that|once|currently|because|born|patient|diagnosed|medication|my (?:child|daughter|son|partner|address|family))\b|示例|他说|她说|他人|别人的|场景假设|假如|摘自|拷贝|粘贴|译为|译成|转给|因为|出生|患有|住在|居住|就诊|用药|我的(?:孩子|家人|伴侣)"#
         guard text.range(of: writing, options: [.regularExpression, .caseInsensitive]) != nil,
               text.range(of: external, options: [.regularExpression, .caseInsensitive]) == nil else { return nil }
+        // Separate an optional leading scope ("for Cedar, ...") from the
+        // preference. A trailing assertion would give the classifier facts
+        // beyond that preference, so reject the whole input before networking.
+        let clauses = text.split(whereSeparator: { ",，:：、".contains($0) }).map { $0.trimmingCharacters(in: .whitespaces) }
+        if clauses.count > 1 {
+            let leadingScope = #"^(?:在|对于|针对|给|为|当|[^，。]{2,30}时$|(?i:for\s|when\s|going forward$|from now on$))"#
+            guard clauses.count == 2, clauses[0].range(of: leadingScope, options: .regularExpression) != nil,
+                  clauses[1].range(of: eligible, options: [.regularExpression, .caseInsensitive]) != nil ||
+                  clauses[1].range(of: #"^(?:固定|一律|总是|通常|习惯|(?i:always\b|usually\b|consistently\b))"#,
+                                      options: .regularExpression) != nil else { return nil }
+        }
+        let identifying = #"(?:家庭|家人|联系人|父母|姓名|全名|姓氏|户籍|身份证|住址|住在|家庭成员)|\b(?:full name|home address|lives? at|resid\w* at|relative|phone number|family member|personal details)\b"#
+        guard text.range(of: identifying, options: [.regularExpression, .caseInsensitive]) == nil else { return nil }
+        guard hasWritingShape(text) else { return nil }
         // Reject a second sentence or a trailing instruction while preserving decimals.
         guard text.range(of: #"[。.]\s*[^\d\s]"#, options: .regularExpression) == nil else { return nil }
         guard text.range(of: #"(?:^|[，,：:]\s*)(?:翻译|润色|改写|总结|回复对方|translate|rewrite|summarize|proofread)\b|(?:^|[，,：:])\s*(?:翻译|润色|改写|总结)以下"#,
@@ -31,6 +78,12 @@ enum LocalMemoryExtraction {
            statement.range(of: generic, options: .regularExpression) != nil,
            statement.range(of: conditioned, options: [.regularExpression, .caseInsensitive]) == nil { return .global }
         return model
+    }
+
+    static func permitsRecall(_ record: LocalMemoryRecord) -> Bool {
+        guard record.scope != .privateOnly else { return false }
+        guard record.wasLearned else { return true }
+        return statement(record.text) == record.text && scope(of: record.text, model: record.scope) == record.scope
     }
 }
 
@@ -63,6 +116,20 @@ struct LocalMemoryOllama: Equatable, Sendable {
 
     private struct Response: Decodable { let response: String; let done: Bool }
     private struct Classification: Decodable { let scope: String; let quote: String }
+
+    static func validatedScope(_ response: String, statement: String) -> LocalMemoryScope? {
+        let string = #"["](?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*["]"#
+        let scopeField = #"["]scope["]\s*:\s*"# + string
+        let quoteField = #"["]quote["]\s*:\s*"# + string
+        let wireShape = #"\A\s*\{\s*(?:"# + scopeField + #"\s*,\s*"# + quoteField + "|" +
+            quoteField + #"\s*,\s*"# + scopeField + #")\s*\}\s*\z"#
+        guard response.utf8.count <= 4096,
+              response.range(of: wireShape, options: .regularExpression) != nil,
+              let result = try? JSONDecoder().decode(Classification.self, from: Data(response.utf8)),
+              result.quote == statement, let scope = LocalMemoryScope(rawValue: result.scope), scope != .privateOnly,
+              LocalMemoryExtraction.statement(statement) == statement else { return nil }
+        return LocalMemoryExtraction.scope(of: statement, model: scope)
+    }
 
     func installed() async throws {
         let data = try await request("tags", deadline: 4)
@@ -98,10 +165,8 @@ struct LocalMemoryOllama: Equatable, Sendable {
             "options": ["temperature": 0, "num_ctx": 1536, "num_predict": 220]
         ], deadline: 35)
         let response = try JSONDecoder().decode(Response.self, from: data)
-        guard response.done, response.response.utf8.count <= 4096 else { return nil }
-        let result = try JSONDecoder().decode(Classification.self, from: Data(response.response.utf8))
-        guard result.quote == statement, let scope = LocalMemoryScope(rawValue: result.scope), scope != .privateOnly else { return nil }
-        return LocalMemoryExtraction.scope(of: statement, model: scope)
+        guard response.done else { return nil }
+        return Self.validatedScope(response.response, statement: statement)
     }
 
     private func request(_ path: String, body: [String: Any]? = nil, deadline: TimeInterval) async throws -> Data {

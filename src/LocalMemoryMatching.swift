@@ -206,11 +206,29 @@ enum LocalMemoryMatching {
             queryProfile(intent).signals.changesProject(from: queryProfile(source).signals)
         }
 
+        func sharesSubject(_ record: LocalMemoryRecord, query: String) -> Bool {
+            let task = queryProfile(query).signals
+            let candidate = Profile(record.text).signals
+            return !task.projects.isDisjoint(with: candidate.projects) ||
+                !task.identifiers.isDisjoint(with: candidate.identifiers)
+        }
+
+        func sharesFocusedTopic(_ record: LocalMemoryRecord, query: String) -> Bool {
+            guard sharesSubject(record, query: query) else { return false }
+            let task = queryProfile(query)
+            let candidate = Profile(record.text)
+            guard task.signals.negative == candidate.signals.negative else { return false }
+            return task.terms.intersection(candidate.terms).contains { term in
+                term.text.count >= (term.han ? 2 : 4) && frequency[term, default: 0] <= 2 &&
+                    !task.signals.projects.contains { $0.contains(term.text) }
+            }
+        }
+
         func hasTopic(_ query: String) -> Bool {
             let profile = queryProfile(query)
             let anchors = profile.signals.projects.union(profile.signals.identifiers)
             return profile.terms.contains { term in
-                !anchors.contains { $0.contains(term.text) } && term.text.count >= (term.han ? 3 : 4)
+                !anchors.contains { $0.contains(term.text) } && term.text.count >= (term.han ? (anchors.isEmpty ? 3 : 2) : 4)
             }
         }
 

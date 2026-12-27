@@ -269,7 +269,8 @@ actor LocalMemoryStore {
             return .add(LocalMemoryRecord(text: normalized, scope: scope))
         case .learn(let text, let scope):
             try Task.checkCancellation()
-            guard scope != .privateOnly else { throw LocalMemoryError.conflict }
+            guard scope != .privateOnly, LocalMemoryExtraction.statement(text) == text,
+                  LocalMemoryExtraction.scope(of: text, model: scope) == scope else { throw LocalMemoryError.conflict }
             guard items.count < 100 else { throw LocalMemoryError.full }
             let normalized = try LocalMemoryRecord.normalized(text)
             guard !items.contains(where: { Self.learningIdentity($0.text) == Self.learningIdentity(normalized) }) else {
