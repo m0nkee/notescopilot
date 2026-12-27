@@ -6,5 +6,5 @@ trap 'rm -rf "$WORK"' EXIT
 swiftc -O -suppress-warnings -parse-as-library -D NC_LOCAL_MEMORY_TEST \
   -module-cache-path "$WORK/modules" -o "$WORK/fixture" \
   tests/local-draft/SQLiteMemory.swift tests/local-draft/LegacyMemoryFixture.swift \
-  src/LocalMemory*.swift src/Localization.swift
-"$WORK/fixture" "$WORK"
+  src/LocalMemory{Database,Store,Matching,Signals,Relations,Extraction,Recall}.swift src/Localization.swift
+"$WORK/fixture" "$WORK" "$@"

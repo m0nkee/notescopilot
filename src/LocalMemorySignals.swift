@@ -14,7 +14,7 @@ struct LocalMemorySignals {
     private let orderedEnvironments: [String]
 
     private static let projectPattern = try! NSRegularExpression(pattern:
-        #"(?:项目|\bproject)\s*[：:]?\s*[「“"]([^」”"]{2,32})[」”"]|[「“"]([^」”"]{2,32})[」”"]\s*(?:项目|project\b)|项目\s*[：:]\s*([\p{Han}a-z0-9-]{2,12})|([\p{Han}]{2,8})\s*项目|\bproject\s+([a-z][a-z0-9-]+)|\b([a-z][a-z0-9-]+)\s+project\b"#)
+        #"(?:项目|\bproject)\s*[：:]?\s*[「“"]([^」”"]{2,32})[」”"]|[「“"]([^」”"]{2,32})[」”"]\s*(?:项目|project\b)|项目\s*[：:]\s*([\p{Han}a-z0-9-]{2,12})|(?:针对|对于|给|为|在|向)?([\p{Han}]{2,8})\s*项目|\bproject\s+([a-z][a-z0-9-]+)|\b([a-z][a-z0-9-]+)\s+project\b"#)
     private static let versionPattern = try! NSRegularExpression(pattern:
         #"(?:(?<![a-z0-9])v(?:er\.?)?|\b(?:version|release|build)|版本|构建号)\s*[:：#]?\s*[0-9]+(?:[.][0-9a-z]+)*(?:[-+][0-9a-z]+(?:[.-][0-9a-z]+)*)?(?![a-z0-9])|(?<![0-9.])[0-9]+(?:\.[0-9]+){2,3}(?:[-+][0-9a-z]+(?:[.-][0-9a-z]+)*)?(?![a-z0-9.])|(?<![0-9.])[0-9]+(?:\.[0-9]+)?(?=\s*版)"#)
     private static let identifierPattern = try! NSRegularExpression(pattern:

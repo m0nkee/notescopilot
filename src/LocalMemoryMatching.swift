@@ -170,6 +170,30 @@ enum LocalMemoryMatching {
             }.prefix(3).map(\.suggestion)
         }
 
+        func compatible(_ record: LocalMemoryRecord, intent: String, selection: String) -> Bool {
+            let task = queryProfile(intent)
+            let context = queryProfile(selection)
+            let candidate = Profile(record.text)
+            let relations = LocalMemoryRelations(candidate.folded)
+            guard !task.signals.conflicts(with: candidate.signals, fallback: context.signals),
+                  !LocalMemoryRelations(task.folded).conflicts(with: relations) else { return false }
+            return task.signals.changesProject(from: context.signals) ||
+                !LocalMemoryRelations(context.folded).conflicts(with: relations)
+        }
+
+        func semanticGrounding(_ record: LocalMemoryRecord, query: String) -> Bool {
+            guard query.count >= 6 else { return false }
+            let task = queryProfile(query)
+            let candidate = Profile(record.text)
+            let sharedSubject = !task.signals.projects.isDisjoint(with: candidate.signals.projects) ||
+                !task.signals.identifiers.isDisjoint(with: candidate.signals.identifiers)
+            if sharedSubject { return task.signals.negative == candidate.signals.negative }
+            // A shared topic alone cannot substitute for a named project or ID.
+            guard candidate.signals.projects.isEmpty, candidate.signals.identifiers.isEmpty else { return false }
+            let shared = task.terms.intersection(candidate.terms)
+            return task.signals.negative == candidate.signals.negative && shared.contains { $0.text.count >= ($0.han ? 3 : 4) }
+        }
+
         private func evidence(in snippet: Profile, for query: Profile, relations: LocalMemoryRelations,
                               fallback: LocalMemorySignals? = nil,
                               candidateRelations: (() -> LocalMemoryRelations)? = nil) -> (terms: [String], score: Int)? {

@@ -23,17 +23,37 @@ enum LocalMemoryError: LocalizedError, Equatable {
     }
 }
 
+enum LocalMemoryScope: String, Codable, CaseIterable, Sendable {
+    case privateOnly, global, situational
+
+    var title: String {
+        switch self {
+        case .privateOnly: return L10n.text("Private")
+        case .global: return L10n.text("Global Preference")
+        case .situational: return L10n.text("Situational Memory")
+        }
+    }
+}
+
 struct LocalMemoryRecord: Codable, Equatable, Identifiable, Sendable {
     let id: UUID
     let text: String
     let updatedAt: Date
     let revision: UUID
+    // Optional keys keep v2.22 rows readable without touching their ciphertext.
+    private let classification: LocalMemoryScope?
+    private let learned: Bool?
+    var scope: LocalMemoryScope { classification ?? .privateOnly }
+    var wasLearned: Bool { learned == true }
 
-    init(id: UUID = UUID(), text: String, updatedAt: Date = .now, revision: UUID = UUID()) {
+    init(id: UUID = UUID(), text: String, updatedAt: Date = .now, revision: UUID = UUID(),
+         scope: LocalMemoryScope = .privateOnly, learned: Bool = false) {
         self.id = id
         self.text = text
         self.updatedAt = updatedAt
         self.revision = revision
+        classification = scope == .privateOnly ? nil : scope
+        self.learned = learned ? true : nil
     }
 
     static func normalized(_ text: String) throws -> String {
@@ -60,7 +80,9 @@ struct LocalMemorySnapshot: Codable, Equatable, Sendable {
 }
 
 enum LocalMemoryChange: Sendable {
-    case add(String), edit(UUID, String), delete(UUID), clear
+    case add(String, scope: LocalMemoryScope = .privateOnly)
+    case edit(UUID, String, scope: LocalMemoryScope? = nil)
+    case learn(String, scope: LocalMemoryScope), delete(UUID), clear
 }
 
 actor LocalMemoryStore {
@@ -240,22 +262,38 @@ actor LocalMemoryStore {
         guard current.revision == expected else { throw LocalMemoryError.conflict }
         let items = current.items
         switch change {
-        case .add(let text):
+        case .add(let text, let scope):
             guard items.count < 100 else { throw LocalMemoryError.full }
             let normalized = try LocalMemoryRecord.normalized(text)
             guard !items.contains(where: { $0.text == normalized }) else { throw LocalMemoryError.duplicate }
-            return .add(LocalMemoryRecord(text: normalized))
-        case .edit(let id, let text):
+            return .add(LocalMemoryRecord(text: normalized, scope: scope))
+        case .learn(let text, let scope):
+            try Task.checkCancellation()
+            guard scope != .privateOnly else { throw LocalMemoryError.conflict }
+            guard items.count < 100 else { throw LocalMemoryError.full }
+            let normalized = try LocalMemoryRecord.normalized(text)
+            guard !items.contains(where: { Self.learningIdentity($0.text) == Self.learningIdentity(normalized) }) else {
+                throw LocalMemoryError.duplicate
+            }
+            return .add(LocalMemoryRecord(text: normalized, scope: scope, learned: true))
+        case .edit(let id, let text, let scope):
             guard let index = items.firstIndex(where: { $0.id == id }) else { throw LocalMemoryError.conflict }
             let normalized = try LocalMemoryRecord.normalized(text)
             guard !items.contains(where: { $0.id != id && $0.text == normalized }) else { throw LocalMemoryError.duplicate }
-            return .edit(index, LocalMemoryRecord(id: id, text: normalized))
+            return .edit(index, LocalMemoryRecord(id: id, text: normalized, scope: scope ?? items[index].scope))
         case .delete(let id):
             guard let index = items.firstIndex(where: { $0.id == id }) else { throw LocalMemoryError.conflict }
             return .delete(index)
         case .clear:
             return .clear
         }
+    }
+
+    private static func learningIdentity(_ text: String) -> String {
+        // Coalesce presentation-only duplicates without rewriting any item or
+        // normalizing case, digits, negation, subjects, or internal punctuation.
+        text.trimmingCharacters(in: CharacterSet(charactersIn: ".。"))
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
     }
 
     private func importSnapshot(_ snapshot: LocalMemorySnapshot, database: LocalMemoryDatabase,
