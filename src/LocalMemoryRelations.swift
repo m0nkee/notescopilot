@@ -76,6 +76,8 @@ struct LocalMemoryRelations {
         #"^(归档|登记|签收|提交|核对|检查|确认|发出|发送|打印|盖章|验收)([\p{Han}]{2,})$"#)
     private static let orderLeadIn = try! NSRegularExpression(pattern:
         #"^(?:(?:才|先|随后|接着|然后|再)?(?:完成|进行)|才|先|随后|接着|然后|再)(?=\p{Han}{2,})"#)
+    private static let openingPlacement = try! NSRegularExpression(pattern:
+        #"(?:把|将)([^，。！？]{2,45}?)(?:放|写|移|排)(?:在|到)?(?:第一句|第一段|首句|首段|开头|开篇)|(?:第一句|第一段|首句|首段|开头|开篇)(?:要|应|先|须)?(?:写|说|交代|说明|列出|列|放|强调)([^，。！？]{2,45})$"#)
     private static let boundary = CharacterSet(charactersIn: "，,。；;！？!?\n")
     private static let groupingComma = try! NSRegularExpression(pattern: #"(?<=\d),(?=\d{3}(?:\D|$))"#)
     private static let sentenceBreak = CharacterSet(charactersIn: "。；;！？!?\n")
@@ -84,6 +86,7 @@ struct LocalMemoryRelations {
 
     private var bindings: [Binding] = []
     private var order: [Order] = []
+    private var opening: [String] = []
 
     init(_ text: String) {
         let text = text.contains(",") ? LocalMemorySignals.replacing(Self.groupingComma, in: text, with: "") : text
@@ -95,7 +98,8 @@ struct LocalMemoryRelations {
                 "必须", "仅限", "不得", "禁止", "不", "暂时", "已经", "启用", "停用", "开启", "禁用",
                 "enable", "disable", "may", "must", "authorized", "approved", "permitted", "allowed"]
                 .contains(where: text.contains)
-        let hasOrder = ["先", "前", "后", "before", "after", "prior to", "following"].contains(where: text.contains)
+        let hasOrder = ["先", "前", "后", "第一句", "第一段", "首句", "首段", "开头", "开篇",
+                        "before", "after", "prior to", "following"].contains(where: text.contains)
         guard hasBindings || hasOrder else { return }
         for sentence in text.components(separatedBy: Self.sentenceBreak) {
             let pieces: [String]
@@ -112,6 +116,10 @@ struct LocalMemoryRelations {
                 let previous = index > 0 ? clauses[index - 1] : ""
                 if hasBindings { addBindings(clause, previous: previous, next: next) }
                 if hasOrder {
+                    if let match = LocalMemorySignals.matches(Self.openingPlacement, in: clause).first,
+                       let range = (1...2).compactMap({ Range(match.range(at: $0), in: clause) }).first {
+                        opening.append(Self.context(clause[range]))
+                    }
                     if let relation = Self.readOrder(clause) {
                         order.append(relation)
                     } else if !next.isEmpty, Self.joinsOrder(clause, next), let relation = Self.readOrder(clause + "," + next) {
@@ -370,7 +378,7 @@ struct LocalMemoryRelations {
     }
 
     func conflicts(with candidate: @autoclosure () -> Self) -> Bool {
-        guard !bindings.isEmpty || !order.isEmpty else { return false }
+        guard !bindings.isEmpty || !order.isEmpty || !opening.isEmpty else { return false }
         let other = candidate()
         for binding in bindings {
             guard !binding.scope.isEmpty else { continue }
@@ -382,7 +390,9 @@ struct LocalMemoryRelations {
             }
             if !peers.isEmpty && peers.allSatisfy({ Self.incompatible(binding, $0) }) { return true }
         }
-        return reversesOrder(other)
+        return reversesOrder(other) || opening.contains { lead in
+            other.order.contains { Self.sameOrderStep($0.second, lead) && !Self.sameOrderStep($0.first, lead) }
+        }
     }
 
     private static func incompatible(_ lhs: Binding, _ rhs: Binding) -> Bool {

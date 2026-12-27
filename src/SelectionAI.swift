@@ -321,7 +321,7 @@ final class SelectionAIRequest {
     private struct Prompt {
         let instruction: String
         var recallIntent: String? = nil
-        let history: [ChatMessageRecord]
+        var history: [ChatMessageRecord]
         /// 最终发给模型的用户消息；追问时用于把完整首轮任务放进历史。
         let user: String
         /// 首轮把当前选区放进最终消息，追问则只放进历史，避免重复附带原文。
@@ -330,6 +330,7 @@ final class SelectionAIRequest {
 
     private enum DisplaySubmission { case newTool, followUp, regeneration }
     private var earlierTurns: [ConversationTurn] = []
+    private var answeredReplayFenced = false
     private var answeredTurn: ConversationTurn?
     private var pendingQuestion: String?
     private(set) var displaySession = UUID()
@@ -436,8 +437,9 @@ final class SelectionAIRequest {
 
     private var followUpHistory: [ChatMessageRecord] {
         guard let answeredPrompt else { return [] }
-        let turn = [ChatMessageRecord(role: "user", content: answeredPrompt.user, automaticApproval: answeredAutomaticApproval),
+        let pair = [ChatMessageRecord(role: "user", content: answeredPrompt.user, automaticApproval: answeredAutomaticApproval),
                     ChatMessageRecord(role: "assistant", content: resultText, automaticApproval: answeredAutomaticApproval)]
+        let turn = answeredReplayFenced ? pair.map { $0.fencingAutomaticReplay() } : pair
         return Array((answeredPrompt.history + turn).suffix(ChatEngine.historyMessageLimit))
     }
 
@@ -452,7 +454,7 @@ final class SelectionAIRequest {
         guard !LocalMemoryAutomation.blocksMemorySelection(instruction) else { return false }
         return priorDraftRequiresReview || (answeredAutomaticApproval != nil &&
             LocalMemoryAutomation.refersToEarlierDraft(instruction) &&
-            !LocalMemoryAutomation.allowsDerivedHistory(instruction, in: followUpHistory))
+            (answeredReplayFenced || !LocalMemoryAutomation.allowsDerivedHistory(instruction, in: followUpHistory)))
     }
 
     private func replayable(_ history: [ChatMessageRecord], for configuration: AIRequestConfiguration?, intent: String) -> [ChatMessageRecord] {
@@ -532,7 +534,9 @@ final class SelectionAIRequest {
                 let ticket = await automation.beginLearning(
                     authored && allowAutomaticMemory && self.complete == nil ? prompt.instruction : nil, owner: self.learningOwner)
                 let matches = memory == nil && allowAutomaticMemory ? await automation.automatic(
-                    intent: recallIntent, source: selection.text, configuration: configuration) : []
+                    intent: recallIntent, source: selection.text, configuration: configuration,
+                    hasPreviousDraft: self.replayable(prompt.history, for: configuration, intent: recallIntent).contains { $0.role == "assistant" },
+                    configuredWritingTask: prompt.recallIntent != nil) : []
                 let snippets = try await memory?.prepare(for: configuration) {
                     self.requestID == id && isCurrent()
                 } ?? matches.map(\.record.text)
@@ -549,6 +553,16 @@ final class SelectionAIRequest {
                 let ordinaryApproval = memory == nil && (!matches.isEmpty || inheritedAutomatic) ? approval : nil
                 if let draft = memory?.previousDraft {
                     history.append(.init(role: "assistant", content: draft))
+                }
+                var retained = prompt
+                if LocalMemoryAutomation.fencesConflictingHistory(recallIntent, in: prompt.history.filter { $0.canReplay(under: approval) }) {
+                    retained.history = prompt.history.map { $0.fencingAutomaticReplay() }
+                    self.submittedPrompt = retained
+                    self.answeredReplayFenced = self.answeredAutomaticApproval != nil
+                    if var previous = self.answeredPrompt {
+                        previous.history = previous.history.map { $0.fencingAutomaticReplay() }
+                        self.answeredPrompt = previous
+                    }
                 }
                 let text: String
                 if let complete = self.complete {
@@ -579,9 +593,10 @@ final class SelectionAIRequest {
                     }
                 }
                 self.pendingQuestion = nil
-                self.answeredPrompt = prompt
+                self.answeredPrompt = retained
                 self.answeredConfiguration = configuration
                 self.answeredAutomaticApproval = ordinaryApproval
+                self.answeredReplayFenced = false
                 self.resultMayContainMemory = self.lastRunWasPrivate
                 self.regenerationDraft = memory?.previousDraft
                 self.sentReference = fields

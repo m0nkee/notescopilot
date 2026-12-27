@@ -521,7 +521,7 @@ final class LocalDraftSession: ObservableObject {
                 let ticket = await automation.beginLearning(allowAutomatic ? plan.materials.instruction : nil, owner: owner, store: store)
                 let matches = allowAutomatic && plan.records.isEmpty ? await automation.automatic(
                     intent: plan.materials.instruction ?? plan.materials.skill ?? "", source: plan.materials.selection,
-                    configuration: nil, offlineDraft: true, store: store) : []
+                    configuration: nil, offlineDraft: true, store: store, configuredWritingTask: plan.materials.skill != nil) : []
                 let actual = matches.isEmpty ? plan : try LocalDraftPlan(selection: plan.materials.selection,
                     skill: self?.skill, instruction: plan.materials.instruction ?? "", records: matches.map(\.record), target: plan.target)
                 guard try await Self.recordsAreCurrent(actual, in: store) else { throw LocalDraftError.staleMaterials }

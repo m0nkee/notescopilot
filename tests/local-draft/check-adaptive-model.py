@@ -9,6 +9,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -24,7 +25,7 @@ def available_port():
         return reservation.getsockname()[1]
 
 
-def run(weights, model, port):
+def run(weights, model, port, native_output=None):
     with tempfile.TemporaryDirectory(prefix="nc-adaptive-ollama-") as path:
         root = Path(path).resolve()
         home = root / "home"
@@ -69,6 +70,11 @@ def run(weights, model, port):
                 print(f"Isolated Ollama on loopback port {port}, model {model}", flush=True)
                 subprocess.run([str(ROOT / "tests/local-draft/check-sqlite.sh"), "--model", str(port), model],
                                cwd=ROOT, env=env, check=True, timeout=240)
+                if native_output:
+                    # The native fixture creates its own sandbox. Pass the
+                    # port explicitly while keeping its actual-user-home deny.
+                    subprocess.run([sys.executable, "-B", str(ROOT / "tests/local-draft/run.py"), str(native_output),
+                                    "--shared-memory", "--ollama", str(port), model], cwd=ROOT, check=True, timeout=300)
             except (RuntimeError, subprocess.SubprocessError):
                 diagnostics = server_log.read_text().splitlines()[-16:]
                 for line in diagnostics:
@@ -89,7 +95,9 @@ if __name__ == "__main__":
     parser.add_argument("--weights", type=Path, default=Path.home() / ".ollama/models")
     parser.add_argument("--model", default="qwen2.5-coder:7b")
     parser.add_argument("--port", type=int)
+    parser.add_argument("--native-output", type=Path)
     args = parser.parse_args()
     if not shutil.which("ollama") or not args.weights.is_dir():
         parser.error("Ollama and an existing model directory are required")
-    run(args.weights.resolve(), args.model, args.port or available_port())
+    run(args.weights.resolve(), args.model, args.port or available_port(),
+        args.native_output.resolve() if args.native_output else None)

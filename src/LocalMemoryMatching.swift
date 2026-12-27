@@ -306,6 +306,12 @@ enum LocalMemoryMatching {
         Set(Profile(text).terms.filter { $0.text.count >= ($0.han ? 3 : 4) }.map(\.text))
     }
 
+    static func separateInlineMaterial(in text: String) -> (task: String, material: String) {
+        let marker = #"(?:^|[。.!?！？\n;,；，]\s*)(?:选区|原文|正文|材料|草稿|(?:source\s+)?text|materials?|draft)\s*[:：]\s*"#
+        guard let range = text.range(of: marker, options: [.regularExpression, .caseInsensitive]) else { return (text, "") }
+        return (String(text[..<range.lowerBound]), String(text[range.upperBound...]))
+    }
+
     struct HistoryConstraints {
         private let profile: Profile
         private let relations: LocalMemoryRelations

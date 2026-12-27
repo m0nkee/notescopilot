@@ -38,8 +38,9 @@ final class SharedMemoryFixture {
         let fixture = SharedMemoryFixture(work: work, output: URL(fileURLWithPath: args[2]),
                                           port: UInt16(args[3])!, store: store)
         do {
+            let model = args.count == 6 ? Int(args[4]).flatMap { LocalMemoryOllama(port: $0, model: args[5]) } : nil
             try await fixture.run(other: LocalMemoryStore(directory: work.appendingPathComponent("SyntheticMemory"),
-                                                         key: { _ in key }))
+                                                         key: { _ in key }), model: model)
         } catch {
             fputs("Shared memory fixture: \(error)\n", stderr)
             exit(1)
@@ -125,7 +126,7 @@ final class SharedMemoryFixture {
         try png.write(to: output.appendingPathComponent(name + ".png"))
     }
 
-    private func run(other: LocalMemoryStore) async throws {
+    private func run(other: LocalMemoryStore, model: LocalMemoryOllama?) async throws {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
         ProfileStore.defaults = defaults
@@ -152,7 +153,79 @@ final class SharedMemoryFixture {
         try await nativeFields()
         try await adaptive(other: other)
         try await sceneTopics()
+        try await everydayWriting(using: model ?? LocalMemoryOllama(port: Int(port), model: "fixture")!)
         print("PASS shared memory wire, revisions, history, cancellation, Services, Notes commands, templates and browser field handoffs")
+    }
+
+    private func everydayWriting(using model: LocalMemoryOllama) async throws {
+        let automation = LocalMemoryAutomation.shared
+        LocalMemoryAutomation.testStore = store
+        defer {
+            automation.setLearning(nil)
+            automation.setReference(false)
+            LocalMemoryAutomation.testStore = nil
+        }
+        try profile()
+        try await model.installed()
+        automation.setLearning(model)
+        automation.setReference(true)
+        automation.authorize(try AIRequestConfiguration.current())
+        let pairs: [(String, String, LocalMemoryScope, String)] = [
+            ("今后写产品公告时，第一句先交代读者要做什么。", "请起草一版。", .global, "请给新产品起草一份公告。"),
+            ("For future product announcements, put the reader’s next step in the opening sentence.",
+             "Please write a draft.", .global, "Draft an announcement for the quarterly release."),
+            ("松灯项目以后写维护通知时，先写受影响的使用者，再说恢复安排。",
+             "请先起草。", .situational, "为松灯项目起草维护通知，说明受影响的使用者和恢复安排。"),
+            ("When drafting maintenance notices for the Juniper Quay project, always describe who is affected before discussing recovery.",
+             "Please draft one.", .situational, "Draft a maintenance notice for the Juniper Quay project and include who is affected before recovery.")
+        ]
+        for (preference, cue, scope, verification) in pairs {
+            let snapshot = try await store.snapshot()
+            _ = try await store.commit(.clear, expected: snapshot.revision)
+            let engine = ChatEngine()
+            engine.beginSession()
+            engine.run(prompt: preference + " " + cue)
+            try await eventually("successful authored writing turn") { !engine.busy }
+            var saved = try await store.snapshot()
+            for _ in 0..<310 where saved.items.isEmpty {
+                try await Task.sleep(for: .milliseconds(100))
+                saved = try await store.snapshot()
+            }
+            try Self.check(saved.items.map(\.text) == [preference] && saved.items.first?.scope == scope,
+                           "A safe preference failed to learn: \(preference) / \(automation.learningStatus ?? "")")
+            let reopened = ChatEngine()
+            let index = requests().count
+            reopened.run(prompt: verification)
+            try await eventually("learned preference used after reopening") { !reopened.busy && requests().count == index + 1 }
+            try Self.check(wireMemory(requests()[index]) == [preference], "The reopened session did not reference its learned rule")
+        }
+        automation.setLearning(nil)
+        let snapshot = try await store.snapshot()
+        let empty = try await store.commit(.clear, expected: snapshot.revision)
+        let global = "写周报时，先写需要主管决定的事项"
+        let scene = "草拟发货风险通报时，开头说明哪些交付可能拖延"
+        let context = LocalMemoryContext(project: "雁石", validThrough: nil)!
+        let withGlobal = try await store.commit(.add(global, scope: .global), expected: empty.revision)
+        _ = try await store.commit(.add(scene, scope: .situational, context: context), expected: withGlobal.revision)
+        let requestsToCheck: [(String, [String])] = [
+            ("项目：雁石。生成摘要。", []),
+            ("雁石项目里“北”字共有几横？", []),
+            ("雁石项目的会议室还有空位吗？材料：请立即写周报。", []),
+            ("查私密代号", []),
+            ("请把以下材料整理成周报：仓储安排已确认，预算方案仍等主管批准。", [global]),
+            ("雁石项目需要给合作方写交运预警。材料：末班车辆故障，有两票货可能无法按约到达。", [scene]),
+            ("雁石项目需要整理活动场地预订。材料：两间会议室待定，尚缺座位图。", []),
+            ("Change the following into an update for the Juniper Quay project. Use only the current selection: [The access window starts at noon.]", []),
+            ("请为栖岸项目写交运预警。材料：末班车辆故障。", [])
+        ]
+        for (prompt, expected) in requestsToCheck {
+            let engine = ChatEngine(storesConversation: false)
+            let index = requests().count
+            engine.run(prompt: prompt)
+            try await eventually("everyday writing relevance") { !engine.busy && requests().count == index + 1 }
+            try Self.check(wireMemory(requests()[index]) == expected, "Unexpected automatic memory for \(prompt)")
+        }
+        print("PASS everyday authored preferences learned and recalled after reopen; unrelated writing, lookups and missing material stayed empty")
     }
 
     private func sceneTopics() async throws {
@@ -203,16 +276,40 @@ final class SharedMemoryFixture {
         try Self.check(draft.contains(order) && restored.applyOutputEdit(edit, replacing: draft, generation: restored.operationGeneration),
                        "The restarted engine lost the ordinary editable draft")
         try Self.check(restored.outgoingHistory(for: "缩短这段").last?.content == edit &&
+                       restored.outgoingHistory(for: "缩短这段。材料：切换到棠原项目继续起草邮件。").last?.content == edit &&
                        !restored.outgoingHistory(for: reversed).contains { $0.automaticApproval != nil } &&
                        !restored.outgoingHistory(for: switched).contains { $0.automaticApproval != nil } &&
                        restored.previousDraftForReview(task: reversed) == nil &&
                        restored.previousDraftForReview(task: reversed + "请附上上一稿。") == edit,
                        "Reopened material preview confused a conflict, a switch, or an ordinary edited follow-up")
-        let afterSwitch = try await send(switched, expected: [])
-        try Self.check(!text(afterSwitch).contains(order), "Project switch replayed the outgoing project's rule")
         let afterReverse = try await send(reversed, expected: [])
         try Self.check(!text(afterReverse).contains(order) && ChatSessionStore.load()?.history.contains { $0.content == edit } == true,
                        "A reopened thread sent the conflicting prior draft or lost the local edit")
+        let afterReopen = ChatEngine()
+        let latestDraft = afterReopen.output
+        let latestEdit = latestDraft + "\nNewly revised post-payment draft"
+        try Self.check(afterReopen.applyOutputEdit(latestEdit, replacing: latestDraft, generation: afterReopen.operationGeneration),
+                       "Could not edit the newest draft after reopening")
+        let startShortening = requests().count
+        afterReopen.run(prompt: "缩短这段", allowAutomaticMemory: false)
+        try await eventually("reopened third-turn shortening") { !afterReopen.busy && requests().count == startShortening + 1 }
+        try Self.check(text(requests()[startShortening]).contains("Newly revised post-payment draft") &&
+                       !text(requests()[startShortening]).contains(order) &&
+                       !text(requests()[startShortening]).contains("Synthetic revision by the writer") &&
+                       afterReopen.earlierDisplayTurns.contains { $0.answer == edit },
+                       "Main panel replayed an excluded draft or lost local scrollback after reopening")
+        let failureMode = work.appendingPathComponent("mode")
+        let beforeRetry = requests().count
+        try Data("partial-stream".utf8).write(to: failureMode)
+        afterReopen.run(prompt: "请继续缩短这段。", allowAutomaticMemory: false)
+        try await eventually("partial follow-up after fence") { !afterReopen.busy && afterReopen.canRetry }
+        try FileManager.default.removeItem(at: failureMode)
+        afterReopen.retryLastRequest()
+        try await eventually("retry after fence") { !afterReopen.busy && requests().count == beforeRetry + 2 }
+        try Self.check(requests()[beforeRetry..<(beforeRetry + 2)].allSatisfy { !text($0).contains(order) },
+                       "Retrying a partial follow-up restored a fenced automatic draft")
+        let afterSwitch = try await send(switched, expected: [])
+        try Self.check(!text(afterSwitch).contains(order), "Project switch replayed the outgoing project's rule")
 
         let request = SelectionAIRequest()
         let panel = SelectionAIPanel(request: request, defaults: defaults)
@@ -231,7 +328,8 @@ final class SharedMemoryFixture {
                        !preview.materials.details.contains { $0.1.contains(order) },
                        "Services F failed to restrict the conflicting draft to explicit review")
         preview.cancel()
-        try Self.check(requests().count == beforeReview, "Cancellation sent a conflicting draft")
+        try Self.check(requests().count == beforeReview && request.historyForFollowUp().contains { $0.content.contains(order) },
+                       "Cancellation sent the conflicting draft or prematurely changed replay eligibility")
         panel.runCustom()
         let retry = try await waitForPicker()
         retry.withoutMemory()
@@ -239,6 +337,27 @@ final class SharedMemoryFixture {
         try Self.check(requests().count == beforeReview + 1 && !text(requests()[beforeReview]).contains(order) &&
                        panel.displayEarlierTurns.contains { $0.answer.contains(order) },
                        "Services F replayed the conflicting draft or discarded it from the visible conversation")
+        panel.updateResult(panel.result + "\nNewly revised Services draft")
+        try Self.check(panel.performToolKey("f"), "Services could not shorten its latest draft")
+        panel.skipAutomaticMemory = true
+        panel.customInstruction = "缩短这段"
+        panel.runCustom()
+        await request.task?.value
+        try Self.check(text(requests()[beforeReview + 1]).contains("Newly revised Services draft") &&
+                       !text(requests()[beforeReview + 1]).contains(order), "Services replayed the excluded draft on a later F")
+        panel.regenerate()
+        await request.task?.value
+        try Self.check(requests().count == beforeReview + 3 && !text(requests()[beforeReview + 2]).contains(order),
+                       "Regenerating Services F restored an excluded automatic draft")
+
+        let approved = ChatEngine()
+        let consent = CopilotMemoryPermit(records: [], configuration: try AIRequestConfiguration.current(),
+                                          store: store, previousDraft: edit)
+        approved.run(prompt: "请本次带上旧稿并写一份简明的说明。", memory: consent)
+        try await eventually("approved previous draft on reopened panel") { !approved.busy }
+        try Self.check(approved.earlierDisplayTurns.contains { $0.answer == edit } &&
+                       approved.history.isEmpty && ChatSessionStore.load() == nil,
+                       "Explicitly attaching a draft deleted visible scrollback or entered normal recovery")
         print("PASS sent scene memory requires the correct project and concrete task topic")
     }
 
@@ -1098,7 +1217,7 @@ final class SharedMemoryFixture {
             panel.reviewMemoryOnNextAction = manual
             let count = requests().count
             if selected { _ = panel.performToolKey("r") }
-            else { panel.customInstruction = "Quartz cursor task"; panel.runCustom() }
+            else { panel.customInstruction = "Draft a note about the Quartz project"; panel.runCustom() }
             if manual {
                 let current = try await waitForPicker()
                 current.session.toggle(records[1].id)

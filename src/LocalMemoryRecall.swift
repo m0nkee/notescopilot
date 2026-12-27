@@ -2,6 +2,10 @@ import Foundation
 import NaturalLanguage
 
 actor LocalMemoryRecall {
+    enum GlobalUse: Equatable, Sendable {
+        case unrestricted, writing, skip
+    }
+
     enum Reason: Equatable, Sendable {
         case global, keywords, semantic, mixed
 
@@ -31,7 +35,7 @@ actor LocalMemoryRecall {
     }
 
     private static let shipping = try! NSRegularExpression(pattern:
-        #"\b(?:ship(?:s|ments?|ping)?|deliver(?:y|ies)?|dispatch|logistics)\b|交运|交付|交割|交货|配送|发运|发货|运送|物流"#,
+        #"\b(?:ship(?:s|ments?|ping)?|deliver(?:y|ies)?|dispatch|logistics)\b|交运|交付|交割|交货|配送|发运|发货|到货|运送|物流"#,
         options: .caseInsensitive)
     private static let presentation = try! NSRegularExpression(pattern:
         #"\b(?:tables?|spreadsheet|grid|bullets?|numbered list|style|format(?:ting)?|layout|typography)\b|表格|数据表|网格|要点|分点|版式|排版|格式|样式|字体|对齐|缩进|行距|标点"#,
@@ -43,10 +47,10 @@ actor LocalMemoryRecall {
     // document formatting and a broad industry by themselves are insufficient.
     private static let topics = [shipping] + [
         #"\b(?:freight|postage|shipping costs?)\b|运费|邮费|物流费用"#,
-        #"\b(?:risks?|bottlenecks?|delays?|blockers?|hazards?)\b|风险|隐患|瓶颈|延期|延误|阻塞|受阻|滞后"#,
+        #"\b(?:risks?|bottlenecks?|delays?|blockers?|hazards?|early warnings?)\b|风险|隐患|预警|瓶颈|延期|延误|阻塞|受阻|滞后|拖延|无法按(?:约|时|期)"#,
         #"\b(?:milestones?|deadlines?|schedules?|ship date|delivery date)\b|节点|期限|日程|交付日期|发货日期|排期"#,
         #"\b(?:weekly|status report|progress report|progress update)\b|周报|周度|进度报告|进度汇报|汇报进度|工作进展"#,
-        #"\b(?:notices?|announcements?|bulletins?|notifications?)\b|通知|通告|告示"#,
+        #"\b(?:notices?|announcements?|bulletins?|notifications?|alerts?)\b|通知|通告|公告|告示|通报|预警"#,
         #"\b(?:quot(?:e|ation|ations)|estimates?)\b|报价|估价"#,
         #"\b(?:invoic(?:e|es|ing)|reconciliation)\b|发票|对账|核销"#,
         #"\b(?:billing|payments?|paid)\b|付款|支付|账款|实付"#,
@@ -59,8 +63,19 @@ actor LocalMemoryRecall {
         #"\b(?:follow[ -]?up|track(?:ing)?|monitor(?:ing)?)\b|跟进|追踪|跟踪|监控|持续观察"#,
         #"\b(?:audit(?:ing)?|inspect(?:ing)?|verif(?:y|ying)|check(?:ing)?)\b|审查|审计|审核|核对|检查|核查"#,
         #"\b(?:plan(?:ning)?|schedul(?:e|ing))\b|规划|排定|排期|制定计划"#,
-        #"\b(?:notifying|notify|send(?:ing)? (?:a |the )?(?:notice|alert))\b|发出通知|发通知|告知|通报"#
+        #"\b(?:notifying|notify|send(?:ing)? (?:a |the )?(?:notice|alert))\b|发出通知|发通知|告知|通报|预警"#
     ].map { try! NSRegularExpression(pattern: $0, options: .caseInsensitive) }
+    private static let writingGenres = [
+        #"邮件|电邮|回信|\b(?:emails?|mails?|letters?)\b"#,
+        #"周报|月报|日报|报告|汇报|\b(?:weekly|monthly|daily)\s+(?:reports?|updates?)\b|\breports?\b"#,
+        #"公告|通告|通知|通报|预警|\b(?:announcements?|notices?|bulletins?|notifications?|alerts?)\b"#,
+        #"会议纪要|会议记录|会议议程|\b(?:meeting minutes|meeting agendas?)\b"#
+    ].map { try! NSRegularExpression(pattern: $0, options: .caseInsensitive) }
+
+    private static func genres(_ text: String) -> Set<Int> {
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return Set(writingGenres.indices.filter { writingGenres[$0].firstMatch(in: text, range: range) != nil })
+    }
 
     private struct Topic {
         let concepts: Set<Int>
@@ -113,7 +128,7 @@ actor LocalMemoryRecall {
     private var library: LocalMemoryMatching.Library?
     private var descriptors: [UUID: Descriptor] = [:]
     private var queryVectors: [String: Vector] = [:]
-    private var lastQuery: (intent: String, source: String, matches: [Match])?
+    private var lastQuery: (intent: String, source: String, globals: GlobalUse, matches: [Match])?
 
     private static func embeddingModels() -> [NLLanguage: NLEmbedding] {
         [.english, .simplifiedChinese].reduce(into: [:]) { models, language in
@@ -153,7 +168,7 @@ actor LocalMemoryRecall {
         return Vector(language: language, values: values.map { $0 / norm })
     }
 
-    func matches(_ snapshot: LocalMemorySnapshot, intent: String, source: String) -> [Match] {
+    func matches(_ snapshot: LocalMemorySnapshot, intent: String, source: String, globals: GlobalUse = .unrestricted) -> [Match] {
         guard !Task.isCancelled else { return [] }
         let source = String(source.prefix(1600))
         let intent = String(intent.prefix(600))
@@ -172,7 +187,7 @@ actor LocalMemoryRecall {
                 (record.id, Descriptor(record.text))
             })
         }
-        if let lastQuery, lastQuery.intent == intent, lastQuery.source == source { return lastQuery.matches }
+        if let lastQuery, lastQuery.intent == intent, lastQuery.source == source, lastQuery.globals == globals { return lastQuery.matches }
         guard let library else { return [] }
         let evidence = library.automaticEvidence(intent: intent, source: source)
         // An exact project name establishes scope. Mask it for topic and
@@ -236,7 +251,13 @@ actor LocalMemoryRecall {
         candidates.sort { ($0.score, $0.match.record.updatedAt) > ($1.score, $1.match.record.updatedAt) }
         // Keep one slot for a relevant situation, and prefer a single global
         // preference when several may contradict one another.
-        let global = evidence.candidates.first { $0.record.scope == .global }?.record
+        let taskGenres = Self.genres(LocalMemoryMatching.separateInlineMaterial(in: intent).task)
+        let genres = taskGenres.isEmpty ? Self.genres(source) : taskGenres
+        let global = evidence.candidates.first {
+            guard $0.record.scope == .global, globals != .skip else { return false }
+            let preference = Self.genres($0.record.text)
+            return globals == .unrestricted || preference.isEmpty || !preference.isDisjoint(with: genres)
+        }?.record
         var selected = global.map { [Match(record: $0, reason: .global)] } ?? []
         for candidate in candidates where selected.count < 2 {
             let record = candidate.match.record
@@ -244,7 +265,7 @@ actor LocalMemoryRecall {
             guard selected.allSatisfy({ !relations.conflicts(with: LocalMemoryRelations(LocalMemoryRecord.searchText($0.record.text))) }) else { continue }
             selected.append(candidate.match)
         }
-        lastQuery = (intent, source, selected)
+        lastQuery = (intent, source, globals, selected)
         return selected
     }
 }

@@ -495,6 +495,7 @@ struct ChatMessageRecord: Codable, Equatable {
     let role: String
     let content: String
     var automaticApproval: UUID?
+    var replayFenced: Bool?
 
     init(role: String, content: String, automaticApproval: UUID? = nil) {
         self.role = role
@@ -505,6 +506,7 @@ struct ChatMessageRecord: Codable, Equatable {
     init?(_ message: [String: Any]) {
         guard let role = message["role"] as? String, let content = message["content"] as? String else { return nil }
         self.init(role: role, content: content, automaticApproval: message["ncAutomaticApproval"] as? UUID)
+        replayFenced = message["ncReplayFenced"] as? Bool
     }
 
     var wire: [String: String] { ["role": role, "content": content] }
@@ -512,10 +514,24 @@ struct ChatMessageRecord: Codable, Equatable {
     var sessionEntry: [String: Any] {
         var result: [String: Any] = wire
         result["ncAutomaticApproval"] = automaticApproval
+        result["ncReplayFenced"] = replayFenced
         return result
     }
 
-    func canReplay(under approval: UUID?) -> Bool { automaticApproval == nil || automaticApproval == approval }
+    func canReplay(under approval: UUID?) -> Bool {
+        replayFenced != true && (automaticApproval == nil || automaticApproval == approval)
+    }
+
+    func fencingAutomaticReplay() -> Self {
+        guard automaticApproval != nil else { return self }
+        var copy = self
+        copy.replayFenced = true
+        return copy
+    }
+
+    var taskText: String {
+        content.range(of: "\n【任务】\n", options: .backwards).map { String(content[$0.upperBound...]) } ?? content
+    }
 }
 
 /// Display data for the live results area. Requests and session storage use their own formats.
@@ -934,6 +950,18 @@ final class ChatEngine: ObservableObject {
         completionTokens = record.completionTokens
         totalPromptTokens = record.totalPromptTokens
         totalCompletionTokens = record.totalCompletionTokens
+        var task: String?
+        for message in record.history {
+            if message.role == "user" { task = message.taskText }
+            if message.role == "assistant" {
+                completedDisplayTurns.append(ConversationTurn(question: task, answer: message.content))
+                task = nil
+            }
+        }
+        if completedDisplayTurns.last?.answer == record.output {
+            completedTurnIsCurrent = true
+            displayQuestion = completedDisplayTurns.last?.question
+        }
         responseState = .restored
     }
 
@@ -1174,7 +1202,7 @@ final class ChatEngine: ObservableObject {
             images: images, target: writebackTarget, resultTarget: resultTarget, review: reviewOnCompletion,
             isolatedNotesCommand: isNotesCommand, configuration: configuration, sourceIsCurrent: isSourceCurrent,
             priorDraftForReview: memory?.previousDraft)
-        let requestHistory = isNotesCommand || priorWasPrivate ? [] : history
+        var requestHistory = isNotesCommand || priorWasPrivate ? [] : history
         let requestContinuous = !isNotesCommand && continuous
         let requestID = UUID()
         currentRequestID = requestID
@@ -1192,7 +1220,9 @@ final class ChatEngine: ObservableObject {
                                         self.continuous == originalContinuous && self.images.map(\.id) == originalImageIDs))
                 }
                 let matches = memory == nil && allowAutomaticMemory ? await automation.automatic(
-                    intent: memoryIntent, source: context, configuration: configuration) : []
+                    intent: memoryIntent, source: context, configuration: configuration,
+                    hasPreviousDraft: !continuationPrefix.isEmpty || sentHistory.contains { $0.role == "assistant" },
+                    configuredWritingTask: isNotesCommand || recallIntent != nil) : []
                 let snippets = try await memory?.prepare(for: configuration, while: current) ?? matches.map(\.record.text)
                 guard self.currentRequestID == requestID, !Task.isCancelled else { return }
                 let approval = automation.approval(for: configuration)
@@ -1230,6 +1260,20 @@ final class ChatEngine: ObservableObject {
                                  ["role": "user", "content": "请从上面回答的中断处继续完成原任务，只输出续写部分，不要重复已有内容。"]]
                 }
                 promptEstimate = TokenMath.estimate(messages.compactMap { $0["content"] as? String }.joined(separator: " "))
+                if !isNotesCommand && memory == nil && LocalMemoryAutomation.fencesConflictingHistory(memoryIntent,
+                    in: requestHistory.suffix(Self.historyMessageLimit).compactMap(ChatMessageRecord.init).filter {
+                        $0.canReplay(under: approval)
+                    }) {
+                    requestHistory = requestHistory.map { message in
+                        ChatMessageRecord(message)?.fencingAutomaticReplay().sessionEntry ?? message
+                    }
+                    self.history = requestHistory
+                    if self.storesConversation, var saved = ChatSessionStore.load(),
+                       saved.profileIdentity == configuration.profileIdentity {
+                        saved.history = saved.history.map { $0.fencingAutomaticReplay() }
+                        ChatSessionStore.save(saved)
+                    }
+                }
                 if protected {
                     try await self.stream(configuration: configuration, messages: messages, includeUsage: false,
                                           requestID: requestID, result: &result, privateRequest: true)

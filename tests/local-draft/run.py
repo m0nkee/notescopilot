@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Build and exercise the native feature with synthetic isolated loopback fixtures."""
+import argparse
 import contextlib
 import http.server
 import json
@@ -7,14 +8,13 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tempfile
 import threading
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def run(output, fixture, shared_memory=False):
+def run(output, fixture, shared_memory=False, ollama=None):
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="local-draft-") as temporary:
         work = Path(temporary)
@@ -177,6 +177,7 @@ def run(output, fixture, shared_memory=False):
                 "(version 1)", "(allow default)", "(deny network*)",
                 f'(allow network-outbound (remote ip "localhost:{primary.server_port}"))',
                 f'(allow network-outbound (remote ip "localhost:{other.server_port}"))',
+                *([f'(allow network-outbound (remote ip "localhost:{ollama[0]}"))'] if ollama else []),
                 "(deny appleevent-send)",
                 '(deny mach-lookup (global-name "com.apple.cfprefsd.agent"))',
                 '(deny mach-lookup (global-name "com.apple.cfprefsd.daemon"))',
@@ -197,7 +198,9 @@ def run(output, fixture, shared_memory=False):
                        HTTPS_PROXY=f"http://127.0.0.1:{other.server_port}", NO_PROXY="")
             try:
                 subprocess.run(["/usr/bin/sandbox-exec", "-f", str(sandbox), str(binary),
-                                str(work), str(output), str(primary.server_port), *acceptance], env=env, check=True, timeout=45)
+                                str(work), str(output), str(primary.server_port), *acceptance,
+                                *([str(ollama[0]), ollama[1]] if ollama else [])],
+                               env=env, check=True, timeout=175 if ollama else 50)
             finally:
                 if capture.exists():
                     shutil.copyfile(capture, output / "synthetic-requests.jsonl")
@@ -207,5 +210,15 @@ def run(output, fixture, shared_memory=False):
 
 
 if __name__ == "__main__":
-    shared = len(sys.argv) == 3 and sys.argv[2] == "--shared-memory"
-    run(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve() if len(sys.argv) == 3 and not shared else None, shared)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("fixture", type=Path, nargs="?")
+    parser.add_argument("--shared-memory", action="store_true")
+    parser.add_argument("--ollama", nargs=2, metavar=("PORT", "MODEL"))
+    args = parser.parse_args()
+    ollama = None
+    if args.ollama:
+        if not args.shared_memory or not args.ollama[0].isdigit() or not 1 <= int(args.ollama[0]) <= 65535:
+            parser.error("--ollama requires --shared-memory and a valid loopback port")
+        ollama = (int(args.ollama[0]), args.ollama[1])
+    run(args.output.resolve(), args.fixture.resolve() if args.fixture else None, args.shared_memory, ollama)

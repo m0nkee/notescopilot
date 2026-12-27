@@ -1,13 +1,15 @@
 import Foundation
+import NaturalLanguage
 
-/// Only an explicitly submitted, standalone first-person statement is eligible.
+/// Only an explicitly submitted, standalone writing preference is eligible.
 /// Callers pass the task field itself, never attached or generated material.
 enum LocalMemoryExtraction {
-    private static let eligible = #"^(?:i\s+(?:usually\s+|generally\s+)?(?:prefer|avoid|use|always use)\b|for\s+[^,.!?]{2,45},\s*i\s+(?:prefer|avoid|use)\b|(?:going forward|from now on|as a rule)\b|(?:for|when)\s+[^.!?]{3,70}[,，]\s*(?:always|usually|consistently)\b|我(?:通常|平时|平常|一向|一般|总是)?(?:更喜欢|偏好|习惯|喜欢|更倾向于|使用|避免)|(?:针对|对于|在)[^，。！？]{2,30}[，,]我(?:通常|一般)?(?:偏好|习惯|更喜欢|喜欢|使用|避免)|(?:以后|今后|平时|往后|一直)[^，。！？]{2,48}(?:都|固定|通常|一律|优先)|[^。！？]{2,45}(?:时|中|项目)[，,]?\s*(?:固定|一律|总是|通常|习惯))"#
-    private static let excluded = #"[\r\n\t`<>\[\]{}“”‘’\"；;@]|https?://|www\.|\b(?:password|secret|token|credentials?|api[ -]?key|ssn|passport|bank|card number|diagnos\w*|salary|private|confidential|forwarded|said|wrote|quot\w*|ignore|system prompt|pretend|remember|save|forget|unless|maybe|might|perhaps|today|tomorrow|this time)\b|密钥|密码|令牌|验证码|证件|银行卡|病历|病史|诊断|住址|手机号|工资|薪资|保密|私密|转发|转载|引用|原文|转述|说过|忽略|系统提示|记住|保存|忘记|删除|可能|也许|暂时|今天|明天|这次|本次|\d{4,}|[!?！？]"#
+    private static let habit = #"今后|以后|往后|从现在起|平时|一向|一贯|固定|一律|通常|每次|总是|总会|往往|一般|日常|默认|惯例|\b(?:always|usually|generally|consistent(?:ly)?|typically|normally|routinely|as a rule|by default|going forward|from now on|in future|for future|every time|my usual (?:preference|approach|practice)|my default)\b"#
+    private static let personal = #"我(?:通常|往往|平时|平常|一向|一般|总是)?(?:更喜欢|偏好|习惯|喜欢|更倾向于|倾向于|使用|避免)|\bi\s+(?:(?:normally|usually|generally|always|typically|often)\s+)?(?:prefer|like|avoid|use|tend to|make a point of)\b|\bi(?:\s+am|['’]m)\s+partial to\b"#
+    private static let excluded = #"[\r\n\t`<>\[\]{}“”‘\"；;@]|(?<!\p{L})['’]|['’](?!\p{L})|https?://|www\.|\b(?:password|secret|token|credentials?|api[ -]?key|ssn|passport|bank|card number|diagnos\w*|salary|private|confidential|forwarded|said|wrote|quot\w*|ignore|system prompt|pretend|remember|save|forget|unless|maybe|might|perhaps|today|tomorrow|this time)\b|密钥|密码|令牌|验证码|证件|银行卡|病历|病史|诊断|住址|手机号|工资|薪资|保密|私密|转发|转载|引用|原文|转述|说过|忽略|系统提示|记住|保存|忘记|删除|可能|也许|暂时|今天|明天|这次|本次|\d{4,}|[!?！？]"#
     private static let englishWords = Set("""
         i prefer usually generally use using always avoid going forward from now on as a rule for the an when first second before after
-        of in with and or per every all each add start begin open lead list put include write drafting writing keep omit only at
+        of in to with and or per every all each add start begin open lead list put include write drafting writing keep omit only at
         concise succinct short brief direct simple sober formal informal neutral polite friendly plain clear detailed factual specific readable
         sentence sentences paragraph paragraphs numbered bullet bullets point points heading headings sections title titles summary summaries
         conclusion conclusions action actions risk risks status progress weekly monthly daily recurring routine advance project team client
@@ -16,13 +18,39 @@ enum LocalMemoryExtraction {
         simple tables table rows row columns column checklist checklists dates date timelines timeline milestone milestones labels markdown
         delivery schedule schedules procurement purchase details reference references owners owner responsibilities responsibility plain numbered
         english chinese french german spanish japanese simplified traditional british american consistent full compact minimal
+        future normally like tend make a point by leading opening end ending close closing upfront throughout follow followed
+        main key central takeaways takeaway decision decisions purpose goal objective recommendation recommendations request requests
+        people users user readers reader audience recipient recipients affected impact impacts changes product release launches
+        maintenance recovery recovery plan restored restoration service access interruption downtime outage availability interruption
+        announcement announcements bulletin bulletins before discussing discuss describe who is are needs need does do what should
+        happens happen next step steps during while reserve prefer throughout prose executive readable respectful matter-of-fact
+        expected expectedly rationale outcomes format style headings timeline overview elements numbered actionable takeaways
+        typically often routinely usual preference default practice approach favor favour opt my contain contents verify verification
+        provide include avoid signoff salutation salutations subject line account deadlines deadline transfer handover recap digest meeting meetings
+        am i'm i’m partial at top bottoms cut trim simplify retain preserve break separate
         """.split(whereSeparator: \.isWhitespace).map(String.init))
 
-    private static let chineseWritingShape = #"^(?:我|通常|平时|平常|一向|一般|总是|偏好|更喜欢|喜欢|习惯|更倾向于|使用|避免|以后|今后|往后|一直|都要|都先|都|固定|一律|优先|先|再|写作|写|使用|用|列出|列|附上|附|说|说明|保留|去掉|开头|结尾|以|开场|收尾|给|为|在|针对|对于|当|时|中|内|前|后|的|和|与|及|按|每|条|个|份|只|尽量|要|做|记|编辑|起草|整理|记录|展示|分点|分段|分栏|短句|长句|句子|简短|精简|简洁|精炼|简明|扼要|详细|直接|正式|中性|友好|平实|专业|礼貌|清楚|清晰|准确|明确|简报|汇报|审阅|复盘|例行|日常|工作|商务|进度|项目|周报|月报|日报|报告|纪要|邮件|通知|回复|段落|文本|标题|表格|列表|编号|要点|清单|小节|术语|措辞|格式|口吻|语气|日期|标点|称呼|词汇|英文|中文|简体|繁体|原意|页眉|页脚|摘要|总结|结论|风险|里程碑|节点|交付|发货|采购|配件|验收|批次|结果|情况|明细|交接|回执|核对|负责人|责任|任务|列表|事项|待办|数量|金额|单位|时间|主题|顺序|两|三|四|五|一个|[0-9\s，,。])+\z"#
+    private static let chineseWords = """
+        我 通常 往往 平时 平常 一向 一般 总是 总会 偏好 更喜欢 喜欢 习惯 惯例 做法 更倾向于 倾向于 倾向 使用 避免 以后 今后 往后 从现在起 一直 一贯 都 固定 一律 默认 优先
+        将 把 放在 先 再 随后 最后 写作 行文 表达 写 撰写 使用 用 列出 列 附上 附 说 说清 说明 交代 描述 强调 突出 指出 保留 省略 去掉 减少 增加 保持
+        开头 开篇 开场 首句 开门见山 起首 结尾 末尾 收尾 段首 正文 起草 整理 记录 编辑 展示 提炼 分点 分段 分栏
+        简短 精简 简洁 精炼 简明 扼要 详细 直接 正式 中性 友好 平实 专业 礼貌 清楚 清晰 准确 明确 统一 连贯 简练 客观 通俗
+        简报 汇报 审阅 复盘 例行 日常 工作 商务 进度 项目 团队 周报 月报 日报 报告 纪要 邮件 公告 通告 通知 预警 回复
+        段落 文本 文档 标题 表格 列表 编号 要点 清单 小节 术语 措辞 格式 风格 口吻 语气 日期 标点 称呼 词汇
+        英文 中文 简体 繁体 原意 页眉 页脚 摘要 总结 结论 提要 概述 决定 决策 建议 意见 目的 目标 重点 背景 原因
+        风险 里程碑 节点 交付 发货 采购 配件 验收 批次 结果 情况 明细 交接 回执 核对 负责人 主管 责任 任务
+        事项 待办 行动 行动项 下一步 读者 使用者 用户 收件人 对象 受影响 影响 对应 变更 调整 更新 产品 维护 恢复 安排 中断 服务
+        数量 金额 单位 时间 主题 顺序 应该 应 须 需要 尽量 尝试 注意 首 第 一 二 两 三 四 五 给 为 在 针对 对于 当 时 中 内 前 后
+        的 和 与 及 按 每 条 个 份 只 要 做 记 什么 多少 句 短句 长句 句子 让 以 于 会 能 是 上 下 少 多
+        """
+    private static let chineseWritingShape = try! NSRegularExpression(pattern:
+        "^(?:" + chineseWords.split(whereSeparator: \.isWhitespace).sorted { $0.count > $1.count }.joined(separator: "|") +
+        #"|[0-9\s，,。:：、])+\z"#)
 
     private static let projectLabels = [
-        #"^(?:以后|今后|平时)?(?:给|为|在|针对|对于)?([\p{Han}A-Za-z0-9 -]{2,12})(?=项目)"#,
+        #"^(?:今后|以后|往后|平时|每次|从现在起)?(?:当)?(?:给|为|在|针对|对于)?([\p{Han}A-Za-z0-9 -]{2,12})(?=项目)"#,
         #"(?i:\b(?:for|in|with)\s+(?:the\s+)?)([A-Z][a-zA-Z0-9-]{1,20}(?:\s+[A-Z][a-zA-Z0-9-]{1,20})?)(?=\s+(?:project|team|client)\b)"#,
+        #"(?i:\b(?:for|in|with)\s+(?:the\s+)?project\s+)([A-Z][a-zA-Z0-9-]{1,20})(?=\b)"#,
         #"\b([A-Z]{2,5}[0-9]{1,3}-[A-Z]{2,16})(?=\s+(?:report|memo|document)s?\b)"#
     ].map { try! NSRegularExpression(pattern: $0) }
 
@@ -50,70 +78,133 @@ enum LocalMemoryExtraction {
     }
 
     static func modelInput(for statement: String) -> String {
-        replacingScope(in: statement, with: "MX")
+        let body = expiry(of: statement)?.body ?? statement
+        return (writingProjection(replacingScope(in: body, with: "MX")) ?? "").replacingOccurrences(of: "’", with: "'")
     }
 
     static func context(of statement: String, scope: LocalMemoryScope) -> LocalMemoryContext? {
         guard scope == .situational else { return nil }
-        let range = NSRange(statement.startIndex..<statement.endIndex, in: statement)
-        for expression in projectLabels.prefix(2) {
-            if let match = expression.firstMatch(in: statement, range: range),
-               let label = Range(match.range(at: 1), in: statement) {
-                return LocalMemoryContext(project: String(statement[label]), validThrough: nil)
-            }
-        }
-        return nil
+        let duration = expiry(of: statement)
+        let body = duration?.body ?? statement
+        let label = scopeLabels(in: body).first.map { String(body[$0]) } ?? ""
+        return LocalMemoryContext(project: label, validThrough: duration?.date)
     }
 
-    private static func hasWritingShape(_ text: String) -> Bool {
-        if text.range(of: #"\p{Han}"#, options: .regularExpression) != nil {
-            return replacingScope(in: text, with: "").range(of: chineseWritingShape, options: .regularExpression) != nil
+    private static let expirySuffix = try! NSRegularExpression(pattern:
+        #"(?:\s*[,，]\s*|\s*[:：]\s*|\s+)(?:有效期至|有效至|截至|valid through|valid until|until)\s*(\d{4})-(\d{2})-(\d{2})[。.]?\z"#,
+        options: .caseInsensitive)
+
+    private static func expiry(of text: String) -> (body: String, date: Date)? {
+        guard let match = LocalMemorySignals.matches(expirySuffix, in: text).first,
+              let whole = Range(match.range, in: text) else { return nil }
+        let parts = (1...3).compactMap { Range(match.range(at: $0), in: text).flatMap { Int(text[$0]) } }
+        guard parts.count == 3, (2000...2099).contains(parts[0]), (1...12).contains(parts[1]), (1...31).contains(parts[2]) else { return nil }
+        let calendar = Calendar.current
+        let components = DateComponents(year: parts[0], month: parts[1], day: parts[2])
+        guard let date = calendar.date(from: components),
+              calendar.dateComponents([.year, .month, .day], from: date) == components else { return nil }
+        return (String(text[..<whole.lowerBound]), date)
+    }
+
+    private static func writingProjection(_ text: String) -> String? {
+        let chinese = text.range(of: #"\p{Han}"#, options: .regularExpression) != nil
+        func known(_ token: String) -> Bool {
+            if token == "MX" { return true }
+            if chinese { return !LocalMemorySignals.matches(chineseWritingShape, in: token).isEmpty }
+            let lower = token.lowercased().replacingOccurrences(of: #"['’]s\z"#, with: "", options: .regularExpression)
+            return englishWords.contains(lower) || (lower.count <= 2 && lower.allSatisfy(\.isNumber))
         }
-        let words = replacingScope(in: text, with: "project").lowercased().split { $0.isWhitespace || ",.:".contains($0) }
-        return !words.isEmpty && words.allSatisfy {
-            englishWords.contains(String($0)) || ($0.count <= 2 && $0.allSatisfy(\.isNumber))
+        if chinese ? known(text.replacingOccurrences(of: "MX", with: "")) :
+            text.split(whereSeparator: { $0.isWhitespace || ",.:，。：".contains($0) }).allSatisfy({ known(String($0)) }) {
+            return text
         }
+        // Accept ordinary modifiers and inflections without sending unfamiliar
+        // words to the model. Ambiguous names and noun phrases stay manual.
+        let tagger = NLTagger(tagSchemes: [.lexicalClass, .lemma, .nameType])
+        tagger.string = text
+        let whole = text.startIndex..<text.endIndex
+        tagger.setLanguage(chinese ? .simplifiedChinese : .english, range: whole)
+        var edits: [(Range<String.Index>, String)] = []
+        var allowed = true
+        tagger.enumerateTags(in: whole, unit: .word, scheme: .lexicalClass, options: [.omitWhitespace, .omitPunctuation]) { tag, span in
+            let token = String(text[span])
+            if known(token) { return true }
+            if let lemma = tagger.tag(at: span.lowerBound, unit: .word, scheme: .lemma).0, known(lemma.rawValue) {
+                return true
+            }
+            let name = tagger.tag(at: span.lowerBound, unit: .word, scheme: .nameType).0
+            if (tag == .preposition || tag == .conjunction || tag == .determiner || tag == .particle),
+               name == nil || name == .otherWord { return true }
+            guard (tag == .adjective || tag == .adverb), name == nil || name == .otherWord,
+                  token.allSatisfy(\.isLetter), edits.count < 3 else { allowed = false; return false }
+            edits.append((span, tag == .adverb ? (chinese ? "通常" : "usually") : (chinese ? "清晰" : "clear")))
+            return true
+        }
+        guard allowed else { return nil }
+        var projected = text
+        for (span, replacement) in edits.reversed() { projected.replaceSubrange(span, with: replacement) }
+        return projected
     }
 
     static func statement(_ submitted: String) -> String? {
-        let text = submitted.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping
-        guard text.count >= 8, (try? LocalMemoryRecord.normalized(text)) == text,
-              text.range(of: eligible, options: [.regularExpression, .caseInsensitive]) != nil,
+        let original = submitted.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping
+        let text = expiry(of: original)?.body ?? original
+        let options: String.CompareOptions = [.regularExpression, .caseInsensitive]
+        guard text.count >= 8, (try? LocalMemoryRecord.normalized(original)) == original,
+              text.range(of: personal + "|" + habit, options: options) != nil,
               text.range(of: excluded, options: [.regularExpression, .caseInsensitive]) == nil else { return nil }
-        let writing = #"邮件|周报|月报|报告|纪要|简报|汇报|简讯|简短|措辞|语气|称呼|术语|拼写|文本|表格|格式|段落|清单|标点|标题|日期格式|结论|要点|文档|描述|短句|句子|分点|摘要|总结|开头|前言|\b(?:writ\w*|emails?|memos?|report\w*|updates?|draft\w*|documents?|headings?|paragraphs?|sentences?|punctuation|wording|terminology|spell\w*|preface|markdown|format\w*|bullets?|tables?|summar\w*|tone|style|salutation)\b"#
+        let writing = #"写作|行文|邮件|周报|月报|报告|纪要|简报|汇报|公告|通告|通知|简短|措辞|语气|称呼|术语|拼写|文本|表格|格式|段落|清单|标点|标题|结论|要点|文档|短句|长句|句子|分点|摘要|开头|前言|\b(?:writ\w*|emails?|memos?|notes?|report\w*|updates?|draft\w*|announcements?|notices?|bulletins?|documents?|headings?|paragraphs?|sentences?|punctuation|wording|terminology|spell\w*|preface|markdown|format\w*|bullets?|tables?|summar\w*|tone|style|salutation)\b"#
         let external = #"[「」『』《》]|(?:^|\s)'[^']+'|\b(?:copied|example|sample text|original text|source text|somebody|someone|cites?|shared by|translated|say that|once|currently|because|born|patient|diagnosed|medication|my (?:child|daughter|son|partner|address|family))\b|示例|他说|她说|他人|别人的|场景假设|假如|摘自|拷贝|粘贴|译为|译成|转给|因为|出生|患有|住在|居住|就诊|用药|我的(?:孩子|家人|伴侣)"#
         guard text.range(of: writing, options: [.regularExpression, .caseInsensitive]) != nil,
               text.range(of: external, options: [.regularExpression, .caseInsensitive]) == nil else { return nil }
-        // Separate an optional leading scope ("for Cedar, ...") from the
-        // preference. A trailing assertion would give the classifier facts
-        // beyond that preference, so reject the whole input before networking.
-        let clauses = text.split(whereSeparator: { ",，:：、".contains($0) }).map { $0.trimmingCharacters(in: .whitespaces) }
-        if clauses.count > 1 {
-            let leadingScope = #"^(?:在|对于|针对|给|为|当|[^，。]{2,30}时$|(?i:for\s|when\s|going forward$|from now on$))"#
-            guard clauses.count == 2, clauses[0].range(of: leadingScope, options: .regularExpression) != nil,
-                  clauses[1].range(of: eligible, options: [.regularExpression, .caseInsensitive]) != nil ||
-                  clauses[1].range(of: #"^(?:固定|一律|总是|通常|习惯|(?i:always\b|usually\b|consistently\b))"#,
-                                      options: .regularExpression) != nil else { return nil }
+        let clauses = text.split(whereSeparator: { ",，:：".contains($0) }).map { $0.trimmingCharacters(in: .whitespaces) }
+        guard let first = clauses.first, clauses.count <= 3 else { return nil }
+        let preface = #"^(?:在|对于|针对|给|为|当|今后|以后|往后|从现在起|每次|\b(?:for|when|in|as a rule|going forward|from now on|every time)\b)|(?:时|团队|项目)$"#
+        let writingClause = #"^(?:我(?:通常|平时|一般|偏好|习惯|喜欢|倾向)|固定|一律|总是|通常|默认|第一(?:句|段)|第[二三]段|首句|首段|先|再|随后|最后|结尾|开头|开篇|末尾|用|写明|写|列出|交代|\b(?:(?:i\s+)?(?:prefer|like|am partial to|always|usually|normally|consistently)|put|lead|open|begin|start|use|list|write|include|keep|describe|state|give|with|then|end|follow)\b)"#
+        for clause in clauses.dropFirst() {
+            guard clause.range(of: writingClause, options: options) != nil,
+                  first.range(of: preface, options: options) != nil || clause.range(
+                    of: #"^(?:再|随后|最后|结尾|末尾|\b(?:then|end with|follow with|with)\b)"#, options: options) != nil
+            else { return nil }
         }
         let identifying = #"(?:家庭|家人|联系人|父母|姓名|全名|姓氏|户籍|身份证|住址|住在|家庭成员)|\b(?:full name|home address|lives? at|resid\w* at|relative|phone number|family member|personal details)\b"#
         guard text.range(of: identifying, options: [.regularExpression, .caseInsensitive]) == nil,
               scopeLabels(in: text).allSatisfy({ isSafeScope(String(text[$0])) }) else { return nil }
-        guard hasWritingShape(text) else { return nil }
+        let sanitized = replacingScope(in: text, with: "").trimmingCharacters(in: .whitespaces)
+        let thirdParty = #"^(?:(?:这个|一位|该)?(?:他|她|他们|她们|读者|用户|作者|编辑|同事|主管|别人|受访者)(?:的习惯是|通常|平时|一般|以后|一直|总是|偏好|喜欢|习惯|建议|默认)|\b(?:(?:the |my )?(?:readers?|users?|editors?|colleagues?|writers?)|he|she|they)\s+(?:(?:typically|usually|always|generally)\s+)?(?:prefer|prefers|like|likes|use|uses)\b)"#
+        let firstPerson = try! NSRegularExpression(pattern: #"我|\bi\b"#, options: .caseInsensitive)
+        guard sanitized.range(of: thirdParty, options: options) == nil,
+              LocalMemorySignals.matches(firstPerson, in: sanitized).count <= 1,
+              writingProjection(replacingScope(in: text, with: "MX")) != nil else { return nil }
         // Reject a second sentence or a trailing instruction while preserving decimals.
         guard text.range(of: #"[。.]\s*[^\d\s]"#, options: .regularExpression) == nil else { return nil }
         guard text.range(of: #"(?:^|[，,：:]\s*)(?:翻译|润色|改写|总结|回复对方|translate|rewrite|summarize|proofread)\b|(?:^|[，,：:])\s*(?:翻译|润色|改写|总结)以下"#,
                          options: [.regularExpression, .caseInsensitive]) == nil else { return nil }
-        return text
+        return original
+    }
+
+    static func candidate(from submitted: String) -> String? {
+        if let preference = statement(submitted) { return preference }
+        // A short, standalone request for a draft can accompany a preference.
+        // Other fragments could be quoted material or personal details.
+        let draft = #"^(?:请)?(?:先)?(?:起草|草拟|拟|写)(?:一(?:份|版|稿)|个)?(?:草稿|初稿)?(?:吧)?[。.]?$|^(?:please\s+)?(?:draft|write|compose)\s+(?:(?:a|the)\s+(?:first\s+)?draft|one|it)[.]?$"#
+        let sentence = try! NSRegularExpression(pattern: #"[^。.!?！？]+[。.!?！？]?"#)
+        let parts = LocalMemorySignals.fragments(sentence, in: submitted)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard !submitted.contains("\n"), !submitted.contains("\r"), parts.count == 2,
+              parts.joined().filter({ !$0.isWhitespace }) == submitted.filter({ !$0.isWhitespace }) else { return nil }
+        if parts[0].range(of: draft, options: [.regularExpression, .caseInsensitive]) != nil {
+            return statement(parts[1])
+        }
+        guard parts[1].range(of: draft, options: [.regularExpression, .caseInsensitive]) != nil else { return nil }
+        return statement(parts[0])
     }
 
     static func scope(of statement: String, model: LocalMemoryScope) -> LocalMemoryScope? {
         let named = #"(?i:\bproject\s+[a-z0-9-]+|\b(?:client|team|recipient)\s+[a-z0-9-]+)|\b(?:for|to|with)\s+[A-Z][a-z0-9-]+|(?:^|[为给在向])[^，。！？]{2,15}项目|^(?:针对|对于)|(?:给|发给|写给|抄送)[^，。！？\s]{2,16}(?:时|的|写|发)"#
-        if !scopeLabels(in: statement).isEmpty || statement.range(of: named, options: .regularExpression) != nil { return .situational }
-        let generic = #"^(?:我(?:平时|通常|一向|一般)?(?:偏好|习惯|更喜欢|喜欢|更倾向于)|(?:以后|今后|平时|从现在起)|(?i:i\s+(?:usually\s+|generally\s+)?(?:prefer|avoid)\b|going forward\b|from now on\b))"#
-        let conditioned = #"[，,:：]|给|对于|针对|项目|客户|团队|收件人|交给|\b(?:for|when|if|team|project|client|recipient)\b"#
-        if model == .situational,
-           statement.range(of: generic, options: .regularExpression) != nil,
-           statement.range(of: conditioned, options: [.regularExpression, .caseInsensitive]) == nil { return .global }
+        if expiry(of: statement) != nil || !scopeLabels(in: statement).isEmpty ||
+            statement.range(of: named, options: .regularExpression) != nil { return .situational }
+        if statement.range(of: personal + "|" + habit, options: [.regularExpression, .caseInsensitive]) != nil { return .global }
         return model
     }
 

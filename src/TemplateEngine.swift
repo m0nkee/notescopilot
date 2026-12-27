@@ -465,7 +465,7 @@ enum TemplateRunner {
                                 let destination = try configuration.get()
                                 let automation = LocalMemoryAutomation.shared
                                 let matches = await automation.automatic(intent: instruction, source: context,
-                                                                         configuration: destination)
+                                                                         configuration: destination, configuredWritingTask: true)
                                 guard valid(), validateDraft(), (try? AIRequestConfiguration.current()) == destination else {
                                     throw CopilotMemoryError.changed
                                 }

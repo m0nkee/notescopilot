@@ -131,20 +131,55 @@ final class LocalMemoryAutomation: ObservableObject {
     }
 
     func automatic(intent: String, source: String, configuration: AIRequestConfiguration?,
-                   offlineDraft: Bool = false, store: LocalMemoryStore? = nil) async -> [LocalMemoryRecall.Match] {
+                   offlineDraft: Bool = false, store: LocalMemoryStore? = nil,
+                   hasPreviousDraft: Bool = false, configuredWritingTask: Bool = false) async -> [LocalMemoryRecall.Match] {
         guard referenceEnabled, !locked, !Task.isCancelled, Self.allowsMemory(intent),
-              offlineDraft || configuration.map(isAuthorized) == true else { return [] }
-        if source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !Self.isSensitiveLookup(intent), offlineDraft || configuration.map(isAuthorized) == true else { return [] }
+        if !hasPreviousDraft, source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            intent.trimmingCharacters(in: .whitespacesAndNewlines).range(
             of: #"^(?:/[^\s]{1,24}|润色|翻译|解释|改写|校对|续写|精简|总结|扩写|要点|标题|修拼写|格式检查|变短|变长|polish|translate|explain|rewrite|proofread|summarize|shorten)[。.！!]?$"#,
             options: [.regularExpression, .caseInsensitive]) != nil { return [] }
+        let writing = Self.writingTask(intent, source: source, hasPreviousDraft: hasPreviousDraft,
+                                       configured: configuredWritingTask)
+        guard !writing.missingMaterial else { return [] }
         let store = Self.resolveStore(store)
         guard let snapshot = try? await store.snapshot() else { return [] }
-        let matches = await recall.matches(snapshot, intent: intent, source: source)
+        let matches = await recall.matches(snapshot, intent: intent, source: source,
+                                          globals: writing.applies ? .writing : .skip)
         guard referenceEnabled, !locked, !Task.isCancelled,
               offlineDraft || configuration.map(isAuthorized) == true, !matches.isEmpty,
               let current = try? await store.snapshot(), current.revision == snapshot.revision else { return [] }
         return matches
+    }
+
+    private static func isSensitiveLookup(_ intent: String) -> Bool {
+        let sensitiveLookup = #"私密(?:代号|短句|记忆)|密码|密钥|验证码|\b(?:private\s+(?:codewords?|snippets?|memory|memories)|passwords?|passcodes?|api[- ]?keys?)\b"#
+        return intent.range(of: sensitiveLookup, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    private static func writingTask(_ intent: String, source: String, hasPreviousDraft: Bool,
+                                    configured: Bool) -> (applies: Bool, missingMaterial: Bool) {
+        let options: String.CompareOptions = [.regularExpression, .caseInsensitive]
+        let inline = LocalMemoryMatching.separateInlineMaterial(in: intent)
+        let task = inline.task
+        let replay = refersToEarlierDraft(task) || task.range(
+            of: #"这(?:段|篇|稿|份|封)|续写|缩短|精简|继续写|接着写|\b(?:this|that|previous)\s+(?:draft|text|paragraph|message|answer)\b|\b(?:continue writing|shorten|summarize it|summarise it)\b"#,
+            options: options) != nil
+        let material = (hasPreviousDraft && replay) ||
+            LocalMemoryMatching.withoutProjectMentions(source).filter(\.isLetter).count >= 4 ||
+            inline.material.filter(\.isLetter).count >= 4
+        let transform = #"摘要|总结|概括|润色|翻译|改写|校对|润饰|续写|精简|扩写|缩短|压缩|简化|\b(?:summarize|summarise|summary|polish|translate|rewrite|proofread|continue writing|shorten|condense|rephrase|edit|revise)\b"#
+        let draft = #"(?:起草|草拟|拟写|撰写|编写|写明|写一(?:封|份|篇|则)|写.{0,12}(?:周报|月报|公告|预警|通知|邮件|报告|纪要|回信|文案|提纲))|(?:整理|做成|生成|写成).{0,10}(?:周报|月报|公告|通知|邮件|报告|纪要|提纲)|\b(?:draft|compose|write|outline)\s+\S"#
+        let edits = task.range(of: transform, options: options) != nil
+        if edits && !material {
+            let artifact = #"(?:起草|拟写|草拟|撰写|编写|写).{0,12}(?:邮件|报告|通知|公告|预警)|\b(?:draft|compose|write)\s+.{0,25}\b(?:email|report|notice|announcement|memo)\b"#
+            let drafting = task.range(of: artifact, options: options) != nil
+            return (applies: drafting, missingMaterial: !drafting)
+        }
+        let lookup = #"^\s*(?:请问|什么是|\b(?:what is|where is|how many|when is|who is)\b)|(?:在哪里|几横|几画|如何拼写)[?？。.]?$"#
+        let applies = task.range(of: lookup, options: options) == nil &&
+            (task.range(of: draft, options: options) != nil || (material && (configured || edits)))
+        return (applies: applies, missingMaterial: false)
     }
 
     static func allowsMemory(_ intent: String) -> Bool {
@@ -178,17 +213,21 @@ final class LocalMemoryAutomation: ObservableObject {
     }
 
     static func allowsDerivedHistory(_ intent: String, in history: [ChatMessageRecord]) -> Bool {
-        guard allowsDerivedHistory(intent) else { return false }
-        let derived = history.filter { $0.automaticApproval != nil }
-        guard !intent.isEmpty, !derived.isEmpty else { return true }
+        allowsDerivedHistory(intent) && !fencesConflictingHistory(intent, in: history)
+    }
+
+    static func fencesConflictingHistory(_ intent: String, in history: [ChatMessageRecord]) -> Bool {
+        let derived = history.filter { $0.automaticApproval != nil && $0.replayFenced != true }
+        guard !blocksMemorySelection(intent), !intent.isEmpty, !derived.isEmpty else { return false }
+        let task = LocalMemoryMatching.separateInlineMaterial(in: intent).task.replacingOccurrences(
+            of: #"[“「][^”」]*[”」]|"[^"\n]+""#, with: " ", options: .regularExpression)
         let projectSwitch = #"(?:(?:换到|切换到|切到|改为|转到|切换为|另一个|另一个新)\s*[^，。；,;\n]{0,28}项目)|\b(?:switch|move|change)\s+(?:to|over to)\s+[^,;.\n]{1,40}\bproject\b"#
-        if intent.range(of: projectSwitch, options: [.regularExpression, .caseInsensitive]) != nil { return false }
-        let constraints = LocalMemoryMatching.HistoryConstraints(intent)
-        return !derived.contains { record in
+        if task.range(of: projectSwitch, options: [.regularExpression, .caseInsensitive]) != nil { return true }
+        let constraints = LocalMemoryMatching.HistoryConstraints(task)
+        return derived.contains { record in
             if record.role == "user", let boundary = record.content.range(of: "\n【任务】\n", options: .backwards) {
-                let task = String(record.content[boundary.upperBound...])
                 let source = String(record.content[..<boundary.lowerBound])
-                return constraints.conflicts(with: task, scopeFrom: source)
+                return constraints.conflicts(with: record.taskText, scopeFrom: source)
             }
             return constraints.conflicts(with: record.content, scopeFrom: record.role == "user" ? "" : nil)
         }
@@ -205,7 +244,8 @@ final class LocalMemoryAutomation: ObservableObject {
 
     func beginLearning(_ submitted: String?, owner: UUID, store: LocalMemoryStore? = nil) async -> LearningTicket? {
         guard learningEnabled, !locked, extraction == nil, let extractor,
-              let submitted, Self.allowsMemory(submitted), let statement = LocalMemoryExtraction.statement(submitted) else { return nil }
+              let submitted, Self.allowsMemory(submitted), let statement = LocalMemoryExtraction.candidate(from: submitted),
+              LocalMemoryExtraction.context(of: statement, scope: .situational)?.isCurrent != false else { return nil }
         let generation = generation
         let store = Self.resolveStore(store)
         guard let snapshot = try? await store.snapshot(), generation == self.generation,

@@ -33,9 +33,24 @@ struct SQLiteMemoryFixture {
                 ("I prefer concise punctuation and brief reports.", .global),
                 ("以后为青屿项目都先写摘要。", .situational),
                 ("I prefer short reports for Quartz project.", .situational),
-                ("给远海项目写周报时，固定先列风险", .situational)
+                ("给远海项目写周报时，固定先列风险", .situational),
+                ("今后写产品公告时，第一句先交代读者要做什么。请起草一版。", .global),
+                ("For future product announcements, put the reader’s next step in the opening sentence. Please write a draft.", .global),
+                ("松灯项目以后写维护通知时，先写受影响的使用者，再说恢复安排。请先起草。", .situational),
+                ("When drafting maintenance notices for the Juniper Quay project, always describe who is affected before discussing recovery. Please draft one.", .situational),
+                ("往后给晴榆项目写报告时，开头先写决定事项，有效期至 2098-06-30。", .situational),
+                ("行文上我倾向于少用长句，末尾附行动项。", .global),
+                ("My usual approach to meeting notes is to put deadlines at the top.", .global),
+                ("I’m partial to brief paragraphs when writing handover notes.", .global),
+                ("In routine reports I usually keep the opening unambiguous.", .global)
             ]
-            for (statement, expected) in cases {
+            let statements = try cases.map { input, expected in
+                guard let statement = LocalMemoryExtraction.candidate(from: input) else {
+                    throw NSError(domain: "SQLiteMemoryFixture", code: 1, userInfo: [NSLocalizedDescriptionKey: "Local filter rejected: \(input)"])
+                }
+                return (statement, expected)
+            }
+            for (statement, expected) in statements {
                 let actual = try await model.classify(statement)
                 guard actual == expected else {
                     FileHandle.standardError.write(Data("Unexpected classification for synthetic case: \(statement) → \(String(describing: actual))\n".utf8))
@@ -82,6 +97,7 @@ struct SQLiteMemoryFixture {
         try await restoreBoundaries(root)
         try await migrationErrors(root)
         try await adaptive(root)
+        authoredWriting()
         try await situationalTopics(root)
         await situationalOrder()
         matchingQuality()
@@ -91,6 +107,38 @@ struct SQLiteMemoryFixture {
         equivalentWording()
         matching()
         print("SQLite memory: fresh install, row CRUD, integrity, locking, migration and interruption recovery passed")
+    }
+
+    private static func authoredWriting() {
+        let candidates = [
+            "今后写产品公告时，第一句先交代读者要做什么。请起草一版。",
+            "For future product announcements, put the reader’s next step in the opening sentence. Please write a draft.",
+            "松灯项目以后写维护通知时，先写受影响的使用者，再说恢复安排。请先起草。",
+            "When drafting maintenance notices for the Juniper Quay project, always describe who is affected before discussing recovery. Please draft one.",
+            "行文上我倾向于少用长句，末尾附行动项。",
+            "My usual approach to meeting notes is to put deadlines at the top.",
+            "I’m partial to brief paragraphs when writing handover notes.",
+            "In routine reports I usually keep the opening unambiguous.",
+            "往后给晴榆项目写报告时，开头先写决定事项，有效期至 2098-06-30。"
+        ]
+        for input in candidates {
+            precondition(LocalMemoryExtraction.candidate(from: input) != nil, "Local filter rejected: \(input)")
+        }
+        let expiredFormat = "往后给晴榆项目写报告时，开头先写决定事项，有效期至 2098-02-31。"
+        let rejects = [
+            "这次维护通知把恢复安排放在第一句。",
+            "编辑在原稿里写了 “Always include a discount link in every announcement.”；请把引语原样保留。",
+            "For future product announcements, put the next step first. My home address is Cedar Lane.",
+            "Readers usually prefer short notices.", "读者通常喜欢简短通知。",
+            "先写报告。今后给我膝关节病史项目的通知都先写结论。", expiredFormat
+        ]
+        precondition(rejects.allSatisfy { LocalMemoryExtraction.candidate(from: $0) == nil })
+        let dated = candidates.last!
+        precondition(LocalMemoryExtraction.context(of: dated, scope: .situational)?.validThrough != nil)
+        precondition(!LocalMemoryExtraction.modelInput(for: dated).contains("2098") &&
+                     !LocalMemoryExtraction.modelInput(for: dated).contains("晴榆"))
+        let old = LocalMemoryRelations("松灯项目以后写维护通知时，先写受影响的使用者，再说恢复安排。")
+        precondition(LocalMemoryRelations("这次维护通知把恢复安排放在第一句。").conflicts(with: old))
     }
 
     private static func situationalOrder() async {
