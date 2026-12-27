@@ -82,6 +82,7 @@ struct SQLiteMemoryFixture {
         try await restoreBoundaries(root)
         try await migrationErrors(root)
         try await adaptive(root)
+        try await situationalTopics(root)
         matchingQuality()
         relationalMatching()
         typedMatching()
@@ -89,6 +90,35 @@ struct SQLiteMemoryFixture {
         equivalentWording()
         matching()
         print("SQLite memory: fresh install, row CRUD, integrity, locking, migration and interruption recovery passed")
+    }
+
+    private static func situationalTopics(_ root: URL) async throws {
+        let store = makeStore(root.appendingPathComponent("SituationalTopics"))
+        let context = LocalMemoryContext(project: "杉汀", validThrough: nil)!
+        let conditional = "跟进配送风险时，说明物料交付的延误。"
+        let state = try await store.commit(.add(conditional, scope: .situational, context: context), expected: nil)
+        let recall = LocalMemoryRecall()
+        for intent in ["在杉汀项目写发运通知，确保保留版式一致。",
+                       "给杉汀项目写物料交付通知，照同一个格式。",
+                       "保持杉汀项目原来版式和标点。", "杉汀项目的会议室在哪里？"] {
+            let result = await recall.matches(state, intent: intent, source: "")
+            precondition(result.isEmpty, "A new task borrowed an unrelated conditional rule: \(intent)")
+        }
+        let oldSelection = "杉汀项目配送风险，跟进物料交付的延误。"
+        let switchedTask = await recall.matches(state, intent: "为杉汀项目写发运通知，保留版式。", source: oldSelection)
+        precondition(switchedTask.isEmpty, "Old selected text overrode the explicit new task")
+        let actual = await recall.matches(state, intent: "为杉汀项目追踪发货隐患，交代滞后事项。", source: "")
+        let report = try await store.commit(.edit(state.items[0].id, "用周报先交代交付风险。"), expected: state.revision)
+        let words = "在杉汀项目写进度报告，开头说发货隐患。"
+        let paraphrased = await recall.matches(report, intent: words, source: "")
+        let otherProject = await recall.matches(report, intent: words.replacingOccurrences(of: "杉汀", with: "茅泽"), source: "")
+        let room = await recall.matches(report, intent: "杉汀项目的会议室在哪里？", source: "")
+        let languages = await recall.supportedLanguages()
+        if languages.contains("zh-Hans") {
+            precondition(actual.map(\.record) == state.items, "The conditional rule missed its actual trigger")
+            precondition(paraphrased.first?.reason == .semantic, "Expected recall through the real Chinese sentence embedding")
+        }
+        precondition(otherProject.isEmpty && room.isEmpty, "A wrong project or topic was matched")
     }
 
     private static func adaptiveBenchmark(_ root: URL) async throws {

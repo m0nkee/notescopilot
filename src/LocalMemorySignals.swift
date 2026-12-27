@@ -14,7 +14,8 @@ struct LocalMemorySignals {
     private let orderedEnvironments: [String]
 
     private static let projectPattern = try! NSRegularExpression(pattern:
-        #"(?:项目|\bproject)\s*[：:]?\s*[「“"]([^」”"]{2,32})[」”"]|[「“"]([^」”"]{2,32})[」”"]\s*(?:项目|project\b)|项目\s*[：:]\s*([\p{Han}a-z0-9-]{2,12})|\b([a-z][a-z0-9-]{1,30})\s*项目|(?:切换到|切到|换到|改为|转到|针对|对于|给|为|在|向)?([\p{Han}]{2,8})\s*项目|\bproject\s+([a-z][a-z0-9-]+)|\b([a-z][a-z0-9-]+)\s+project\b"#)
+        #"(?:项目|\bproject)\s*[：:]?\s*[「“"]([^」”"]{2,32})[」”"]|[「“"]([^」”"]{2,32})[」”"]\s*(?:项目|project\b)|项目\s*[：:]\s*([\p{Han}a-z0-9-]{2,12})|\b([a-z][a-z0-9-]{1,30})\s*项目|(?:切换到|切到|换到|改为|转到|针对|对于|给|为|在|向)?([\p{Han}]{2,8})\s*项目|\bproject\s+([a-z][a-z0-9-]+)|\b([a-z][a-z0-9-]+)\s+project\b"#,
+        options: .caseInsensitive)
     private static let versionPattern = try! NSRegularExpression(pattern:
         #"(?:(?<![a-z0-9])v(?:er\.?)?|\b(?:version|release|build)|版本|构建号)\s*[:：#]?\s*[0-9]+(?:[.][0-9a-z]+)*(?:[-+][0-9a-z]+(?:[.-][0-9a-z]+)*)?(?![a-z0-9])|(?<![0-9.])[0-9]+(?:\.[0-9]+){2,3}(?:[-+][0-9a-z]+(?:[.-][0-9a-z]+)*)?(?![a-z0-9.])|(?<![0-9.])[0-9]+(?:\.[0-9]+)?(?=\s*版)"#)
     private static let identifierPattern = try! NSRegularExpression(pattern:
@@ -84,9 +85,7 @@ struct LocalMemorySignals {
         let mentions = projectText.contains("项目") || projectText.contains("project")
             ? Self.matches(Self.projectPattern, in: projectText) : []
         for match in mentions.reversed() {
-            let name = (1..<match.numberOfRanges)
-                .compactMap { Range(match.range(at: $0), in: projectText).map { String(projectText[$0]) } }.first
-            guard let name, !Self.genericProjectLabels.contains(name), !isGenericWord(name),
+            guard let name = Self.projectLabel(match, in: projectText), !isGenericWord(name),
                   // An article before “project” is never a name.
                   let range = Range(match.range, in: focus) else { continue }
             names.insert(name)
@@ -140,6 +139,21 @@ struct LocalMemorySignals {
         environments = Set(orderedEnvironments)
         negative = !Self.matches(Self.negativePattern, in: folded).isEmpty
         reversingAction = !Self.matches(Self.reverseActionPattern, in: folded).isEmpty
+    }
+
+    private static func projectLabel(_ match: NSTextCheckingResult, in text: String) -> String? {
+        (1..<match.numberOfRanges).lazy.compactMap { Range(match.range(at: $0), in: text) }
+            .map { String(text[$0]).lowercased() }.first { !genericProjectLabels.contains($0) }
+    }
+
+    static func withoutProjectMentions(_ text: String, isGenericWord: (String) -> Bool) -> String {
+        var content = text
+        for match in matches(projectPattern, in: text).reversed() {
+            guard let label = projectLabel(match, in: text), !isGenericWord(label),
+                  let span = Range(match.range, in: content) else { continue }
+            content.replaceSubrange(span, with: " ")
+        }
+        return content
     }
 
     private static func subject(after text: Substring) -> String? {

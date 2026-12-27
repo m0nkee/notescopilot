@@ -151,7 +151,42 @@ final class SharedMemoryFixture {
         try await notesCommandsAndTemplates()
         try await nativeFields()
         try await adaptive(other: other)
+        try await sceneTopics()
         print("PASS shared memory wire, revisions, history, cancellation, Services, Notes commands, templates and browser field handoffs")
+    }
+
+    private func sceneTopics() async throws {
+        let automation = LocalMemoryAutomation.shared
+        LocalMemoryAutomation.testStore = store
+        defer {
+            automation.authorize(nil)
+            automation.setReference(false)
+            LocalMemoryAutomation.testStore = nil
+        }
+        try profile()
+        automation.setReference(true)
+        automation.authorize(try AIRequestConfiguration.current())
+        let conditional = "跟进配送风险时，说明物料交付的延误。"
+        let report = "用周报先交代交付风险。"
+        let context = LocalMemoryContext(project: "杉汀", validThrough: nil)!
+        let state = try await store.snapshot()
+        let first = try await store.commit(.add(conditional, scope: .situational, context: context), expected: state.revision)
+        _ = try await store.commit(.add(report, scope: .situational, context: context), expected: first.revision)
+
+        func send(_ task: String, expected: [String]) async throws {
+            let engine = ChatEngine()
+            let index = requests().count
+            engine.run(prompt: task)
+            try await eventually("situational topic request") { !engine.busy && requests().count == index + 1 }
+            try Self.check(wireMemory(requests()[index]) == expected, "Incorrect situational material on wire: " + task)
+        }
+        try await send("在杉汀项目写发运通知，确保保留版式一致。", expected: [])
+        try await send("杉汀项目的会议室在哪里？", expected: [])
+        try await send("在茅泽项目写进度报告，开头说发货隐患。", expected: [])
+        if await automation.recall.supportedLanguages().contains("zh-Hans") {
+            try await send("在杉汀项目写进度报告，开头说发货隐患。", expected: [report])
+        }
+        print("PASS sent scene memory requires the correct project and concrete task topic")
     }
 
     private func adaptive(other: LocalMemoryStore) async throws {

@@ -189,9 +189,9 @@ enum LocalMemoryMatching {
 
         struct AutomaticEvidence {
             let record: LocalMemoryRecord
-            var grounded: Set<Int> = []
+            var semanticQueries: Set<Int> = []
             var sharedSubjects: Set<Int> = []
-            var hasKeywordMatch = false
+            var keywordQueries: Set<Int> = []
         }
 
         func automaticEvidence(intent: String, source: String) -> (queries: [String], candidates: [AutomaticEvidence]) {
@@ -207,9 +207,10 @@ enum LocalMemoryMatching {
             let projects = task.signals.projects.isEmpty ? selection.signals.projects : task.signals.projects
             let queryProfiles = switches ? [task] : [task, selection]
             let queryTexts = switches ? [intent] : [intent, source]
-            let lexicalIDs = Set(suggest(selection: source, intent: intent, skill: nil).filter {
-                hasTopic($0.source == .selection ? selection : task)
-            }.map(\.id))
+            let lexical = Dictionary(uniqueKeysWithValues: suggest(selection: source, intent: intent, skill: nil).compactMap {
+                let index = $0.source == .selection ? 1 : 0
+                return hasTopic($0.source == .selection ? selection : task) ? ($0.id, index) : nil
+            })
             var candidates: [AutomaticEvidence] = []
             for entry in entries {
                 guard !Task.isCancelled else { return ([], []) }
@@ -224,22 +225,24 @@ enum LocalMemoryMatching {
                       !LocalMemorySignals.explicitStyleConflict(task.folded, candidate.folded) else { continue }
                 if record.scope == .situational,
                    taskFacts.conflicts(with: entry.facts ?? LocalMemorySignals.ExplicitFacts(candidate.folded)) { continue }
-                var available = AutomaticEvidence(record: record, hasKeywordMatch: lexicalIDs.contains(record.id))
+                var available = AutomaticEvidence(record: record)
+                if let index = lexical[record.id] { available.keywordQueries.insert(index) }
                 if record.scope == .situational {
                     for (index, query) in queryProfiles.enumerated() where query.signals.negative == candidate.signals.negative {
                         let sharesSubject = !query.signals.projects.isDisjoint(with: candidate.signals.projects) ||
-                            !query.signals.identifiers.isDisjoint(with: candidate.signals.identifiers)
+                            !query.signals.identifiers.isDisjoint(with: candidate.signals.identifiers) ||
+                            record.context?.project.map { query.signals.projects.contains(Self.projectKey($0)) } == true
                         let sharedTerms = query.terms.intersection(candidate.terms)
                         if sharesSubject {
                             available.sharedSubjects.insert(index)
                             if sharedTerms.contains(where: { term in
                                 term.text.count >= (term.han ? 2 : 4) && frequency[term, default: 0] <= 2 &&
                                     !query.signals.projects.contains { $0.contains(term.text) }
-                            }) { available.hasKeywordMatch = true }
+                            }) { available.keywordQueries.insert(index) }
                         }
-                        let sharedTopic = candidate.signals.projects.isEmpty && candidate.signals.identifiers.isEmpty &&
-                            sharedTerms.contains { $0.text.count >= ($0.han ? 3 : 4) }
-                        if queryTexts[index].count >= 6 && (sharesSubject || sharedTopic) { available.grounded.insert(index) }
+                        let unscopedTopic = candidate.signals.projects.isEmpty && candidate.signals.identifiers.isEmpty &&
+                            record.context?.project == nil && sharedTerms.contains { $0.text.count >= ($0.han ? 3 : 4) }
+                        if sharesSubject || unscopedTopic { available.semanticQueries.insert(index) }
                     }
                 }
                 candidates.append(available)
@@ -297,6 +300,17 @@ enum LocalMemoryMatching {
             let reasons = Array((Array(focus.prefix(1)).map(\.text) + anchors + focus.dropFirst().map(\.text)).prefix(2))
             return (reasons, focusScore * 3 + anchorScore)
         }
+    }
+
+    static func topicTerms(_ text: String) -> Set<String> {
+        Set(Profile(text).terms.filter { $0.text.count >= ($0.han ? 3 : 4) }.map(\.text))
+    }
+
+    static func withoutProjectMentions(_ input: String) -> String {
+        guard input.contains("项目") || input.range(of: "project", options: .caseInsensitive) != nil else { return input }
+        let content = LocalMemorySignals.withoutProjectMentions(input, isGenericWord: genericWords.contains)
+        return content == input ? input : content.trimmingCharacters(in: CharacterSet.whitespaces.union(
+            CharacterSet(charactersIn: ",，:：·")))
     }
 
     private struct Profile {

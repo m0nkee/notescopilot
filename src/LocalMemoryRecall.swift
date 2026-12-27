@@ -30,27 +30,80 @@ actor LocalMemoryRecall {
         }
     }
 
-    // Only use bilingual terms across a shared literal project or identifier.
-    // Broad terms alone must not link similarly worded work for two customers.
-    private static let bilingualTopics = [
-        #"\b(?:ship(?:ment|ping)?|deliver(?:y|ies)?|dispatch)\b|交运|交付|交割|配送|发运|发货"#,
+    private static let shipping = try! NSRegularExpression(pattern:
+        #"\b(?:ship(?:s|ments?|ping)?|deliver(?:y|ies)?|dispatch|logistics)\b|交运|交付|交割|交货|配送|发运|发货|运送|物流"#,
+        options: .caseInsensitive)
+    private static let presentation = try! NSRegularExpression(pattern:
+        #"\b(?:tables?|spreadsheet|grid|bullets?|numbered list|style|format(?:ting)?|layout|typography)\b|表格|数据表|网格|要点|分点|版式|排版|格式|样式|字体|对齐|缩进|行距|标点"#,
+        options: .caseInsensitive)
+    private static let presentationBoilerplate = try! NSRegularExpression(pattern:
+        #"\b(?:unchanged|consistent|consistency|preserve|maintain)\b|保持|保留|沿用|一致|原有|原来|原样|不变"#,
+        options: .caseInsensitive)
+    // Shared content or purpose is useful across languages. Project names,
+    // document formatting and a broad industry by themselves are insufficient.
+    private static let topics = [shipping] + [
         #"\b(?:freight|postage|shipping costs?)\b|运费|邮费|物流费用"#,
-        #"\b(?:risks?|bottlenecks?|delays?|blockers?)\b|风险|隐患|瓶颈|延期|延误|阻塞"#,
-        #"\b(?:milestones?|deadlines?|schedule|ship date|delivery date)\b|进度|节点|期限|日程|交付日期|发货日期"#,
-        #"\b(?:weekly|status report|progress report)\b|周报|周度|进度报告"#,
+        #"\b(?:risks?|bottlenecks?|delays?|blockers?|hazards?)\b|风险|隐患|瓶颈|延期|延误|阻塞|受阻|滞后"#,
+        #"\b(?:milestones?|deadlines?|schedules?|ship date|delivery date)\b|节点|期限|日程|交付日期|发货日期|排期"#,
+        #"\b(?:weekly|status report|progress report|progress update)\b|周报|周度|进度报告|进度汇报|汇报进度|工作进展"#,
+        #"\b(?:notices?|announcements?|bulletins?|notifications?)\b|通知|通告|告示"#,
         #"\b(?:quot(?:e|ation|ations)|estimates?)\b|报价|估价"#,
         #"\b(?:invoic(?:e|es|ing)|reconciliation)\b|发票|对账|核销"#,
         #"\b(?:billing|payments?|paid)\b|付款|支付|账款|实付"#,
         #"\b(?:inventory|stock|warehous(?:e|ing)|packing list)\b|库存|仓储|库房|盘点|点货|装箱清单|核对箱内"#,
-        #"\b(?:retain|keep|archive|preserve)\b|留存|保管|归档|存档"#,
+        #"\b(?:archiv(?:e|es|ing)|recordkeeping|record retention)\b|留存|保管|归档|存档"#,
         #"\b(?:warrant(?:y|ies)|returns?|refunds?)\b|保修|退货|退款"#,
-        #"\b(?:bullets?|numbered list|checklist)\b|要点|分点|清单"#,
-        #"\b(?:tables?|spreadsheet|grid)\b|表格|数据表|网格"#
-    ].compactMap { try? NSRegularExpression(pattern: $0, options: .caseInsensitive) }
+        #"\b(?:conference rooms?|meeting rooms?|room reservations?)\b|会议室|会客室|预订场地"#
+    ].map { try! NSRegularExpression(pattern: $0, options: .caseInsensitive) }
+    private static let conditional = try! NSRegularExpression(pattern:
+        #"^\s*(?:(?:当|如果|若)?([^，,。；;：:\n]{2,72}?)(?:的时候|时)(?=\s*(?:[,，:：]|应|须|要|请|先|固定|总是|用|列|说明|记录))|(?:when|while|if|whenever|for)\s+([^,;:\n]{3,100})(?=\s*[,;:]))"#,
+        options: .caseInsensitive)
+    private static let triggerActions = [
+        #"\b(?:follow[ -]?up|track(?:ing)?|monitor(?:ing)?)\b|跟进|追踪|跟踪|监控|持续观察"#,
+        #"\b(?:audit(?:ing)?|inspect(?:ing)?|verif(?:y|ying)|check(?:ing)?)\b|审查|审计|审核|核对|检查|核查"#,
+        #"\b(?:plan(?:ning)?|schedul(?:e|ing))\b|规划|排定|排期|制定计划"#,
+        #"\b(?:notifying|notify|send(?:ing)? (?:a |the )?(?:notice|alert))\b|发出通知|发通知|告知|通报"#
+    ].map { try! NSRegularExpression(pattern: $0, options: .caseInsensitive) }
 
-    private static func topics(_ text: String) -> Set<Int> {
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        return Set(bilingualTopics.indices.filter { bilingualTopics[$0].firstMatch(in: text, range: range) != nil })
+    private struct Topic {
+        let concepts: Set<Int>
+        let terms: Set<String>
+        let hasPresentation: Bool
+        let actions: Set<Int>
+
+        init(_ text: String) {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            concepts = Set(topics.indices.filter { topics[$0].firstMatch(in: text, range: range) != nil })
+            actions = Set(triggerActions.indices.filter { triggerActions[$0].firstMatch(in: text, range: range) != nil })
+            hasPresentation = presentation.firstMatch(in: text, range: range) != nil
+            var content = LocalMemorySignals.replacing(presentation, in: text, with: " ")
+            if hasPresentation { content = LocalMemorySignals.replacing(presentationBoilerplate, in: content, with: " ") }
+            terms = LocalMemoryMatching.topicTerms(LocalMemorySignals.replacing(shipping, in: content, with: " "))
+        }
+
+        func covers(_ condition: Self) -> Bool {
+            guard condition.actions.isSubset(of: actions), condition.concepts.isSubset(of: concepts) else { return false }
+            if condition.concepts.count >= 2 { return true }
+            // One broad concept or a document type cannot establish the trigger.
+            return !terms.isDisjoint(with: condition.terms)
+        }
+    }
+
+    private struct Descriptor {
+        let language: NLLanguage
+        let content: String
+        let topic: Topic
+        let condition: Topic?
+
+        init(_ text: String) {
+            let body = LocalMemoryMatching.withoutProjectMentions(text)
+            language = LocalMemoryRecall.language(body)
+            content = body
+            topic = Topic(body)
+            condition = LocalMemorySignals.matches(conditional, in: body).first.flatMap { match in
+                (1...2).compactMap { Range(match.range(at: $0), in: body) }.first.map { Topic(String(body[$0])) }
+            }
+        }
     }
 
     private static func language(_ text: String) -> NLLanguage {
@@ -63,7 +116,7 @@ actor LocalMemoryRecall {
     private var revision: UUID?
     private var indexedDay: Date?
     private var library: LocalMemoryMatching.Library?
-    private var descriptors: [UUID: (language: NLLanguage, topics: Set<Int>)] = [:]
+    private var descriptors: [UUID: Descriptor] = [:]
     private var queryVectors: [String: Vector] = [:]
     private var lastQuery: (intent: String, source: String, matches: [Match])?
 
@@ -121,21 +174,21 @@ actor LocalMemoryRecall {
             indexedDay = today
             library = LocalMemoryMatching.Library(records, indexRelations: true)
             descriptors = Dictionary(uniqueKeysWithValues: records.filter { $0.scope == .situational }.map { record in
-                (record.id, (Self.language(record.text), Self.topics(record.text)))
+                (record.id, Descriptor(record.text))
             })
         }
         if let lastQuery, lastQuery.intent == intent, lastQuery.source == source { return lastQuery.matches }
         guard let library else { return [] }
         let evidence = library.automaticEvidence(intent: intent, source: source)
-        let needed = evidence.candidates.reduce(into: Set<Int>()) { $0.formUnion($1.grounded) }
-        let queries = Dictionary(uniqueKeysWithValues: needed.compactMap { index in
-            queryVector(evidence.queries[index]).map { (index, $0) }
-        })
-        let concepts = evidence.queries.map { (Self.language($0), Self.topics($0)) }
+        // An exact project name establishes scope. Mask it for topic and
+        // vector comparison so it cannot dominate the task body.
+        let content = evidence.queries.map(LocalMemoryMatching.withoutProjectMentions)
+        let topics = content.map(Topic.init)
+        let languages = content.map(Self.language)
         var candidates: [(match: Match, score: Double)] = []
         let scenes = evidence.candidates.filter { $0.record.scope == .situational }.sorted {
-            ($0.hasKeywordMatch ? 1 : 0, $0.sharedSubjects.count, $0.record.updatedAt) >
-                ($1.hasKeywordMatch ? 1 : 0, $1.sharedSubjects.count, $1.record.updatedAt)
+            ($0.keywordQueries.isEmpty ? 0 : 1, $0.sharedSubjects.count, $0.record.updatedAt) >
+                ($1.keywordQueries.isEmpty ? 0 : 1, $1.sharedSubjects.count, $1.record.updatedAt)
         }
         // Bound the first request's work for large, closely related libraries.
         // Other records continue to use lexical evidence until a later query.
@@ -144,16 +197,34 @@ actor LocalMemoryRecall {
             guard !Task.isCancelled else { return [] }
             let record = candidateEvidence.record
             guard let descriptor = descriptors[record.id] else { continue }
-            let anchoredTopics = candidateEvidence.sharedSubjects.intersection(candidateEvidence.grounded).filter { index in
-                concepts[index].1.intersection(descriptor.topics).count >= 2
+            let applicable = topics.indices.filter { index in
+                guard let condition = descriptor.condition else { return true }
+                // An explicit task topic takes precedence over a selected passage.
+                if !topics[0].concepts.isEmpty { return topics[0].covers(condition) }
+                return topics[index].covers(condition)
             }
-            let bilingual = anchoredTopics.contains { concepts[$0].0 != descriptor.language }
-            let corroborated = anchoredTopics.contains { concepts[$0].0 == descriptor.language }
-            let keyword = candidateEvidence.hasKeywordMatch || bilingual
-            let grounded = candidateEvidence.grounded.compactMap { queries[$0] }.filter { $0.language == descriptor.language }
+            let topical = applicable.filter { index in
+                !topics[index].terms.isDisjoint(with: descriptor.topic.terms) ||
+                    topics[index].concepts.intersection(descriptor.topic.concepts).count >= 2
+            }
+            let anchoredTopics = topical.filter { index in
+                candidateEvidence.sharedSubjects.contains(index) &&
+                    topics[index].concepts.intersection(descriptor.topic.concepts).count >= 2
+            }
+            let bilingual = anchoredTopics.contains { languages[$0] != descriptor.language }
+            let corroborated = anchoredTopics.contains { languages[$0] == descriptor.language }
+            let keyword = bilingual || applicable.contains { index in
+                candidateEvidence.keywordQueries.contains(index) &&
+                    (!(topics[index].hasPresentation || descriptor.topic.hasPresentation) || topical.contains(index))
+            }
+            let grounded = topical.compactMap { index -> Vector? in
+                guard candidateEvidence.semanticQueries.contains(index), content[index].count >= 6,
+                      languages[index] == descriptor.language else { return nil }
+                return queryVector(content[index])
+            }
             if !grounded.isEmpty, newVectorBudget > 0, evaluated.insert(record.revision).inserted {
                 newVectorBudget -= 1
-                vectors[record.revision] = vector(record.text)
+                vectors[record.revision] = vector(descriptor.content)
             }
             let candidate = vectors[record.revision]
             let similarity = candidate.map { candidate in
