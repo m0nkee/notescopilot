@@ -225,6 +225,11 @@ final class SharedMemoryFixture {
         try await eventually("explicit memory pause") { !chat.busy }
         try Self.check(wireMemory(requests()[index]).isEmpty, "Current user prohibition did not disable automatic memory")
         index += 1
+        chat.run(prompt: "请写周报，别参考任何已经保存的记忆。")
+        try await eventually("natural memory opt-out") { !chat.busy }
+        try Self.check(wireMemory(requests()[index]).isEmpty && !text(requests()[index]).contains("prior-draft marker"),
+                       "Natural-language skip let memory onto the wire")
+        index += 1
         chat.run(prompt: "Same Quartz project freight and delivery schedule", allowAutomaticMemory: false)
         try await eventually("paused panel turn") { !chat.busy }
         try Self.check(wireMemory(requests()[index]).isEmpty, "Pause sent an injected memory block")
@@ -272,6 +277,19 @@ final class SharedMemoryFixture {
         service.reviewMemoryOnNextAction = true
         service.customInstruction = "Use only the original text verbatim. Do not include any prior conversation."
         service.runCustom()
+        let strictPreview = try await waitForPicker()
+        try Self.check(strictPreview.materials.currentOnly && strictPreview.materials.details.isEmpty &&
+                       strictPreview.materials.previousDraft == nil && strictPreview.materials.source == source,
+                       "Strict approval preview did not match the permitted current materials")
+        strictPreview.session.toggle(records[1].id)
+        strictPreview.confirm(true)
+        try Self.check(requests().count == index + 1, "Confirmation bypassed the current-only preview policy")
+        strictPreview.cancel()
+        try Self.check(requests().count == index + 1, "Cancelling source-only review sent a request")
+        service.reviewMemoryOnNextAction = true
+        service.runCustom()
+        let continuedWithout = try await waitForPicker()
+        continuedWithout.withoutMemory()
         await serviceRequest.task?.value
         index += 1
         try Self.check(picker == nil && requests().count == index + 1 && wireMemory(requests()[index]).isEmpty &&

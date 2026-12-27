@@ -496,8 +496,8 @@ struct PanelView: View {
 
     private func submitPrompt(_ submitted: String, authored: Bool = true, recallIntent: String? = nil) {
         let previous = engine.previousDraftForReview(task: submitted)
-        let shouldReview = !LocalMemoryAutomation.onlyCurrentMaterials(recallIntent ?? submitted) &&
-            (reviewMemoryOnNextAction || previous != nil)
+        let currentOnly = LocalMemoryAutomation.onlyCurrentMaterials(recallIntent ?? submitted)
+        let shouldReview = reviewMemoryOnNextAction || previous != nil
         reviewMemoryOnNextAction = false
         let allowAutomatic = !skipAutomaticMemory
         skipAutomaticMemory = false
@@ -523,7 +523,8 @@ struct PanelView: View {
         copilotMemoryPanel?.cancel()
         copilotMemoryPanel = panel
         panel.show(.init(task: submitted, source: source, details: details, configuration: configuration,
-                         snippetToSave: source.isEmpty ? nil : source, previousDraft: previous)) { decision in
+                         snippetToSave: source.isEmpty ? nil : source, previousDraft: previous,
+                         currentOnly: currentOnly)) { decision in
             copilotMemoryPanel = nil
             if case .cancelled = decision { return }
             guard engine.operationGeneration == generation, !engine.busy, engine.noteContext == source,
@@ -550,8 +551,8 @@ struct PanelView: View {
     private func recover(continuing: Bool) {
         guard engine.canReviewRecovery() else { return }
         let isPrivateContinuation = continuing && engine.outputMayContainMemory
-        let shouldReview = (reviewMemoryOnNextAction || engine.outputMayContainMemory) &&
-            !LocalMemoryAutomation.onlyCurrentMaterials(engine.recoveryMaterials?.prompt ?? "")
+        let currentOnly = LocalMemoryAutomation.onlyCurrentMaterials(engine.recoveryMaterials?.prompt ?? "")
+        let shouldReview = reviewMemoryOnNextAction || (engine.outputMayContainMemory && !currentOnly)
         reviewMemoryOnNextAction = false
         skipAutomaticMemory = false
         guard shouldReview else {
@@ -572,13 +573,14 @@ struct PanelView: View {
         if materials.imageCount > 0 {
             details.insert(("Attach Image", L10n.format("Images: %lld", materials.imageCount)), at: 0)
         }
-        if continuing && !isPrivateContinuation { details.append(("Previous draft", output)) }
+        if continuing && !isPrivateContinuation && !currentOnly { details.append(("Previous draft", output)) }
         let panel = CopilotMemoryPanel()
         copilotMemoryPanel?.cancel()
         copilotMemoryPanel = panel
         panel.show(.init(task: materials.prompt, source: materials.context, details: details,
                          configuration: configuration,
-                         previousDraft: isPrivateContinuation ? output : engine.recoveryPreviousDraft)) { decision in
+                         previousDraft: currentOnly ? nil : isPrivateContinuation ? output : engine.recoveryPreviousDraft,
+                         currentOnly: currentOnly)) { decision in
             copilotMemoryPanel = nil
             if case .cancelled = decision { return }
             guard engine.operationGeneration == generation, !engine.busy, engine.output == output,

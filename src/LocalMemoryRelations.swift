@@ -63,6 +63,11 @@ struct LocalMemoryRelations {
     private static let forward = try! NSRegularExpression(pattern: #"先(.+?)(?:然后|随后|后再|再)(.+)"#)
     private static let inverse = try! NSRegularExpression(pattern: #"^(.+?)(?:之前|前)[，,\s]*(?:请)?先(.+)"#)
     private static let relativeOrder = try! NSRegularExpression(pattern: #"^(.{2,}?)(之前|之后|以后|前|后)[，,\s]*(.{2,})$"#)
+    private static let positionedOrder = try! NSRegularExpression(pattern:
+        #"^(.{2,}?)(?:应当|应该|必须|务必|应|须)?在(.{2,}?)(之前|之后|以前|以后|前|后)(.*)$"#)
+    private static let englishOrder = try! NSRegularExpression(pattern: #"^(.+?)\s+(before|after|prior to|following)\s+(.+)$"#)
+    private static let orderWrapper = try! NSRegularExpression(pattern:
+        #"(?:应当|应该|必须|务必|须)$|\b(?:must|should|shall|be|is|are|completed|complete|finish)\b"#)
     private static let boundary = CharacterSet(charactersIn: "，,。；;！？!?\n")
     private static let groupingComma = try! NSRegularExpression(pattern: #"(?<=\d),(?=\d{3}(?:\D|$))"#)
     private static let sentenceBreak = CharacterSet(charactersIn: "。；;！？!?\n")
@@ -91,7 +96,7 @@ struct LocalMemoryRelations {
                 }
             }
         }
-        if text.contains("先") || text.contains("前") || text.contains("后") {
+        if ["先", "前", "后", "before", "after", "prior to", "following"].contains(where: text.contains) {
             for sentence in text.components(separatedBy: Self.sentenceBreak) {
                 if let relation = Self.readOrder(sentence) { order.append(relation) }
             }
@@ -242,6 +247,28 @@ struct LocalMemoryRelations {
     }
 
     private static func readOrder(_ text: String) -> Order? {
+        if let match = LocalMemorySignals.matches(positionedOrder, in: text).first,
+           let main = Range(match.range(at: 1), in: text), let anchor = Range(match.range(at: 2), in: text),
+           let direction = Range(match.range(at: 3), in: text), let tail = Range(match.range(at: 4), in: text) {
+            let prefix = LocalMemorySignals.replacing(orderWrapper, in: String(text[main]), with: "")
+            let action = context(prefix[...]) + context(text[tail])
+            let event = context(text[anchor])
+            if !action.isEmpty && !event.isEmpty {
+                let before = text[direction].hasSuffix("前")
+                return before ? Order(first: action, second: event, explicit: true) : Order(first: event, second: action, explicit: true)
+            }
+        }
+        if let match = LocalMemorySignals.matches(englishOrder, in: text).first,
+           let main = Range(match.range(at: 1), in: text), let direction = Range(match.range(at: 2), in: text),
+           let anchor = Range(match.range(at: 3), in: text) {
+            let action = LocalMemorySignals.replacing(orderWrapper, in: String(text[main]), with: " ")
+            let event = LocalMemorySignals.replacing(orderWrapper, in: String(text[anchor]), with: " ")
+            let first = context(action[...]), second = context(event[...])
+            if !first.isEmpty && !second.isEmpty {
+                let before = ["before", "prior to"].contains(String(text[direction]))
+                return before ? Order(first: first, second: second, explicit: true) : Order(first: second, second: first, explicit: true)
+            }
+        }
         for (regex, flip) in [(inverse, true), (forward, false)] {
             guard let match = LocalMemorySignals.matches(regex, in: text).first,
                   let a = Range(match.range(at: 1), in: text), let b = Range(match.range(at: 2), in: text) else { continue }

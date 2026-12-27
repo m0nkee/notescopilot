@@ -144,14 +144,14 @@ final class LocalMemoryAutomation: ObservableObject {
 
     static func allowsMemory(_ intent: String) -> Bool {
         if onlyCurrentMaterials(intent) { return false }
-        let chinese = #"(?:不用|不使用|无需|不引用|不要|不得|禁止|别|请勿|跳过|忽略|停用|关闭|禁用)(?:再|使用|引用|自动引用|自动使用|保存|学习|记住)?(?:本机|自动|已保存的|任何|之前的)*记忆|(?:不要|不再|禁止|别|停用|关闭|禁用)(?:自动|本机)?学习|(?:仅|只)(?:需|要)?(?:使用|依据|根据|处理)(?:我提供的|给定的)?原文|逐字|一字不(?:改|差)|原样(?:照抄|输出|转录|保留|复制)|照录|照抄"#
-        let english = #"\b(?:no|without) (?:any |saved |automatic )*memory\b|\b(?:ignore|skip|disable|turn off|do not use|don't use) (?:my |any |saved |automatic )*(?:memory|preferences|learning)\b|\b(?:do not|don't) learn\b|\b(?:use|include|process) (?:only|just) (?:the )?(?:original|source) (?:text|material)\b|\bverbatim\b|\bword[ -]for[ -]word\b|\b(?:copy|transcribe|reproduce) (?:it |this |the text )?exactly\b"#
+        let chinese = #"(?:不用|不使用|无需|不引用|不要|不得|禁止|别|请勿|跳过|忽略|停用|关闭|禁用|排除)(?:再|使用|参考|参照|沿用|引用|调用|读取|采用|带入|纳入|自动|保存|学习|记住)*(?:本机|自动|已经保存的?|此前保存的?|已保存的?|保存过的?|保留的?|任何|此前的?|之前的?|过往的?|已有的?)*(?:记忆|已存偏好)|(?:不要|不再|禁止|别|停用|关闭|禁用)(?:自动|本机)?学习"#
+        let english = #"\b(?:no|without) (?:any |my |your |previously |saved |automatic |stored )*(?:memory|memories)\b|\b(?:ignore|skip|disable|turn off|(?:do not|don't|never|no need to) (?:use|consult|reference|refer to|draw (?:on|from)|rely on|include|apply|retrieve|learn from)) (?:my |your |any |already |previously |existing |saved |stored |automatic )*(?:memory|memories|preferences|learning)\b|\b(?:do not|don't) learn\b"#
         return intent.range(of: chinese + "|" + english, options: [.regularExpression, .caseInsensitive]) == nil
     }
 
     static func onlyCurrentMaterials(_ intent: String) -> Bool {
-        let chinese = #"逐字|一字不(?:改|差)|原样(?:照抄|输出|转录|保留|复制)|照录|照抄|(?:仅|只)(?:需|要)?(?:使用|依据|根据|处理)(?:我提供的|给定的|本次的?|当前的?)?原文|(?:不(?:要|得|用)|禁止|排除|忽略|跳过|不得附带)(?:带入|使用|包含|引用|附带)?(?:任何|全部|之前的?|此前的?|以往的?|前面的?|历史)*对话|只发(?:本轮|本次)(?:内容|材料|原文)"#
-        let english = #"\bverbatim\b|\bword[ -]for[ -]word\b|\b(?:copy|transcribe|reproduce) (?:it |this |the text )?exactly\b|\b(?:use|include|process) (?:only|just) (?:the )?(?:original|source|current) (?:text|material)\b|\b(?:omit|exclude|ignore|do not include|don't include|without|no) (?:any |all |the )*(?:(?:prior|previous|earlier|old|chat|conversation) )*(?:conversation|messages|history|context|turns)\b"#
+        let chinese = #"逐字|一字不(?:改|差)|原样(?:照抄|输出|转录|保留|复制)|照录|照抄|(?:仅|只)(?:需|要)?(?:使用|依据|根据|处理)(?:我提供的|给定的|本次的?|当前的?)?(?:原文|选区|正文|选中文字|源文本)|(?:不(?:要|得|用)|禁止|排除|忽略|跳过|不得附带)(?:带入|使用|包含|引用|附带)?(?:任何|全部|之前的?|此前的?|以往的?|前面的?|历史)*对话|只发(?:本轮|本次)(?:内容|材料|原文)"#
+        let english = #"\bverbatim\b|\bword[ -]for[ -]word\b|\b(?:copy|transcribe|reproduce) (?:it |this |the text )?exactly\b|\b(?:use|include|process) (?:only|just) (?:the )?(?:(?:original|source|current) (?:text|material|selection)|(?:selected text|selection))\b|\b(?:omit|exclude|ignore|do not include|don't include|without|no) (?:any |all |the )*(?:(?:prior|previous|earlier|old|chat|conversation) )*(?:conversation|messages|history|context|turns)\b"#
         return intent.range(of: chinese + "|" + english, options: [.regularExpression, .caseInsensitive]) != nil
     }
 

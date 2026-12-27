@@ -14,6 +14,7 @@ final class CopilotMemoryPanel: NSObject, NSWindowDelegate {
         let configuration: AIRequestConfiguration?
         var snippetToSave: String? = nil
         var previousDraft: String? = nil
+        var currentOnly = false
     }
 
     private struct Content: View {
@@ -44,9 +45,9 @@ final class CopilotMemoryPanel: NSObject, NSWindowDelegate {
                             }.frame(maxWidth: .infinity, alignment: .leading)
                         }.frame(maxHeight: 140)
                     }
-                    Text(L10n.text(materials.configuration == nil
-                                   ? "Choose up to two snippets to insert as text."
-                                   : "Choose up to two snippets for this request. The reply stays out of saved history and future requests."))
+                    Text(L10n.text(materials.currentOnly ? "This task uses only the current materials. The previous conversation and memory will be skipped." :
+                                   materials.configuration == nil ? "Choose up to two snippets to insert as text." :
+                                   "Choose up to two snippets for this request. The reply stays out of saved history and future requests."))
                         .font(.caption).foregroundStyle(.secondary)
                     if let previousDraft = materials.previousDraft {
                         Toggle(L10n.text("Send the Previous Draft"), isOn: $includePrevious)
@@ -59,8 +60,10 @@ final class CopilotMemoryPanel: NSObject, NSWindowDelegate {
                         }.frame(height: 75)
                     }
                 }
-                LocalDraftWorkspaceView(session: session, close: { finish(.cancelled) }, canOpenModelSettings: false,
-                                        snippetToSave: materials.snippetToSave)
+                if !materials.currentOnly {
+                    LocalDraftWorkspaceView(session: session, close: { finish(.cancelled) }, canOpenModelSettings: false,
+                                            snippetToSave: materials.snippetToSave)
+                }
                 if !manage && !session.pickedRecords.isEmpty && !session.hiddenForPrivacy {
                     Text(L10n.text("Snippets for This Request")).font(.caption.bold())
                     ScrollView {
@@ -97,7 +100,7 @@ final class CopilotMemoryPanel: NSObject, NSWindowDelegate {
         }
 
         @ViewBuilder private var sendButton: some View {
-            if !manage {
+            if !manage && !materials.currentOnly {
                 Button(L10n.text(materials.configuration == nil ? "Insert with Memory" :
                                      (session.pickedRecords.isEmpty ? "Send with Previous Draft" : "Send with Memory"))) {
                     confirm(includePrevious)
@@ -141,7 +144,8 @@ final class CopilotMemoryPanel: NSObject, NSWindowDelegate {
                     Text(L10n.text("The address is on this Mac. The service may forward the request."))
                         .font(.caption.bold()).foregroundStyle(.orange)
                 } else {
-                    Label(L10n.text("This sends the selected snippets and request materials to a service outside this Mac."),
+                    Label(L10n.text(materials.currentOnly ? "This sends the current request materials to a service outside this Mac." :
+                                    "This sends the selected snippets and request materials to a service outside this Mac."),
                           systemImage: "exclamationmark.triangle")
                         .font(.caption.bold()).foregroundStyle(.orange)
                 }
@@ -182,6 +186,7 @@ final class CopilotMemoryPanel: NSObject, NSWindowDelegate {
         #endif
         let session = LocalDraftSession(original: manage ? nil : materials.source, store: store,
                                         copilotIntent: manage ? nil : materials.task,
+                                        browseMemory: !materials.currentOnly,
                                         privacyLock: { [weak self] in self?.cancel() })
         self.session = session
         var style: NSWindow.StyleMask = [.titled, .closable, .resizable]
@@ -196,7 +201,7 @@ final class CopilotMemoryPanel: NSObject, NSWindowDelegate {
         panel.isReleasedWhenClosed = false
         panel.delegate = self
         let confirm: (Bool) -> Void = { [weak self, weak session] includePrevious in
-            guard let self, let session, self.session === session,
+            guard !materials.currentOnly, let self, let session, self.session === session,
                   !session.memoryBusy, session.editor == nil, session.confirmation == nil,
                   !session.hiddenForPrivacy else { return }
             let records = session.pickedRecords

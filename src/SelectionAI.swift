@@ -1466,7 +1466,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     private func chooseMemory(instruction: String, reference: ExplainReference, previousDraft: String?,
-                              history: [ChatMessageRecord],
+                              history: [ChatMessageRecord], includeSource: Bool = true,
                               perform: @escaping (CopilotMemoryPermit?, @escaping () -> Bool) -> Void) {
         guard let configuration = try? AIRequestConfiguration.current() else {
             status = L10n.text("No model configured")
@@ -1478,19 +1478,21 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         let phase = self.phase
         let mode = isComposingFollowUp
         let options = explainOptions
+        let currentOnly = LocalMemoryAutomation.onlyCurrentMaterials(instruction)
         let valid: () -> Bool = { [weak self] in
             guard let self else { return false }
             return self.sessionID == session && self.resultVersion == version && self.memorySourceIsCurrent()
                 && self.customInstruction == draftInstruction && self.explainOptions == options
                 && self.validatedReference(reference) == reference
                 && (try? AIRequestConfiguration.current()) == configuration
+                && history.allSatisfy { $0.canReplay(under: LocalMemoryAutomation.shared.approval(for: configuration)) }
         }
         var details = reference.fields.sorted { $0.key < $1.key }.map { ($0.key, $0.value) }
         details += history.map { ($0.role == "assistant" ? "AI response" : "My task", $0.content) }
         reviewingCopilotMemory = true
-        copilotMemory.show(.init(task: instruction, source: original, details: details,
+        copilotMemory.show(.init(task: instruction, source: includeSource ? original : "", details: details,
                                  configuration: configuration, snippetToSave: original,
-                                 previousDraft: previousDraft), parent: panel,
+                                 previousDraft: previousDraft, currentOnly: currentOnly), parent: panel,
                            preserveExternalFocus: isInputSession || instructionSource != nil) { [weak self] decision in
             guard let self else { return }
             self.reviewingCopilotMemory = false
@@ -1521,15 +1523,17 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
 
     private func submit(_ action: SelectionQuickAction, instruction: String, followUp: Bool, authored: Bool = false) {
         let reviewDraft = followUp && request.priorDraftRequiresReview(for: instruction)
-        let shouldReview = !LocalMemoryAutomation.onlyCurrentMaterials(instruction) && (reviewMemoryOnNextAction || reviewDraft)
+        let currentOnly = LocalMemoryAutomation.onlyCurrentMaterials(instruction)
+        let shouldReview = reviewMemoryOnNextAction || reviewDraft
         reviewMemoryOnNextAction = false
         let allowAutomatic = !skipAutomaticMemory
         skipAutomaticMemory = false
         if shouldReview {
-            let reference = action.titleKey == "Explain" && !isStandaloneSession ? explainPreview : .init()
+            let reference = !currentOnly && action.titleKey == "Explain" && !isStandaloneSession ? explainPreview : .init()
+            let history = followUp ? request.historyForFollowUp(for: instruction) : []
             chooseMemory(instruction: instruction, reference: reference,
                          previousDraft: reviewDraft ? result : nil,
-                         history: followUp ? request.historyForFollowUp(for: instruction) : []) {
+                         history: history, includeSource: history.isEmpty || !LocalMemoryAutomation.allowsDerivedHistory(instruction)) {
                 [weak self] permit, valid in
                 self?.send(action, instruction: instruction, followUp: followUp, memory: permit,
                            allowAutomaticMemory: allowAutomatic && permit != nil, authored: authored, isCurrent: valid)
@@ -1779,13 +1783,14 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
             return
         }
         let previous = request.regenerationDraft
-        let shouldReview = !LocalMemoryAutomation.onlyCurrentMaterials(request.regenerationInstruction ?? "") &&
-            (reviewMemoryOnNextAction || request.lastRunWasPrivate || request.resultMayContainMemory)
+        let currentOnly = LocalMemoryAutomation.onlyCurrentMaterials(request.regenerationInstruction ?? "")
+        let shouldReview = reviewMemoryOnNextAction || (!currentOnly && (request.lastRunWasPrivate || request.resultMayContainMemory))
         reviewMemoryOnNextAction = false
         skipAutomaticMemory = false
         if shouldReview {
             chooseMemory(instruction: request.regenerationInstruction ?? generation.action.instruction.prompt(for: original),
-                         reference: reference, previousDraft: previous, history: request.regenerationHistory) {
+                         reference: currentOnly ? .init() : reference, previousDraft: currentOnly ? nil : previous,
+                         history: request.regenerationHistory) {
                 [weak self] permit, valid in
                 self?.sendRegeneration(generation, memory: permit, isCurrent: valid)
             }

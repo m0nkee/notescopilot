@@ -84,6 +84,7 @@ final class LocalDraftSession: ObservableObject {
 
     init(original: String? = nil, store: LocalMemoryStore = .shared,
          copilotIntent: String? = nil,
+         browseMemory: Bool = true,
          skills: (() -> [LocalDraftSkill])? = nil, targets: (() -> [LocalDraftTarget])? = nil,
          generate: @escaping (LocalDraftPlan) async throws -> String = LocalDraftClient.generate,
          privacyLock: (() -> Void)? = nil) {
@@ -101,7 +102,7 @@ final class LocalDraftSession: ObservableObject {
         let center = NotificationCenter.default
         center.publisher(for: Self.memoryChanged)
             .sink { [weak self] event in
-                guard let self, (event.object as? LocalDraftSession) !== self,
+                guard browseMemory, let self, (event.object as? LocalDraftSession) !== self,
                       let affected = event.userInfo?["ids"] as? Set<UUID> else { return }
                 self.invalidateRecords(affected)
                 self.reloadMemory()
@@ -127,7 +128,7 @@ final class LocalDraftSession: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.snooze = false }.store(in: &subscriptions)
         if !isCopilotPicker { refreshOptions() }
-        reloadMemory()
+        if browseMemory { reloadMemory() } else { snapshot = .empty }
     }
 
     var pickedRecords: [LocalMemoryRecord] { snapshot?.items.filter { checked.contains($0.id) } ?? [] }

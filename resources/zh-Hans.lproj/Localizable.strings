@@ -1024,6 +1024,8 @@
 "Memory sent manually · %lld" = "已手选发送记忆 · %lld 条";
 "Memory used automatically · %@" = "自动引用记忆 · %@";
 "Approved global or relevant memory can be included automatically." = "可自动引用已授权的全局偏好或相关记忆。";
+"This task uses only the current materials. The previous conversation and memory will be skipped." = "这次只发送当前材料，省略先前的对话和记忆。";
+"This sends the current request materials to a service outside this Mac." = "这会把当前请求材料发送给 Mac 之外的服务。";
 "No eligible writing preference found." = "未发现适合保存的写作偏好。";
 "Saved a preference from your submitted request." = "已从你提交的请求保存一条偏好。";
 "Memory changed or already has this preference." = "记忆已变更，或已有这条偏好。";

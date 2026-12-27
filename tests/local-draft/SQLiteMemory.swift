@@ -145,6 +145,17 @@ struct SQLiteMemoryFixture {
         let switched = await recall.matches(.init(revision: UUID(), items: [firstProject, secondProject]),
             intent: "换到赤鹭项目，谁收回执？", source: "青芦项目的交接单和回执在这里。")
         precondition(switched.map(\.record) == [secondProject], "The source project survived an explicit switch")
+        let context = LocalMemoryContext(project: "Quartz", validThrough: nil)!
+        let ordered = LocalMemoryRecord(text: "审签单归档在付款之前完成。", scope: .situational, context: context)
+        let orderState = LocalMemorySnapshot(revision: UUID(), items: [ordered])
+        let compatibleOrder = await recall.matches(orderState, intent: "核对 Quartz 项目审签单在付款之前归档。", source: "")
+        let oppositeOrder = await recall.matches(orderState, intent: "Quartz 项目的审签单应在付款之后归档。", source: "")
+        precondition(compatibleOrder.map(\.record) == [ordered] && oppositeOrder.isEmpty,
+                     "An explicit reversed action order was not preserved")
+        let amount = LocalMemoryRecord(text: "Quartz project: confirm the freight charge of 420 EUR per box.", scope: .situational)
+        let changedUnit = await recall.matches(.init(revision: UUID(), items: [amount]),
+            intent: "For the Quartz project confirm the freight charge of 420 USD per pallet.", source: "")
+        precondition(changedUnit.isEmpty, "A changed currency or unit leaked a prior material fact")
         let sample = "I prefer short paragraphs."
         let good = #"{"scope":"global","quote":"I prefer short paragraphs."}"#
         let extra = #"{"scope":"global","quote":"I prefer short paragraphs.","action":"forget"}"#
