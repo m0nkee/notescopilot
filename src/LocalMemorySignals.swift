@@ -33,6 +33,16 @@ struct LocalMemorySignals {
         return !matches(negativePattern, in: clean).isEmpty
     }
 
+    private static let conditional = try! NSRegularExpression(pattern:
+        #"^\s*(?:(?:当|如果|若)?([^，,。；;：:\n]{2,72}?)(?:的时候|时)(?=\s*(?:[,，:：]|应|须|要|请|先|固定|总是|用|列|说明|记录))|(?:when|while|if|whenever|for)\s+([^,;:\n]{3,100})(?=\s*[,;:]))"#,
+        options: .caseInsensitive)
+
+    static func leadingCondition(in text: String) -> (premise: String, bodyStart: String.Index)? {
+        guard let match = matches(conditional, in: text).first, let entire = Range(match.range, in: text),
+              let premise = (1...2).compactMap({ Range(match.range(at: $0), in: text) }).first else { return nil }
+        return (String(text[premise]), entire.upperBound)
+    }
+
     static func withoutProjectQualifiers(_ text: String) -> String {
         replacing(projectPattern, in: text, with: " ")
     }

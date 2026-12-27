@@ -83,6 +83,7 @@ struct SQLiteMemoryFixture {
         try await migrationErrors(root)
         try await adaptive(root)
         try await situationalTopics(root)
+        await situationalOrder()
         matchingQuality()
         relationalMatching()
         typedMatching()
@@ -90,6 +91,44 @@ struct SQLiteMemoryFixture {
         equivalentWording()
         matching()
         print("SQLite memory: fresh install, row CRUD, integrity, locking, migration and interruption recovery passed")
+    }
+
+    private static func situationalOrder() async {
+        let context = LocalMemoryContext(project: "杉汀", validThrough: nil)!
+        let cases = [
+            ("跟进配送风险时，审签单归档在付款之前完成。",
+             "为杉汀项目追踪发货隐患，审签单应在付款之前归档。",
+             "为杉汀项目追踪发货隐患，审签单应在付款之后归档。"),
+            ("跟进配送风险时，请先归档审签单，再付款。",
+             "杉汀项目追踪发货隐患；付款前，请先归档审签单。",
+             "杉汀项目追踪发货隐患；付款之后归档审签单。"),
+            ("季报签章要在寄送前完成。",
+             "为杉汀项目先完成季报签章，再寄送。",
+             "为杉汀项目寄送后才完成季报签章。"),
+            ("抽查到货风险时，配件报价上限为 420 欧元每箱。",
+             "杉汀项目抽查到货风险，配件报价上限为 420 欧元每箱。",
+             "杉汀项目抽查到货风险，配件报价上限为 460 欧元每箱。"),
+            ("盘点库存时，必须启用审计日志。",
+             "杉汀项目盘点库存时，必须启用审计日志。",
+             "杉汀项目盘点库存时，不得启用审计日志。")
+        ]
+        let recall = LocalMemoryRecall()
+        for (saved, compatible, conflicting) in cases {
+            let record = LocalMemoryRecord(text: saved, scope: .situational, context: context)
+            let library = LocalMemoryMatching.Library([record], indexRelations: true)
+            let state = LocalMemorySnapshot(revision: UUID(), items: [record])
+            let candidate = LocalMemoryRelations(saved)
+            precondition(!LocalMemoryRelations(compatible).conflicts(with: candidate), "Compatible task marked as conflict: \(compatible)")
+            precondition(LocalMemoryRelations(conflicting).conflicts(with: candidate), "Business conflict was lost: \(conflicting)")
+            precondition(library.automaticEvidence(intent: conflicting, source: compatible).candidates.isEmpty,
+                         "Conflict survived before vector comparison: \(conflicting)")
+            let match = await recall.matches(state, intent: compatible, source: "")
+            let rejected = await recall.matches(state, intent: conflicting, source: compatible)
+            precondition(match.map(\.record) == [record] && rejected.isEmpty, "Incorrect recall in paired tasks: \(saved)")
+        }
+        let before = LocalMemoryRelations("when tracking freight risk, archive the review form before payment")
+        let after = LocalMemoryRelations("for quartz project, after payment, archive the review form")
+        precondition(after.conflicts(with: before), "An English condition hid a reversed business sequence")
     }
 
     private static func situationalTopics(_ root: URL) async throws {

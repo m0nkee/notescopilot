@@ -55,9 +55,6 @@ actor LocalMemoryRecall {
         #"\b(?:warrant(?:y|ies)|returns?|refunds?)\b|保修|退货|退款"#,
         #"\b(?:conference rooms?|meeting rooms?|room reservations?)\b|会议室|会客室|预订场地"#
     ].map { try! NSRegularExpression(pattern: $0, options: .caseInsensitive) }
-    private static let conditional = try! NSRegularExpression(pattern:
-        #"^\s*(?:(?:当|如果|若)?([^，,。；;：:\n]{2,72}?)(?:的时候|时)(?=\s*(?:[,，:：]|应|须|要|请|先|固定|总是|用|列|说明|记录))|(?:when|while|if|whenever|for)\s+([^,;:\n]{3,100})(?=\s*[,;:]))"#,
-        options: .caseInsensitive)
     private static let triggerActions = [
         #"\b(?:follow[ -]?up|track(?:ing)?|monitor(?:ing)?)\b|跟进|追踪|跟踪|监控|持续观察"#,
         #"\b(?:audit(?:ing)?|inspect(?:ing)?|verif(?:y|ying)|check(?:ing)?)\b|审查|审计|审核|核对|检查|核查"#,
@@ -100,9 +97,7 @@ actor LocalMemoryRecall {
             language = LocalMemoryRecall.language(body)
             content = body
             topic = Topic(body)
-            condition = LocalMemorySignals.matches(conditional, in: body).first.flatMap { match in
-                (1...2).compactMap { Range(match.range(at: $0), in: body) }.first.map { Topic(String(body[$0])) }
-            }
+            condition = LocalMemorySignals.leadingCondition(in: body).map { Topic($0.premise) }
         }
     }
 

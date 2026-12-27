@@ -64,10 +64,18 @@ struct LocalMemoryRelations {
     private static let inverse = try! NSRegularExpression(pattern: #"^(.+?)(?:之前|前)[，,\s]*(?:请)?先(.+)"#)
     private static let relativeOrder = try! NSRegularExpression(pattern: #"^(.{2,}?)(之前|之后|以后|前|后)[，,\s]*(.{2,})$"#)
     private static let positionedOrder = try! NSRegularExpression(pattern:
-        #"^(.{2,}?)(?:应当|应该|必须|务必|应|须)?在(.{2,}?)(之前|之后|以前|以后|前|后)(.*)$"#)
+        #"^(.{2,}?)(?:应当|应该|必须|务必|需要|应|须|需|要)?在(.{2,}?)(之前|之后|以前|以后|前|后)(.*)$"#)
     private static let englishOrder = try! NSRegularExpression(pattern: #"^(.+?)\s+(before|after|prior to|following)\s+(.+)$"#)
+    private static let leadingEnglishOrder = try! NSRegularExpression(pattern: #"^(before|after|prior to|following)\s+(.+?),\s*(.+)$"#)
+    private static let leadingOrderConnector = try! NSRegularExpression(pattern:
+        #"^(?:before|after|prior to|following)\b|(?:之前|之后|以前|以后|前|后)$"#)
+    private static let followingOrderConnector = try! NSRegularExpression(pattern: #"^(?:再|随后|然后|后再|then\b)"#)
     private static let orderWrapper = try! NSRegularExpression(pattern:
-        #"(?:应当|应该|必须|务必|须)$|\b(?:must|should|shall|be|is|are|completed|complete|finish)\b"#)
+        #"(?:应当|应该|必须|务必|需要|应|须)$|\b(?:must|should|shall|be|is|are|completed|complete|finish)\b"#)
+    private static let leadingOrderAction = try! NSRegularExpression(pattern:
+        #"^(归档|登记|签收|提交|核对|检查|确认|发出|发送|打印|盖章|验收)([\p{Han}]{2,})$"#)
+    private static let orderLeadIn = try! NSRegularExpression(pattern:
+        #"^(?:(?:才|先|随后|接着|然后|再)?(?:完成|进行)|才|先|随后|接着|然后|再)(?=\p{Han}{2,})"#)
     private static let boundary = CharacterSet(charactersIn: "，,。；;！？!?\n")
     private static let groupingComma = try! NSRegularExpression(pattern: #"(?<=\d),(?=\d{3}(?:\D|$))"#)
     private static let sentenceBreak = CharacterSet(charactersIn: "。；;！？!?\n")
@@ -81,27 +89,43 @@ struct LocalMemoryRelations {
         let text = text.contains(",") ? LocalMemorySignals.replacing(Self.groupingComma, in: text, with: "") : text
         // The short record limit usually makes this a single clause. Skip the
         // relationship patterns when the record has no possible marker.
-        if text.rangeOfCharacter(from: .decimalDigits) != nil || text.contains("day") || text.contains("tomorrow")
+        let hasBindings = text.rangeOfCharacter(from: .decimalDigits) != nil || text.contains("day") || text.contains("tomorrow")
             || text.contains("负责") || text.contains("承担") || text.contains("经办")
             || ["周", "星期", "礼拜", "天", "甲", "乙", "丙", "丁", "准", "批", "授权", "许可", "允许", "可以",
                 "必须", "仅限", "不得", "禁止", "不", "暂时", "已经", "启用", "停用", "开启", "禁用",
                 "enable", "disable", "may", "must", "authorized", "approved", "permitted", "allowed"]
-                .contains(where: text.contains) {
-            for sentence in text.components(separatedBy: Self.sentenceBreak) {
-                let clauses = sentence.components(separatedBy: Self.boundary)
-                for (index, clause) in clauses.enumerated() {
-                    let next = index + 1 < clauses.count ? clauses[index + 1] : ""
-                    let previous = index > 0 ? clauses[index - 1] : ""
-                    addBindings(clause.trimmingCharacters(in: .whitespacesAndNewlines), previous: previous, next: next)
+                .contains(where: text.contains)
+        let hasOrder = ["先", "前", "后", "before", "after", "prior to", "following"].contains(where: text.contains)
+        guard hasBindings || hasOrder else { return }
+        for sentence in text.components(separatedBy: Self.sentenceBreak) {
+            let pieces: [String]
+            if let condition = LocalMemorySignals.leadingCondition(in: sentence) {
+                pieces = [String(sentence[..<condition.bodyStart]), String(sentence[condition.bodyStart...])]
+            } else {
+                pieces = [sentence]
+            }
+            let clauses = pieces.flatMap { $0.components(separatedBy: Self.boundary) }.map {
+                LocalMemorySignals.withoutProjectQualifiers($0).trimmingCharacters(in: .whitespaces)
+            }.filter { !$0.isEmpty }
+            for (index, clause) in clauses.enumerated() {
+                let next = index + 1 < clauses.count ? clauses[index + 1] : ""
+                let previous = index > 0 ? clauses[index - 1] : ""
+                if hasBindings { addBindings(clause, previous: previous, next: next) }
+                if hasOrder {
+                    if let relation = Self.readOrder(clause) {
+                        order.append(relation)
+                    } else if !next.isEmpty, Self.joinsOrder(clause, next), let relation = Self.readOrder(clause + "," + next) {
+                        order.append(relation)
+                    }
                 }
             }
         }
-        if ["先", "前", "后", "before", "after", "prior to", "following"].contains(where: text.contains) {
-            for sentence in text.components(separatedBy: Self.sentenceBreak) {
-                let action = LocalMemorySignals.withoutProjectQualifiers(sentence).trimmingCharacters(in: .whitespaces)
-                if let relation = Self.readOrder(action) { order.append(relation) }
-            }
-        }
+    }
+
+    private static func joinsOrder(_ first: String, _ second: String) -> Bool {
+        // A comma joins two steps only when the wording connects them.
+        return !LocalMemorySignals.matches(leadingOrderConnector, in: first).isEmpty ||
+            (first.contains("先") && !LocalMemorySignals.matches(followingOrderConnector, in: second).isEmpty)
     }
 
     static func focusText(_ text: String) -> String {
@@ -270,6 +294,15 @@ struct LocalMemoryRelations {
                 return before ? Order(first: first, second: second, explicit: false) : Order(first: second, second: first, explicit: false)
             }
         }
+        if let match = LocalMemorySignals.matches(leadingEnglishOrder, in: text).first,
+           let direction = Range(match.range(at: 1), in: text), let anchor = Range(match.range(at: 2), in: text),
+           let main = Range(match.range(at: 3), in: text) {
+            let event = context(text[anchor]), action = context(text[main])
+            if !event.isEmpty && !action.isEmpty {
+                let before = ["before", "prior to"].contains(String(text[direction]))
+                return before ? Order(first: action, second: event, explicit: false) : Order(first: event, second: action, explicit: false)
+            }
+        }
         for (regex, flip) in [(inverse, true), (forward, false)] {
             guard let match = LocalMemorySignals.matches(regex, in: text).first,
                   let a = Range(match.range(at: 1), in: text), let b = Range(match.range(at: 2), in: text) else { continue }
@@ -291,6 +324,15 @@ struct LocalMemoryRelations {
     private static func sameScope(_ first: String, _ second: String) -> Bool {
         if first == second { return true }
         return min(first.count, second.count) >= 2 && (first.contains(second) || second.contains(first))
+    }
+
+    private static func sameOrderStep(_ first: String, _ second: String) -> Bool {
+        if sameScope(first, second) { return true }
+        func normalized(_ step: String) -> String {
+            let action = LocalMemorySignals.replacing(orderLeadIn, in: step, with: "")
+            return LocalMemorySignals.replacing(leadingOrderAction, in: action, with: "$2$1")
+        }
+        return sameScope(normalized(first), normalized(second))
     }
 
     private static func sameBindingScope(_ first: Binding, _ second: Binding) -> Bool {
@@ -321,7 +363,7 @@ struct LocalMemoryRelations {
         }
         func preservesExplicitOrder(_ source: [Order], in target: [Order]) -> Bool {
             source.filter(\.explicit).allSatisfy { step in
-                target.contains { Self.sameScope(step.first, $0.first) && Self.sameScope(step.second, $0.second) }
+                target.contains { Self.sameOrderStep(step.first, $0.first) && Self.sameOrderStep(step.second, $0.second) }
             }
         }
         return preservesExplicitOrder(order, in: other.order) && preservesExplicitOrder(other.order, in: order)
@@ -384,8 +426,8 @@ struct LocalMemoryRelations {
     private func reversesOrder(_ other: Self) -> Bool {
         order.contains { step in
             other.order.contains { candidate in
-                Self.sameScope(step.first, candidate.second) && Self.sameScope(step.second, candidate.first)
-                && !(Self.sameScope(step.first, candidate.first) && Self.sameScope(step.second, candidate.second))
+                Self.sameOrderStep(step.first, candidate.second) && Self.sameOrderStep(step.second, candidate.first)
+                && !(Self.sameOrderStep(step.first, candidate.first) && Self.sameOrderStep(step.second, candidate.second))
             }
         }
     }

@@ -186,6 +186,12 @@ final class SharedMemoryFixture {
         if await automation.recall.supportedLanguages().contains("zh-Hans") {
             try await send("在杉汀项目写进度报告，开头说发货隐患。", expected: [report])
         }
+        let latest = try await store.snapshot()
+        let cleared = try await store.commit(.clear, expected: latest.revision)
+        let order = "跟进配送风险时，审签单归档在付款之前完成。"
+        _ = try await store.commit(.add(order, scope: .situational, context: context), expected: cleared.revision)
+        try await send("为杉汀项目追踪发货隐患，审签单应在付款之前归档。", expected: [order])
+        try await send("为杉汀项目追踪发货隐患，审签单应在付款之后归档。", expected: [])
         print("PASS sent scene memory requires the correct project and concrete task topic")
     }
 
