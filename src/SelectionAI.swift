@@ -429,12 +429,16 @@ final class SelectionAIRequest {
 
     func historyForFollowUp(for instruction: String = "") -> [ChatMessageRecord] {
         let configuration = try? AIRequestConfiguration.current()
-        guard let answeredPrompt, !resultMayContainMemory,
+        guard !resultMayContainMemory,
               complete != nil || answeredConfiguration == configuration else { return [] }
+        return replayable(followUpHistory, for: configuration, intent: instruction)
+    }
+
+    private var followUpHistory: [ChatMessageRecord] {
+        guard let answeredPrompt else { return [] }
         let turn = [ChatMessageRecord(role: "user", content: answeredPrompt.user, automaticApproval: answeredAutomaticApproval),
                     ChatMessageRecord(role: "assistant", content: resultText, automaticApproval: answeredAutomaticApproval)]
-        return replayable(Array((answeredPrompt.history + turn).suffix(ChatEngine.historyMessageLimit)),
-                          for: configuration, intent: instruction)
+        return Array((answeredPrompt.history + turn).suffix(ChatEngine.historyMessageLimit))
     }
 
     var priorDraftRequiresReview: Bool {
@@ -446,15 +450,14 @@ final class SelectionAIRequest {
 
     func priorDraftRequiresReview(for instruction: String) -> Bool {
         guard !LocalMemoryAutomation.blocksMemorySelection(instruction) else { return false }
-        return priorDraftRequiresReview || (answeredAutomaticApproval != nil && !LocalMemoryAutomation.allowsDerivedHistory(instruction) &&
-            LocalMemoryAutomation.refersToEarlierDraft(instruction))
+        return priorDraftRequiresReview || (answeredAutomaticApproval != nil &&
+            LocalMemoryAutomation.refersToEarlierDraft(instruction) &&
+            !LocalMemoryAutomation.allowsDerivedHistory(instruction, in: followUpHistory))
     }
 
     private func replayable(_ history: [ChatMessageRecord], for configuration: AIRequestConfiguration?, intent: String) -> [ChatMessageRecord] {
-        guard !LocalMemoryAutomation.onlyCurrentMaterials(intent) else { return [] }
         let approval = configuration.flatMap(LocalMemoryAutomation.shared.approval)
-        let derived = LocalMemoryAutomation.allowsDerivedHistory(intent)
-        return history.filter { $0.canReplay(under: approval) && (derived || $0.automaticApproval == nil) }
+        return LocalMemoryAutomation.replayableHistory(history, approval: approval, intent: intent)
     }
 
     func run(instruction: String, followUp: Bool = false, memory: CopilotMemoryPermit? = nil,
@@ -462,10 +465,9 @@ final class SelectionAIRequest {
              isCurrent: @escaping () -> Bool = { true }, automaticSourceIsCurrent: @escaping () -> Bool = { true },
              reference: @escaping () throws -> ExplainReference = { .init() }) {
         let intent = recallIntent ?? instruction
-        let permitsDerivedHistory = LocalMemoryAutomation.allowsDerivedHistory(intent)
         let history = followUp ? historyForFollowUp() : []
         let effective = followUp ? historyForFollowUp(for: intent) : []
-        let wrapsContext = !followUp || effective.isEmpty || !permitsDerivedHistory
+        let wrapsContext = !followUp || effective.isEmpty || history != effective || !LocalMemoryAutomation.allowsDerivedHistory(intent)
         let user = AIService.selectionUserMessage(instruction: instruction,
                                                   context: wrapsContext ? (selection?.text ?? "") : "")
         submit(Prompt(instruction: instruction, recallIntent: recallIntent, history: history, user: user, wrapsContext: wrapsContext),
@@ -1536,7 +1538,8 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
             let history = followUp ? request.historyForFollowUp(for: instruction) : []
             chooseMemory(instruction: instruction, reference: reference,
                          previousDraft: reviewDraft ? result : nil,
-                         history: history, includeSource: history.isEmpty || !LocalMemoryAutomation.allowsDerivedHistory(instruction)) {
+                         history: history, includeSource: !followUp || history.isEmpty || history != request.historyForFollowUp() ||
+                            !LocalMemoryAutomation.allowsDerivedHistory(instruction)) {
                 [weak self] permit, valid in
                 self?.send(action, instruction: instruction, followUp: followUp, memory: permit,
                            allowAutomaticMemory: allowAutomatic && permit != nil, authored: authored, isCurrent: valid)

@@ -173,12 +173,15 @@ final class SharedMemoryFixture {
         let first = try await store.commit(.add(conditional, scope: .situational, context: context), expected: state.revision)
         _ = try await store.commit(.add(report, scope: .situational, context: context), expected: first.revision)
 
-        func send(_ task: String, expected: [String]) async throws {
+        @discardableResult
+        func send(_ task: String, expected: [String]) async throws -> [[String: Any]] {
             let engine = ChatEngine()
             let index = requests().count
             engine.run(prompt: task)
             try await eventually("situational topic request") { !engine.busy && requests().count == index + 1 }
-            try Self.check(wireMemory(requests()[index]) == expected, "Incorrect situational material on wire: " + task)
+            let wire = requests()[index]
+            try Self.check(wireMemory(wire) == expected, "Incorrect situational material on wire: " + task)
+            return wire
         }
         try await send("在杉汀项目写发运通知，确保保留版式一致。", expected: [])
         try await send("杉汀项目的会议室在哪里？", expected: [])
@@ -190,8 +193,52 @@ final class SharedMemoryFixture {
         let cleared = try await store.commit(.clear, expected: latest.revision)
         let order = "跟进配送风险时，审签单归档在付款之前完成。"
         _ = try await store.commit(.add(order, scope: .situational, context: context), expected: cleared.revision)
-        try await send("为杉汀项目追踪发货隐患，审签单应在付款之前归档。", expected: [order])
-        try await send("为杉汀项目追踪发货隐患，审签单应在付款之后归档。", expected: [])
+        let compatible = "为杉汀项目追踪发货隐患，审签单应在付款之前归档。"
+        let reversed = "为杉汀项目追踪发货隐患，审签单应在付款之后归档。"
+        let switched = "切换到棠原项目继续起草邮件。"
+        try await send(compatible, expected: [order])
+        let restored = ChatEngine()
+        let draft = restored.output
+        let edit = draft + "\nSynthetic revision by the writer"
+        try Self.check(draft.contains(order) && restored.applyOutputEdit(edit, replacing: draft, generation: restored.operationGeneration),
+                       "The restarted engine lost the ordinary editable draft")
+        try Self.check(restored.outgoingHistory(for: "缩短这段").last?.content == edit &&
+                       !restored.outgoingHistory(for: reversed).contains { $0.automaticApproval != nil } &&
+                       !restored.outgoingHistory(for: switched).contains { $0.automaticApproval != nil } &&
+                       restored.previousDraftForReview(task: reversed) == nil &&
+                       restored.previousDraftForReview(task: reversed + "请附上上一稿。") == edit,
+                       "Reopened material preview confused a conflict, a switch, or an ordinary edited follow-up")
+        let afterSwitch = try await send(switched, expected: [])
+        try Self.check(!text(afterSwitch).contains(order), "Project switch replayed the outgoing project's rule")
+        let afterReverse = try await send(reversed, expected: [])
+        try Self.check(!text(afterReverse).contains(order) && ChatSessionStore.load()?.history.contains { $0.content == edit } == true,
+                       "A reopened thread sent the conflicting prior draft or lost the local edit")
+
+        let request = SelectionAIRequest()
+        let panel = SelectionAIPanel(request: request, defaults: defaults)
+        panel.presentOffscreen = { $0.contentView?.layoutSubtreeIfNeeded() }
+        defer { panel.hide() }
+        showService(panel, text: "杉汀项目配送风险材料")
+        panel.customInstruction = compatible
+        panel.runCustom()
+        await request.task?.value
+        try Self.check(panel.result.contains(order) && panel.performToolKey("f"), "Services F lacked its automatic draft")
+        panel.customInstruction = reversed + "请附上上一稿。"
+        panel.runCustom()
+        let preview = try await waitForPicker()
+        let beforeReview = requests().count
+        try Self.check(preview.materials.previousDraft?.contains(order) == true &&
+                       !preview.materials.details.contains { $0.1.contains(order) },
+                       "Services F failed to restrict the conflicting draft to explicit review")
+        preview.cancel()
+        try Self.check(requests().count == beforeReview, "Cancellation sent a conflicting draft")
+        panel.runCustom()
+        let retry = try await waitForPicker()
+        retry.withoutMemory()
+        await request.task?.value
+        try Self.check(requests().count == beforeReview + 1 && !text(requests()[beforeReview]).contains(order) &&
+                       panel.displayEarlierTurns.contains { $0.answer.contains(order) },
+                       "Services F replayed the conflicting draft or discarded it from the visible conversation")
         print("PASS sent scene memory requires the correct project and concrete task topic")
     }
 

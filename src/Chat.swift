@@ -705,19 +705,20 @@ final class ChatEngine: ObservableObject {
         guard let outputAutomaticApproval, !output.isEmpty, notesCommandContextCount == nil,
               LocalMemoryAutomation.refersToEarlierDraft(task) else { return nil }
         let approval = (try? AIRequestConfiguration.current()).flatMap(LocalMemoryAutomation.shared.approval)
-        guard approval != outputAutomaticApproval || !LocalMemoryAutomation.allowsDerivedHistory(task) else { return nil }
+        var draftHistory = history.suffix(Self.historyMessageLimit).compactMap(ChatMessageRecord.init)
+        if draftHistory.last?.content != output {
+            draftHistory.append(.init(role: "assistant", content: output, automaticApproval: outputAutomaticApproval))
+        }
+        guard approval != outputAutomaticApproval || !LocalMemoryAutomation.allowsDerivedHistory(task, in: draftHistory) else { return nil }
         return output
     }
 
     private func historyForRequest(_ configuration: AIRequestConfiguration, intent: String = "") -> [ChatMessageRecord] {
         guard continuous, notesCommandContextCount != nil || !outputMayContainMemory,
               sessionProfileIdentity == nil || sessionProfileIdentity == configuration.profileIdentity else { return [] }
-        guard !LocalMemoryAutomation.onlyCurrentMaterials(intent) else { return [] }
         let approval = LocalMemoryAutomation.shared.approval(for: configuration)
-        let derived = LocalMemoryAutomation.allowsDerivedHistory(intent)
-        return history.suffix(Self.historyMessageLimit).compactMap(ChatMessageRecord.init).filter {
-            $0.canReplay(under: approval) && (derived || $0.automaticApproval == nil)
-        }
+        return LocalMemoryAutomation.replayableHistory(
+            history.suffix(Self.historyMessageLimit).compactMap(ChatMessageRecord.init), approval: approval, intent: intent)
     }
 
     static func historyDisplayContent(_ message: [String: Any]) -> String {

@@ -177,6 +177,32 @@ final class LocalMemoryAutomation: ObservableObject {
         return !blocksMemorySelection(intent) && !LocalMemorySignals.hasSubstantiveRestriction(LocalMemoryRecord.searchText(current).lowercased())
     }
 
+    static func allowsDerivedHistory(_ intent: String, in history: [ChatMessageRecord]) -> Bool {
+        guard allowsDerivedHistory(intent) else { return false }
+        let derived = history.filter { $0.automaticApproval != nil }
+        guard !intent.isEmpty, !derived.isEmpty else { return true }
+        let projectSwitch = #"(?:(?:换到|切换到|切到|改为|转到|切换为|另一个|另一个新)\s*[^，。；,;\n]{0,28}项目)|\b(?:switch|move|change)\s+(?:to|over to)\s+[^,;.\n]{1,40}\bproject\b"#
+        if intent.range(of: projectSwitch, options: [.regularExpression, .caseInsensitive]) != nil { return false }
+        let constraints = LocalMemoryMatching.HistoryConstraints(intent)
+        return !derived.contains { record in
+            if record.role == "user", let boundary = record.content.range(of: "\n【任务】\n", options: .backwards) {
+                let task = String(record.content[boundary.upperBound...])
+                let source = String(record.content[..<boundary.lowerBound])
+                return constraints.conflicts(with: task, scopeFrom: source)
+            }
+            return constraints.conflicts(with: record.content, scopeFrom: record.role == "user" ? "" : nil)
+        }
+    }
+
+    static func replayableHistory(_ history: [ChatMessageRecord], approval: UUID?, intent: String) -> [ChatMessageRecord] {
+        guard !onlyCurrentMaterials(intent) else { return [] }
+        let authorized = history.filter { $0.canReplay(under: approval) }
+        // Any later derived reply can repeat a rule from an earlier automatic
+        // turn. Leave the visible transcript intact and fence replay together.
+        if allowsDerivedHistory(intent, in: authorized) { return authorized }
+        return authorized.filter { $0.automaticApproval == nil }
+    }
+
     func beginLearning(_ submitted: String?, owner: UUID, store: LocalMemoryStore? = nil) async -> LearningTicket? {
         guard learningEnabled, !locked, extraction == nil, let extractor,
               let submitted, Self.allowsMemory(submitted), let statement = LocalMemoryExtraction.statement(submitted) else { return nil }

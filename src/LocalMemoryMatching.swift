@@ -306,6 +306,26 @@ enum LocalMemoryMatching {
         Set(Profile(text).terms.filter { $0.text.count >= ($0.han ? 3 : 4) }.map(\.text))
     }
 
+    struct HistoryConstraints {
+        private let profile: Profile
+        private let relations: LocalMemoryRelations
+
+        init(_ task: String) {
+            let profile = Profile(task)
+            self.profile = profile
+            relations = LocalMemoryRelations(profile.folded)
+        }
+
+        func conflicts(with earlier: String, scopeFrom source: String? = nil) -> Bool {
+            let prior = Profile(earlier)
+            if let source {
+                let scope = prior.signals.projects.isEmpty && prior.signals.identifiers.isEmpty ? Profile(source) : prior
+                if profile.signals.changesProject(from: scope.signals) { return true }
+            }
+            return relations.conflicts(with: LocalMemoryRelations(prior.folded))
+        }
+    }
+
     static func withoutProjectMentions(_ input: String) -> String {
         guard input.contains("项目") || input.range(of: "project", options: .caseInsensitive) != nil else { return input }
         let content = LocalMemorySignals.withoutProjectMentions(input, isGenericWord: genericWords.contains)
