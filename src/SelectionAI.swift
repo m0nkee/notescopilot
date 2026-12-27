@@ -445,7 +445,7 @@ final class SelectionAIRequest {
     }
 
     func priorDraftRequiresReview(for instruction: String) -> Bool {
-        guard !LocalMemoryAutomation.onlyCurrentMaterials(instruction) else { return false }
+        guard !LocalMemoryAutomation.blocksMemorySelection(instruction) else { return false }
         return priorDraftRequiresReview || (answeredAutomaticApproval != nil && !LocalMemoryAutomation.allowsDerivedHistory(instruction) &&
             LocalMemoryAutomation.refersToEarlierDraft(instruction))
     }
@@ -461,10 +461,11 @@ final class SelectionAIRequest {
              allowAutomaticMemory: Bool = true, authored: Bool = false, recallIntent: String? = nil,
              isCurrent: @escaping () -> Bool = { true }, automaticSourceIsCurrent: @escaping () -> Bool = { true },
              reference: @escaping () throws -> ExplainReference = { .init() }) {
-        var history: [ChatMessageRecord] = []
-        let permitsDerivedHistory = LocalMemoryAutomation.allowsDerivedHistory(recallIntent ?? instruction)
-        if followUp { history = historyForFollowUp(for: recallIntent ?? instruction) }
-        let wrapsContext = !followUp || history.isEmpty || !permitsDerivedHistory
+        let intent = recallIntent ?? instruction
+        let permitsDerivedHistory = LocalMemoryAutomation.allowsDerivedHistory(intent)
+        let history = followUp ? historyForFollowUp() : []
+        let effective = followUp ? historyForFollowUp(for: intent) : []
+        let wrapsContext = !followUp || effective.isEmpty || !permitsDerivedHistory
         let user = AIService.selectionUserMessage(instruction: instruction,
                                                   context: wrapsContext ? (selection?.text ?? "") : "")
         submit(Prompt(instruction: instruction, recallIntent: recallIntent, history: history, user: user, wrapsContext: wrapsContext),
@@ -497,7 +498,7 @@ final class SelectionAIRequest {
         guard let selection else { return }
         let recallIntent = prompt.recallIntent ?? prompt.instruction
         let onlyCurrent = LocalMemoryAutomation.onlyCurrentMaterials(recallIntent)
-        let memory = onlyCurrent ? nil : memory
+        let memory = LocalMemoryAutomation.blocksMemorySelection(recallIntent) ? nil : memory
         lastRunWasPrivate = memory != nil
         memoryUsage = nil
         submittedPrompt = prompt
@@ -1479,6 +1480,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         let mode = isComposingFollowUp
         let options = explainOptions
         let currentOnly = LocalMemoryAutomation.onlyCurrentMaterials(instruction)
+        let memoryExcluded = LocalMemoryAutomation.blocksMemorySelection(instruction)
         let valid: () -> Bool = { [weak self] in
             guard let self else { return false }
             return self.sessionID == session && self.resultVersion == version && self.memorySourceIsCurrent()
@@ -1492,7 +1494,8 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         reviewingCopilotMemory = true
         copilotMemory.show(.init(task: instruction, source: includeSource ? original : "", details: details,
                                  configuration: configuration, snippetToSave: original,
-                                 previousDraft: previousDraft, currentOnly: currentOnly), parent: panel,
+                                 previousDraft: previousDraft, currentOnly: currentOnly,
+                                 memoryExcluded: memoryExcluded), parent: panel,
                            preserveExternalFocus: isInputSession || instructionSource != nil) { [weak self] decision in
             guard let self else { return }
             self.reviewingCopilotMemory = false
@@ -1784,12 +1787,13 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         }
         let previous = request.regenerationDraft
         let currentOnly = LocalMemoryAutomation.onlyCurrentMaterials(request.regenerationInstruction ?? "")
-        let shouldReview = reviewMemoryOnNextAction || (!currentOnly && (request.lastRunWasPrivate || request.resultMayContainMemory))
+        let memoryExcluded = LocalMemoryAutomation.blocksMemorySelection(request.regenerationInstruction ?? "")
+        let shouldReview = reviewMemoryOnNextAction || (!memoryExcluded && (request.lastRunWasPrivate || request.resultMayContainMemory))
         reviewMemoryOnNextAction = false
         skipAutomaticMemory = false
         if shouldReview {
             chooseMemory(instruction: request.regenerationInstruction ?? generation.action.instruction.prompt(for: original),
-                         reference: currentOnly ? .init() : reference, previousDraft: currentOnly ? nil : previous,
+                         reference: currentOnly ? .init() : reference, previousDraft: memoryExcluded ? nil : previous,
                          history: request.regenerationHistory) {
                 [weak self] permit, valid in
                 self?.sendRegeneration(generation, memory: permit, isCurrent: valid)

@@ -150,7 +150,7 @@ struct LocalDraftWorkspaceView: View {
                     }
                 }
             }
-            DisclosureGroup(L10n.format("Materials · %lld of 2 snippets", Int64(session.pickedRecords.count)),
+            DisclosureGroup(L10n.format("Materials · %lld of 2 snippets", Int64(session.requestedRecords.count)),
                             isExpanded: $details) {
                 materialDetails(session.materials, target: (session.frozenPlan?.target ?? session.target))
             }
@@ -275,7 +275,7 @@ struct LocalDraftWorkspaceView: View {
                     recordLabel(record, reason: reason)
                 }
                 .toggleStyle(.checkbox)
-                .disabled(session.checked.count == 2 && !session.checked.contains(record.id))
+                .disabled(session.memoryExcluded || (session.checked.count == 2 && !session.checked.contains(record.id)))
             }
             Menu {
                 Button(L10n.text("Copy Snippet")) {
@@ -300,7 +300,8 @@ struct LocalDraftWorkspaceView: View {
         VStack(alignment: .leading, spacing: 2) {
             Text(verbatim: record.text).frame(maxWidth: .infinity, alignment: .leading)
             let origin = L10n.text(record.wasLearned ? "Learned from My Request" : "Saved Manually")
-            Text([record.scope.title, record.context?.project, origin, reason].compactMap { $0 }.joined(separator: " · "))
+            let revision = record.wasManuallyRevised ? L10n.text("Edited Manually") : nil
+            Text([record.scope.title, record.context?.project, origin, revision, reason].compactMap { $0 }.joined(separator: " · "))
                 .font(.caption2).foregroundStyle(.secondary)
             if record.wasLearned && record.scope != .privateOnly && !LocalMemoryExtraction.permitsRecall(record) {
                 Text(L10n.text("Available by manual selection only.")).font(.caption2).foregroundStyle(.secondary)

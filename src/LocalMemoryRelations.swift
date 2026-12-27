@@ -98,7 +98,8 @@ struct LocalMemoryRelations {
         }
         if ["先", "前", "后", "before", "after", "prior to", "following"].contains(where: text.contains) {
             for sentence in text.components(separatedBy: Self.sentenceBreak) {
-                if let relation = Self.readOrder(sentence) { order.append(relation) }
+                let action = LocalMemorySignals.withoutProjectQualifiers(sentence).trimmingCharacters(in: .whitespaces)
+                if let relation = Self.readOrder(action) { order.append(relation) }
             }
         }
     }
@@ -255,7 +256,7 @@ struct LocalMemoryRelations {
             let event = context(text[anchor])
             if !action.isEmpty && !event.isEmpty {
                 let before = text[direction].hasSuffix("前")
-                return before ? Order(first: action, second: event, explicit: true) : Order(first: event, second: action, explicit: true)
+                return before ? Order(first: action, second: event, explicit: false) : Order(first: event, second: action, explicit: false)
             }
         }
         if let match = LocalMemorySignals.matches(englishOrder, in: text).first,
@@ -266,7 +267,7 @@ struct LocalMemoryRelations {
             let first = context(action[...]), second = context(event[...])
             if !first.isEmpty && !second.isEmpty {
                 let before = ["before", "prior to"].contains(String(text[direction]))
-                return before ? Order(first: first, second: second, explicit: true) : Order(first: second, second: first, explicit: true)
+                return before ? Order(first: first, second: second, explicit: false) : Order(first: second, second: first, explicit: false)
             }
         }
         for (regex, flip) in [(inverse, true), (forward, false)] {

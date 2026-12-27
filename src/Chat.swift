@@ -700,7 +700,7 @@ final class ChatEngine: ObservableObject {
     }
 
     func previousDraftForReview(task: String) -> String? {
-        guard !LocalMemoryAutomation.onlyCurrentMaterials(task) else { return nil }
+        guard !LocalMemoryAutomation.blocksMemorySelection(task) else { return nil }
         if let previousMemoryDraft { return previousMemoryDraft }
         guard let outputAutomaticApproval, !output.isEmpty, notesCommandContextCount == nil,
               LocalMemoryAutomation.refersToEarlierDraft(task) else { return nil }
@@ -1041,7 +1041,7 @@ final class ChatEngine: ObservableObject {
             lastError = CopilotMemoryError.changed.localizedDescription
             return
         }
-        let prefix = continuing && !LocalMemoryAutomation.onlyCurrentMaterials(previous.prompt) ? output : ""
+        let prefix = continuing && !LocalMemoryAutomation.blocksMemorySelection(previous.prompt) ? output : ""
         if previous.isolatedNotesCommand {
             start(prompt: previous.prompt, writebackTarget: previous.target,
                   resultTarget: previous.resultTarget, continuationPrefix: prefix,
@@ -1109,8 +1109,7 @@ final class ChatEngine: ObservableObject {
         let prompt = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return }
         let memoryIntent = recallIntent ?? prompt
-        let onlyCurrent = LocalMemoryAutomation.onlyCurrentMaterials(memoryIntent)
-        let memory = onlyCurrent ? nil : memory
+        let memory = LocalMemoryAutomation.blocksMemorySelection(memoryIntent) ? nil : memory
         guard isSourceCurrent?() != false else {
             lastError = L10n.text("The original note changed. Return to it or run the command again.")
             return

@@ -995,6 +995,7 @@
 "Use 2–30 letters or numbers for the project name. Spaces, dots, hyphens and underscores are allowed." = "项目名称须为 2–30 个字符，可用文字、数字、空格、点、连字符和下划线。";
 "Learned from My Request" = "从我提交的请求学习";
 "Saved Manually" = "手动保存";
+"Edited Manually" = "手动修订";
 "Available by manual selection only." = "仅可手选使用。";
 "Private snippets require confirmation every time." = "每次使用私密短句都需手选确认。";
 "This category can be used automatically at an approved destination." = "获准的目的地可自动引用此类记忆。";
@@ -1025,7 +1026,8 @@
 "Memory used automatically · %@" = "自动引用记忆 · %@";
 "Approved global or relevant memory can be included automatically." = "可自动引用已授权的全局偏好或相关记忆。";
 "This task uses only the current materials. The previous conversation and memory will be skipped." = "这次只发送当前材料，省略先前的对话和记忆。";
-"This sends the current request materials to a service outside this Mac." = "这会把当前请求材料发送给 Mac 之外的服务。";
+"This task asks to skip saved memory. Only the ordinary conversation shown here can be included." = "这次不附已存记忆。先前对话只会附上此处显示的普通问答。";
+"This sends the displayed request materials to a service outside this Mac." = "这会把显示的请求材料发送给 Mac 之外的服务。";
 "No eligible writing preference found." = "未发现适合保存的写作偏好。";
 "Saved a preference from your submitted request." = "已从你提交的请求保存一条偏好。";
 "Memory changed or already has this preference." = "记忆已变更，或已有这条偏好。";

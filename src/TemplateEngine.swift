@@ -449,7 +449,7 @@ enum TemplateRunner {
                         if let permit = memory, let configuration {
                             complete = { instruction, context in
                                 let destination = try configuration.get()
-                                if LocalMemoryAutomation.onlyCurrentMaterials(instruction) {
+                                if LocalMemoryAutomation.blocksMemorySelection(instruction) {
                                     guard valid(), validateDraft(), (try? AIRequestConfiguration.current()) == destination else {
                                         throw CopilotMemoryError.changed
                                     }

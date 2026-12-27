@@ -63,12 +63,15 @@ struct LocalMemoryRecord: Codable, Equatable, Identifiable, Sendable {
     // Optional keys keep v2.22 rows readable without touching their ciphertext.
     private let classification: LocalMemoryScope?
     private let learned: Bool?
+    private let manuallyRevised: Bool?
     let context: LocalMemoryContext?
     var scope: LocalMemoryScope { classification ?? .privateOnly }
     var wasLearned: Bool { learned == true }
+    var wasManuallyRevised: Bool { manuallyRevised == true }
 
     init(id: UUID = UUID(), text: String, updatedAt: Date = .now, revision: UUID = UUID(),
-         scope: LocalMemoryScope = .privateOnly, learned: Bool = false, context: LocalMemoryContext? = nil) {
+         scope: LocalMemoryScope = .privateOnly, learned: Bool = false, context: LocalMemoryContext? = nil,
+         manuallyRevised: Bool = false) {
         self.id = id
         self.text = text
         self.updatedAt = updatedAt
@@ -76,6 +79,7 @@ struct LocalMemoryRecord: Codable, Equatable, Identifiable, Sendable {
         classification = scope == .privateOnly ? nil : scope
         self.learned = learned ? true : nil
         self.context = context
+        self.manuallyRevised = manuallyRevised ? true : nil
     }
 
     struct Identity: Hashable {
@@ -307,7 +311,8 @@ actor LocalMemoryStore {
             guard items.count < 100 else { throw LocalMemoryError.full }
             let normalized = try LocalMemoryRecord.normalized(text)
             guard !items.contains(where: {
-                $0.text == normalized || (!$0.wasLearned && Self.learningIdentity($0.text) == Self.learningIdentity(normalized))
+                $0.text == normalized || ((!$0.wasLearned || $0.wasManuallyRevised) &&
+                    Self.learningIdentity($0.text) == Self.learningIdentity(normalized))
             }) else {
                 throw LocalMemoryError.duplicate
             }
@@ -319,7 +324,8 @@ actor LocalMemoryStore {
             let current = items[index]
             let category = scope ?? current.scope
             let contextual = category == .situational ? (scope == nil ? current.context : context) : nil
-            let record = LocalMemoryRecord(id: id, text: normalized, scope: category, learned: current.wasLearned, context: contextual)
+            let record = LocalMemoryRecord(id: id, text: normalized, scope: category, learned: current.wasLearned,
+                                           context: contextual, manuallyRevised: current.wasLearned)
             if record.identity == current.identity { return .tidy([]) }
             guard !items.contains(where: { $0.id != id && $0.identity == record.identity }) else { throw LocalMemoryError.duplicate }
             return .edit(index, record)
@@ -333,7 +339,7 @@ actor LocalMemoryStore {
             var seen: Set<LocalMemoryRecord.Identity> = []
             let remove = items.indices.reversed().filter { index in
                 let item = items[index]
-                guard item.wasLearned, LocalMemoryExtraction.permitsRecall(item) else { return false }
+                guard item.wasLearned, !item.wasManuallyRevised, LocalMemoryExtraction.permitsRecall(item) else { return false }
                 return !seen.insert(Self.learningKey(item)).inserted
             }
             return .tidy(Array(remove.reversed()))
@@ -348,7 +354,11 @@ actor LocalMemoryStore {
         // Coalesce presentation-only duplicates without rewriting any item or
         // normalizing case, digits, negation, subjects, or internal punctuation.
         let prose = text.last.map { ".。".contains($0) } == true ? String(text.dropLast()) : text
-        return prose.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        let spacing = prose.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        let english = spacing.replacingOccurrences(of: #"^I (?:usually|generally) prefer\b"#,
+                                                   with: "I usually prefer", options: .regularExpression)
+        return english.replacingOccurrences(of: #"^我(?:通常|一般|平时|平常)(?=偏好|习惯)"#,
+                                             with: "我通常", options: .regularExpression)
     }
 
     private func importSnapshot(_ snapshot: LocalMemorySnapshot, database: LocalMemoryDatabase,

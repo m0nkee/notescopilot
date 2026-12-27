@@ -15,6 +15,9 @@ final class CopilotMemoryPanel: NSObject, NSWindowDelegate {
         var snippetToSave: String? = nil
         var previousDraft: String? = nil
         var currentOnly = false
+        var memoryExcluded = false
+
+        var allowsSnippets: Bool { !currentOnly && !memoryExcluded }
     }
 
     private struct Content: View {
@@ -46,6 +49,7 @@ final class CopilotMemoryPanel: NSObject, NSWindowDelegate {
                         }.frame(maxHeight: 140)
                     }
                     Text(L10n.text(materials.currentOnly ? "This task uses only the current materials. The previous conversation and memory will be skipped." :
+                                   materials.memoryExcluded ? "This task asks to skip saved memory. Only the ordinary conversation shown here can be included." :
                                    materials.configuration == nil ? "Choose up to two snippets to insert as text." :
                                    "Choose up to two snippets for this request. The reply stays out of saved history and future requests."))
                         .font(.caption).foregroundStyle(.secondary)
@@ -60,7 +64,7 @@ final class CopilotMemoryPanel: NSObject, NSWindowDelegate {
                         }.frame(height: 75)
                     }
                 }
-                if !materials.currentOnly {
+                if materials.allowsSnippets {
                     LocalDraftWorkspaceView(session: session, close: { finish(.cancelled) }, canOpenModelSettings: false,
                                             snippetToSave: materials.snippetToSave)
                 }
@@ -100,7 +104,7 @@ final class CopilotMemoryPanel: NSObject, NSWindowDelegate {
         }
 
         @ViewBuilder private var sendButton: some View {
-            if !manage && !materials.currentOnly {
+            if !manage && materials.allowsSnippets {
                 Button(L10n.text(materials.configuration == nil ? "Insert with Memory" :
                                      (session.pickedRecords.isEmpty ? "Send with Previous Draft" : "Send with Memory"))) {
                     confirm(includePrevious)
@@ -144,7 +148,7 @@ final class CopilotMemoryPanel: NSObject, NSWindowDelegate {
                     Text(L10n.text("The address is on this Mac. The service may forward the request."))
                         .font(.caption.bold()).foregroundStyle(.orange)
                 } else {
-                    Label(L10n.text(materials.currentOnly ? "This sends the current request materials to a service outside this Mac." :
+                    Label(L10n.text(!materials.allowsSnippets ? "This sends the displayed request materials to a service outside this Mac." :
                                     "This sends the selected snippets and request materials to a service outside this Mac."),
                           systemImage: "exclamationmark.triangle")
                         .font(.caption.bold()).foregroundStyle(.orange)
@@ -186,7 +190,7 @@ final class CopilotMemoryPanel: NSObject, NSWindowDelegate {
         #endif
         let session = LocalDraftSession(original: manage ? nil : materials.source, store: store,
                                         copilotIntent: manage ? nil : materials.task,
-                                        browseMemory: !materials.currentOnly,
+                                        browseMemory: materials.allowsSnippets,
                                         privacyLock: { [weak self] in self?.cancel() })
         self.session = session
         var style: NSWindow.StyleMask = [.titled, .closable, .resizable]
@@ -201,7 +205,7 @@ final class CopilotMemoryPanel: NSObject, NSWindowDelegate {
         panel.isReleasedWhenClosed = false
         panel.delegate = self
         let confirm: (Bool) -> Void = { [weak self, weak session] includePrevious in
-            guard !materials.currentOnly, let self, let session, self.session === session,
+            guard materials.allowsSnippets, let self, let session, self.session === session,
                   !session.memoryBusy, session.editor == nil, session.confirmation == nil,
                   !session.hiddenForPrivacy else { return }
             let records = session.pickedRecords

@@ -31,6 +31,10 @@ struct LocalMemorySignals {
         let clean = replacing(outputBoilerplate, in: intent, with: " ")
         return !matches(negativePattern, in: clean).isEmpty
     }
+
+    static func withoutProjectQualifiers(_ text: String) -> String {
+        replacing(projectPattern, in: text, with: " ")
+    }
     private static let reverseActionPattern = try! NSRegularExpression(pattern:
         #"关闭|禁用|停用|撤销|撤回|\b(?:disable|disabled|deactivate|deactivated|revoke|revoked)\b"#)
     private static let materialPattern = try! NSRegularExpression(pattern:
@@ -169,10 +173,10 @@ struct LocalMemorySignals {
         return resolved
     }
 
-    mutating func recognizeProjectLabels(_ labels: Set<String>, in text: String) {
-        for label in labels {
-            let pattern = #"(?<![a-z0-9])"# + NSRegularExpression.escapedPattern(for: label) + #"(?![a-z0-9])"#
-            if text.range(of: pattern, options: .regularExpression) != nil { projects.insert(label) }
+    mutating func recognizeProjectLabels(_ labels: [(String, NSRegularExpression)], in text: String) {
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        for (label, matcher) in labels where matcher.firstMatch(in: text, range: range) != nil {
+            projects.insert(label)
         }
     }
 
@@ -237,17 +241,45 @@ struct LocalMemorySignals {
     private static let comparableAmount = try! NSRegularExpression(pattern:
         #"(?:[$€£¥￥]|\b(?:usd|eur|cad|cny|rmb|gbp|jpy)\s*)\s*[0-9][0-9.,]*|[0-9][0-9.,]*\s*(?:美元|加元|人民币|元|欧元|英镑|日元|公斤|千克|克|分钟|小时|件|台|箱|托|%|\b(?:usd|eur|cad|cny|rmb|gbp|jpy|kg|mg|lbs?|hours?|units?)\b)"#)
     private static let namedParty = try! NSRegularExpression(pattern: #"[甲乙丙丁]方|\bparty\s+[a-d]\b"#)
+    private static let quotedLimit = try! NSRegularExpression(pattern:
+        #"报价上限|报价封顶|最高报价|报价最高|限价|\b(?:quote ceiling|quotation ceiling|maximum quote|quote cap)\b"#)
+    private static let settledAmount = try! NSRegularExpression(pattern:
+        #"已结算|实付|已付款|已支付|结算金额|实际付款|\b(?:amount paid|settled amount|actual payment|already paid)\b"#)
+    private static let perUnit = try! NSRegularExpression(pattern:
+        #"(?:/|每|\bper\b)\s*(箱|托盘|托|件|套|公斤|千克|pallets?|cartons?|box(?:es)?|units?|packs?|kilograms?|kg)"#)
 
-    static func explicitFactsConflict(_ current: String, _ saved: String) -> Bool {
-        func amounts(_ text: String) -> Set<String> {
-            Set(fragments(comparableAmount, in: LocalMemoryRelations.canonicalScalars(text)).map {
-                replacing(whitespace, in: $0, with: "")
+    struct ExplicitFacts {
+        let amounts: Set<String>
+        let parties: Set<String>
+        let units: Set<String>
+        let moneyRole: Int?
+
+        init(_ text: String) {
+            amounts = Set(LocalMemorySignals.fragments(comparableAmount, in: LocalMemoryRelations.canonicalScalars(text)).map {
+                LocalMemorySignals.replacing(whitespace, in: $0, with: "")
             })
+            parties = Set(LocalMemorySignals.fragments(namedParty, in: text))
+            units = Set(LocalMemorySignals.matches(perUnit, in: text).compactMap { match in
+                guard let range = Range(match.range(at: 1), in: text) else { return nil }
+                switch text[range] {
+                case "箱", "box", "boxes", "carton", "cartons": return "box"
+                case "托", "托盘", "pallet", "pallets": return "pallet"
+                case "件", "unit", "units": return "unit"
+                case "套", "pack", "packs": return "pack"
+                default: return "kg"
+                }
+            })
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            let limit = quotedLimit.firstMatch(in: text, range: range) != nil
+            let settled = settledAmount.firstMatch(in: text, range: range) != nil
+            moneyRole = limit == settled ? nil : (limit ? 1 : 2)
         }
-        let currentAmounts = amounts(current), savedAmounts = amounts(saved)
-        if disjoint(currentAmounts, savedAmounts) { return true }
-        let currentParties = Set(fragments(namedParty, in: current)), savedParties = Set(fragments(namedParty, in: saved))
-        return currentParties.count == 1 && savedParties.count == 1 && disjoint(currentParties, savedParties)
+
+        func conflicts(with other: Self) -> Bool {
+            LocalMemorySignals.disjoint(amounts, other.amounts) || LocalMemorySignals.disjoint(units, other.units) ||
+                (!amounts.isEmpty && !other.amounts.isEmpty && moneyRole != nil && other.moneyRole != nil && moneyRole != other.moneyRole) ||
+                (parties.count == 1 && other.parties.count == 1 && LocalMemorySignals.disjoint(parties, other.parties))
+        }
     }
 
     static func explicitStyleConflict(_ current: String, _ saved: String) -> Bool {

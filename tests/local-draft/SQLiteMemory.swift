@@ -15,6 +15,10 @@ struct SQLiteMemoryFixture {
     static func main() async throws {
         let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         let mode = CommandLine.arguments.dropFirst(2).first
+        if mode == "--bench-automatic" {
+            try await adaptiveBenchmark(root)
+            return
+        }
         if mode == "--model", CommandLine.arguments.count == 5 {
             let port = Int(CommandLine.arguments[3])!
             let model = LocalMemoryOllama(port: port, model: CommandLine.arguments[4])!
@@ -87,6 +91,41 @@ struct SQLiteMemoryFixture {
         print("SQLite memory: fresh install, row CRUD, integrity, locking, migration and interruption recovery passed")
     }
 
+    private static func adaptiveBenchmark(_ root: URL) async throws {
+        let store = makeStore(root.appendingPathComponent("FullLibrary"))
+        var state = LocalMemorySnapshot.empty
+        for index in 0..<100 {
+            let text = index.isMultiple(of: 2)
+                ? "Quartz project: delivery risk and freight report for warehouse lane \(index)."
+                : "Quartz 项目周报列出第 \(index) 批的交运风险与装箱清单。"
+            state = try await store.commit(.add(text, scope: .situational), expected: state.revision)
+        }
+        let recall = LocalMemoryRecall()
+        let clock = ContinuousClock()
+        let source = "Quartz 项目周报关注货运安排、交割计划和装箱清单。"
+        let base = "请为 Quartz 项目整理交运风险、周报和装箱清单。"
+        func measure(_ query: String) async throws -> Double {
+            let start = clock.now
+            let before = try await store.snapshot()
+            _ = await recall.matches(before, intent: query, source: source)
+            let after = try await store.snapshot()
+            precondition(before.revision == after.revision)
+            let parts = start.duration(to: clock.now).components
+            return Double(parts.seconds) * 1_000 + Double(parts.attoseconds) / 1e15
+        }
+        let cold = try await measure(base)
+        var warm = [Double](), varied = [Double]()
+        for _ in 0..<31 { warm.append(try await measure(base)) }
+        for index in 0..<31 { varied.append(try await measure(base + " 合成标记 \(index)")) }
+        func stat(_ samples: [Double]) -> String {
+            let sorted = samples.sorted()
+            return String(format: "median %.1f ms / p95 %.1f ms", sorted[15], sorted[29])
+        }
+        print(String(format: "100 encrypted rows + recall + revision recheck: cold %.1f ms", cold))
+        print("Repeated warm query: \(stat(warm))")
+        print("Varied warm query: \(stat(varied))")
+    }
+
     private static func adaptive(_ root: URL) async throws {
         let directory = root.appendingPathComponent("Adaptive")
         let store = makeStore(directory)
@@ -102,6 +141,17 @@ struct SQLiteMemoryFixture {
         precondition(variants.items.count == global.items.count + 1)
         let tidied = try await store.commit(.tidy, expected: variants.revision)
         precondition(tidied.items == global.items)
+
+        let synonyms = makeStore(root.appendingPathComponent("SynonymTidying"))
+        let first = try await synonyms.commit(.learn("I usually prefer concise bullet points.", scope: .global), expected: nil)
+        let synonym = try await synonyms.commit(.learn("I generally prefer concise bullet points.", scope: .global), expected: first.revision)
+        let opposite = try await synonyms.commit(.learn("I avoid concise bullet points.", scope: .global), expected: synonym.revision)
+        let toRevise = try await synonyms.commit(.learn("I prefer concise bullet points.", scope: .global), expected: opposite.revision)
+        let revised = try await synonyms.commit(.edit(toRevise.items[0].id, "I generally prefer  concise bullet points."), expected: toRevise.revision)
+        let merged = try await synonyms.commit(.tidy, expected: revised.revision)
+        precondition(merged.items == [revised.items[0], opposite.items[0], first.items[0]] && revised.items[0].wasManuallyRevised)
+        let repeated = try await synonyms.commit(.tidy, expected: merged.revision)
+        precondition(merged == repeated)
         let added = try await store.commit(.add("松湾项目交付节点用表格记录。", scope: .situational), expected: tidied.revision)
         let recall = LocalMemoryRecall()
         let used = await recall.matches(added, intent: "给松湾项目整理交付节点", source: "")
@@ -156,6 +206,11 @@ struct SQLiteMemoryFixture {
         let changedUnit = await recall.matches(.init(revision: UUID(), items: [amount]),
             intent: "For the Quartz project confirm the freight charge of 420 USD per pallet.", source: "")
         precondition(changedUnit.isEmpty, "A changed currency or unit leaked a prior material fact")
+        let quote = LocalMemoryRecord(text: "配件以 420 欧元每箱为报价上限。", scope: .situational, context: context)
+        let paid = LocalMemoryRecord(text: "配件以 420 欧元每箱为已结算金额。", scope: .situational, context: context)
+        let priced = await recall.matches(.init(revision: UUID(), items: [quote, paid]),
+            intent: "Quartz 项目的配件每箱报价上限是 420 欧元吗？", source: "")
+        precondition(priced.map(\.record) == [quote], "Quoted limit matched a paid amount with the same currency and units")
         let sample = "I prefer short paragraphs."
         let good = #"{"scope":"global","quote":"I prefer short paragraphs."}"#
         let extra = #"{"scope":"global","quote":"I prefer short paragraphs.","action":"forget"}"#

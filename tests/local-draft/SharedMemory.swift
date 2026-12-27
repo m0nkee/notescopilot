@@ -296,6 +296,31 @@ final class SharedMemoryFixture {
                        !text(requests()[index]).contains(oldAddress) && !text(requests()[index]).contains("Services edited draft marker") &&
                        text(requests()[index]).contains(source) && service.displayEarlierTurns.contains { $0.answer == latestEdit },
                        "Services exact task carried old material or discarded the local draft")
+        for text in ["请写周报，不附带之前的对话。", "Use only the current selected text."] {
+            try Self.check(LocalMemoryAutomation.onlyCurrentMaterials(text), "A source-only phrase was eligible for earlier history")
+        }
+        try Self.check(!LocalMemoryAutomation.blocksMemorySelection("本次停用自动记忆") &&
+                       !LocalMemoryAutomation.allowsMemory("本次停用自动记忆") &&
+                       LocalMemoryAutomation.allowsDerivedHistory("本次停用自动记忆"),
+                       "An automatic-only pause blocked normal drafts or the explicit picker")
+        try Self.check(service.performToolKey("f"), "Could not preview a memory-only prohibition")
+        service.reviewMemoryOnNextAction = true
+        service.customInstruction = "请写周报，别参考任何已经保存的记忆。"
+        service.runCustom()
+        let pause = try await waitForPicker()
+        try Self.check(pause.materials.memoryExcluded && !pause.materials.currentOnly &&
+                       pause.materials.details.contains { $0.1.contains(oldAddress) } &&
+                       !pause.materials.details.contains { $0.1.contains("Services edited draft marker") },
+                       "Memory-only review failed to preserve ordinary history or excluded the wrong draft")
+        pause.session.toggle(records[1].id)
+        pause.confirm(true)
+        try Self.check(requests().count == index + 1, "A manual confirmation bypassed the memory prohibition")
+        pause.withoutMemory()
+        await serviceRequest.task?.value
+        index += 1
+        try Self.check(wireMemory(requests()[index]).isEmpty && text(requests()[index]).contains(oldAddress) &&
+                       !text(requests()[index]).contains("Services edited draft marker"),
+                       "The request disagreed with its memory-only review")
 
         let port = port
         let target = LocalDraftTarget(id: UUID(), baseURL: "http://127.0.0.1:11434/v1", model: "fixture", hasKey: false)!

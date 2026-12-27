@@ -132,6 +132,8 @@ final class LocalDraftSession: ObservableObject {
     }
 
     var pickedRecords: [LocalMemoryRecord] { snapshot?.items.filter { checked.contains($0.id) } ?? [] }
+    var memoryExcluded: Bool { !isCopilotPicker && LocalMemoryAutomation.blocksMemorySelection(instruction) }
+    var requestedRecords: [LocalMemoryRecord] { memoryExcluded ? [] : pickedRecords }
 
     var visibleRecords: [LocalMemoryRecord] {
         pickedRecords + (matchingLibrary?.search(query).filter { !checked.contains($0.id) } ?? [])
@@ -165,7 +167,7 @@ final class LocalDraftSession: ObservableObject {
             skill: skill?.instruction, selection: original ?? "",
             instruction: instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? nil : instruction.trimmingCharacters(in: .whitespacesAndNewlines),
-            memory: pickedRecords.isEmpty ? nil : pickedRecords.map(\.text))
+            memory: requestedRecords.isEmpty ? nil : requestedRecords.map(\.text))
     }
 
     func reloadMemory() {
@@ -392,7 +394,7 @@ final class LocalDraftSession: ObservableObject {
         if checked.contains(id) {
             checked.remove(id)
         } else {
-            guard checked.count < 2, snapshot?.items.contains(where: { $0.id == id }) == true else { return }
+            guard !memoryExcluded, checked.count < 2, snapshot?.items.contains(where: { $0.id == id }) == true else { return }
             checked.insert(id)
         }
         materialsChanged()
@@ -488,7 +490,7 @@ final class LocalDraftSession: ObservableObject {
         do {
             guard let target, offlineConfirmed else { throw LocalDraftError.invalidTarget }
             let plan = try LocalDraftPlan(selection: original, skill: skill, instruction: instruction,
-                                          records: pickedRecords, target: target)
+                                          records: requestedRecords, target: target)
             start(plan)
         } catch {
             status = error.localizedDescription

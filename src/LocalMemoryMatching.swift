@@ -80,14 +80,24 @@ enum LocalMemoryMatching {
 
     /// Derived only from the currently open snapshot and shared by browsing and recall.
     struct Library {
-        private let entries: [(record: LocalMemoryRecord, folded: String, profile: Profile)]
+        private let entries: [(record: LocalMemoryRecord, folded: String, profile: Profile,
+                               relations: LocalMemoryRelations?, facts: LocalMemorySignals.ExplicitFacts?)]
         private let frequency: [Term: Int]
-        private let projectLabels: Set<String>
+        private let projectLabels: [(String, NSRegularExpression)]
 
-        init(_ records: [LocalMemoryRecord]) {
-            entries = records.map { ($0, LocalMemoryRecord.searchText($0.matchingText), Profile($0.matchingText)) }
-            projectLabels = Set(entries.flatMap { $0.profile.signals.projects })
+        init(_ records: [LocalMemoryRecord], indexRelations: Bool = false) {
+            entries = records.map { record in
+                let profile = Profile(record.matchingText)
+                return (record, LocalMemoryRecord.searchText(record.matchingText), profile,
+                        indexRelations ? LocalMemoryRelations(profile.folded) : nil,
+                        indexRelations ? LocalMemorySignals.ExplicitFacts(profile.folded) : nil)
+            }
+            let labels = Set(entries.flatMap { $0.profile.signals.projects })
                 .union(records.compactMap { $0.context?.project.map(Self.projectKey) })
+            projectLabels = labels.compactMap { label in
+                let pattern = #"(?<![a-z0-9])"# + NSRegularExpression.escapedPattern(for: label) + #"(?![a-z0-9])"#
+                return (try? NSRegularExpression(pattern: pattern)).map { (label, $0) }
+            }
             var frequency: [Term: Int] = [:]
             for entry in entries {
                 for term in entry.profile.terms { frequency[term, default: 0] += 1 }
@@ -147,6 +157,7 @@ enum LocalMemoryMatching {
                 }
                 var cached: LocalMemoryRelations?
                 func candidateRelations() -> LocalMemoryRelations {
+                    if let relations = entry.relations { return relations }
                     if let cached { return cached }
                     let parsed = LocalMemoryRelations(entry.profile.folded)
                     cached = parsed
@@ -174,70 +185,69 @@ enum LocalMemoryMatching {
             }.prefix(3).map(\.suggestion)
         }
 
-        func compatible(_ record: LocalMemoryRecord, intent: String, selection: String) -> Bool {
-            let task = queryProfile(intent)
-            let context = queryProfile(selection)
-            let candidate = Profile(record.matchingText)
-            if let project = record.context?.project {
-                let effective = task.signals.projects.isEmpty ? context.signals.projects : task.signals.projects
-                guard effective.contains(Self.projectKey(project)) else { return false }
-            }
-            let relations = LocalMemoryRelations(candidate.folded)
-            guard !task.signals.conflicts(with: candidate.signals, fallback: context.signals),
-                  !LocalMemoryRelations(task.folded).conflicts(with: relations),
-                  !LocalMemorySignals.explicitStyleConflict(task.folded, candidate.folded) else { return false }
-            // The current request can prohibit an action in wording that the
-            // relation parser cannot attach to a named subject. A positive
-            // saved rule must not weaken that explicit restriction.
-            if LocalMemorySignals.hasSubstantiveRestriction(task.folded) && !candidate.signals.negative { return false }
-            if candidate.signals.negative && !task.signals.negative,
-               task.folded.range(of: #"允许|必须|务必|可以|\b(?:allow|permit|must|required|always)\b"#, options: .regularExpression) != nil {
-                return false
-            }
-            if record.scope == .situational, LocalMemorySignals.explicitFactsConflict(task.folded, candidate.folded) { return false }
-            return task.signals.changesProject(from: context.signals) ||
-                !LocalMemoryRelations(context.folded).conflicts(with: relations)
-        }
-
         private static func projectKey(_ project: String) -> String { LocalMemoryRecord.searchText(project).lowercased() }
 
-        func semanticGrounding(_ record: LocalMemoryRecord, query: String) -> Bool {
-            guard query.count >= 6 else { return false }
-            let task = queryProfile(query)
-            let candidate = Profile(record.matchingText)
-            let sharedSubject = !task.signals.projects.isDisjoint(with: candidate.signals.projects) ||
-                !task.signals.identifiers.isDisjoint(with: candidate.signals.identifiers)
-            if sharedSubject { return task.signals.negative == candidate.signals.negative }
-            // A shared topic alone cannot substitute for a named project or ID.
-            guard candidate.signals.projects.isEmpty, candidate.signals.identifiers.isEmpty else { return false }
-            let shared = task.terms.intersection(candidate.terms)
-            return task.signals.negative == candidate.signals.negative && shared.contains { $0.text.count >= ($0.han ? 3 : 4) }
+        struct AutomaticEvidence {
+            let record: LocalMemoryRecord
+            var grounded: Set<Int> = []
+            var sharedSubjects: Set<Int> = []
+            var hasKeywordMatch = false
         }
 
-        func switchesProject(intent: String, source: String) -> Bool {
-            queryProfile(intent).signals.changesProject(from: queryProfile(source).signals)
-        }
-
-        func sharesSubject(_ record: LocalMemoryRecord, query: String) -> Bool {
-            let task = queryProfile(query).signals
-            let candidate = Profile(record.matchingText).signals
-            return !task.projects.isDisjoint(with: candidate.projects) ||
-                !task.identifiers.isDisjoint(with: candidate.identifiers)
-        }
-
-        func sharesFocusedTopic(_ record: LocalMemoryRecord, query: String) -> Bool {
-            guard sharesSubject(record, query: query) else { return false }
-            let task = queryProfile(query)
-            let candidate = Profile(record.matchingText)
-            guard task.signals.negative == candidate.signals.negative else { return false }
-            return task.terms.intersection(candidate.terms).contains { term in
-                term.text.count >= (term.han ? 2 : 4) && frequency[term, default: 0] <= 2 &&
-                    !task.signals.projects.contains { $0.contains(term.text) }
+        func automaticEvidence(intent: String, source: String) -> (queries: [String], candidates: [AutomaticEvidence]) {
+            let task = queryProfile(intent)
+            let selection = queryProfile(source)
+            let taskRelations = LocalMemoryRelations(task.folded)
+            let taskFacts = LocalMemorySignals.ExplicitFacts(task.folded)
+            let sourceRelations = LocalMemoryRelations(selection.folded)
+            let switches = task.signals.changesProject(from: selection.signals)
+            let restricted = LocalMemorySignals.hasSubstantiveRestriction(task.folded)
+            let requiresAction = task.folded.range(of: #"允许|必须|务必|可以|\b(?:allow|permit|must|required|always)\b"#,
+                                                   options: .regularExpression) != nil
+            let projects = task.signals.projects.isEmpty ? selection.signals.projects : task.signals.projects
+            let queryProfiles = switches ? [task] : [task, selection]
+            let queryTexts = switches ? [intent] : [intent, source]
+            let lexicalIDs = Set(suggest(selection: source, intent: intent, skill: nil).filter {
+                hasTopic($0.source == .selection ? selection : task)
+            }.map(\.id))
+            var candidates: [AutomaticEvidence] = []
+            for entry in entries {
+                guard !Task.isCancelled else { return ([], []) }
+                let record = entry.record
+                let candidate = entry.profile
+                let relations = entry.relations ?? LocalMemoryRelations(candidate.folded)
+                if let project = record.context?.project, !projects.contains(Self.projectKey(project)) { continue }
+                if restricted && !candidate.signals.negative { continue }
+                if requiresAction && candidate.signals.negative && !task.signals.negative { continue }
+                guard !task.signals.conflicts(with: candidate.signals, fallback: selection.signals),
+                      !taskRelations.conflicts(with: relations), switches || !sourceRelations.conflicts(with: relations),
+                      !LocalMemorySignals.explicitStyleConflict(task.folded, candidate.folded) else { continue }
+                if record.scope == .situational,
+                   taskFacts.conflicts(with: entry.facts ?? LocalMemorySignals.ExplicitFacts(candidate.folded)) { continue }
+                var available = AutomaticEvidence(record: record, hasKeywordMatch: lexicalIDs.contains(record.id))
+                if record.scope == .situational {
+                    for (index, query) in queryProfiles.enumerated() where query.signals.negative == candidate.signals.negative {
+                        let sharesSubject = !query.signals.projects.isDisjoint(with: candidate.signals.projects) ||
+                            !query.signals.identifiers.isDisjoint(with: candidate.signals.identifiers)
+                        let sharedTerms = query.terms.intersection(candidate.terms)
+                        if sharesSubject {
+                            available.sharedSubjects.insert(index)
+                            if sharedTerms.contains(where: { term in
+                                term.text.count >= (term.han ? 2 : 4) && frequency[term, default: 0] <= 2 &&
+                                    !query.signals.projects.contains { $0.contains(term.text) }
+                            }) { available.hasKeywordMatch = true }
+                        }
+                        let sharedTopic = candidate.signals.projects.isEmpty && candidate.signals.identifiers.isEmpty &&
+                            sharedTerms.contains { $0.text.count >= ($0.han ? 3 : 4) }
+                        if queryTexts[index].count >= 6 && (sharesSubject || sharedTopic) { available.grounded.insert(index) }
+                    }
+                }
+                candidates.append(available)
             }
+            return (queryTexts, candidates)
         }
 
-        func hasTopic(_ query: String) -> Bool {
-            let profile = queryProfile(query)
+        private func hasTopic(_ profile: Profile) -> Bool {
             let anchors = profile.signals.projects.union(profile.signals.identifiers)
             return profile.terms.contains { term in
                 !anchors.contains { $0.contains(term.text) } && term.text.count >= (term.han ? (anchors.isEmpty ? 3 : 2) : 4)
