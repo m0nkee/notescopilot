@@ -242,7 +242,8 @@ final class SharedMemoryFixture {
                 try Self.check(memory.isEmpty, "A nonidentical recipient matched a Chinese limit")
             }
             let permitted = try await sent("雪棠项目，请把设备领用表发给值班店长。")
-            try Self.check(permitted == [restricted], "The exact Chinese recipient did not match")
+            let expected = restricted.hasPrefix("只可") ? [] : [restricted]
+            try Self.check(permitted == expected, "The Chinese recipient limit did not respect the saved object scope")
         }
         let english = "Do not send the equipment log to the temporary carriers."
         let englishContext = LocalMemoryContext(project: "Birch", validThrough: nil)!
@@ -281,6 +282,21 @@ final class SharedMemoryFixture {
         }
         let allowed = try await sent("For the Birch project, please send the equipment log to the duty manager.")
         try Self.check(allowed == [englishLimit], "The exact English recipient did not match")
+        for (rule, matching, rejected) in [
+            ("设备领用表可发给仓库值班员。", "雪棠项目，请把设备领用表发给仓库值班员。", "雪棠项目，请把设备领用表发给临时搬运队。"),
+            ("临时搬运队不得接收设备领用表。", "雪棠项目，临时搬运队能否接收设备领用表？", "雪棠项目，请把设备领用表发给临时搬运队。"),
+            ("The equipment log may be received by the duty manager.", "For the Birch project, please send the equipment log to the duty manager.", "For the Birch project, please send the equipment log to the former duty manager."),
+            ("Temporary carriers must not receive the equipment log.", "For the Birch project, may temporary carriers receive the equipment log?", "For the Birch project, please send the equipment log to the temporary carriers.")
+        ] {
+            try await replaceMemory([rule], in: matching.contains("Birch") ? englishContext : context)
+            let allowed = try await sent(matching)
+            let blocked = try await sent(rejected)
+            try Self.check(allowed == [rule] && blocked.isEmpty, "A normalized permission used the wrong object, recipient or direction")
+        }
+        let route = "每周一把库存简报发给运维队。"
+        try await replaceMemory([route], in: context)
+        let choice = try await sent("雪棠项目，库存简报发给财务队还是运维队？")
+        try Self.check(choice == [route], "An explicit recipient choice missed the approved project record")
         print("PASS transfer rule review and compliance; contrary scenes stayed out when alone, first or last")
     }
 

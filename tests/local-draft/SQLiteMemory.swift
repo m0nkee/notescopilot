@@ -111,6 +111,7 @@ struct SQLiteMemoryFixture {
         await situationalOrder()
         await situationalPermission()
         await coordinatedTransferScopes()
+        await directionalPermissions()
         matchingQuality()
         relationalMatching()
         typedMatching()
@@ -307,7 +308,8 @@ struct SQLiteMemoryFixture {
             }
             let correct = LocalMemorySnapshot(revision: UUID(), items: [restricted])
             let matches = await recall.matches(correct, intent: "霁岩项目，请把门店点检清册发给值班店长。", source: "")
-            precondition(matches.map(\.record) == [restricted], "A recipient limit lost the exact role")
+            let expected = restricted.text.hasPrefix("只可") ? [] : [restricted]
+            precondition(matches.map(\.record) == expected, "A recipient limit did not respect the saved object scope")
         }
         func relations(_ text: String) -> LocalMemoryRelations { .init(text, checkingTransfers: true) }
         let english = relations("never send the inspection roster to the temporary cleaners")
@@ -336,6 +338,55 @@ struct SQLiteMemoryFixture {
         let addressed = relations("send the inspection roster to ops.lead@example.test only")
         precondition(relations("send the inspection roster to ops.lead@example.test").permitsAutomaticUse(of: addressed))
         precondition(!relations("send the inspection roster to ops").permitsAutomaticUse(of: addressed))
+    }
+
+    private static func directionalPermissions() async {
+        let sample: [(rule: String, match: [String], reject: [String])] = [
+            ("巡检登记表可发给当班经理。", ["请把巡检登记表发给当班经理。", "请问巡检登记表能不能发给当班经理？"],
+             ["请把巡检登记表发给外包组。", "起草一份巡检登记表。", "请把旧版巡检登记表发给当班经理。", "不要把巡检登记表发给当班经理。"]),
+            ("外包组不得接收巡检登记表。", ["请问可否把巡检登记表发给外包组？", "外包组能否接收巡检登记表？", "巡检登记表不得发给外包组。"],
+             ["请把巡检登记表发给外包组。", "外包组可以接收巡检登记表。", "请把巡检登记表发给内勤组。", "请把巡检登记表发给内勤组还是外包组？"]),
+            ("只有当班经理可接收巡检登记表。", ["请把巡检登记表发给当班经理。"],
+             ["请把巡检登记表发给前任当班经理。", "给巡检登记表拟个标题。"]),
+            ("Contractors must not receive the inspection roster.", ["May contractors receive the inspection roster?", "Can we send the inspection roster to contractors?", "Never send the inspection roster to contractors.", "Please confirm whether we may send the inspection roster to contractors."],
+             ["Please send the inspection roster to contractors.", "Please send the inspection roster to the former contractors.", "Prepare a report about the inspection roster.", "We may send the inspection roster to contractors.", "Could you please send the inspection roster to the duty lead or contractors?"]),
+            ("The inspection roster may be sent to the duty lead.", ["Please send the inspection roster to the duty lead.", "Can we send the inspection roster to the duty lead?"],
+             ["Please send the inspection roster to cleaners.", "Send the inspection roster to the duty lead and cleaners.", "Send the inspection roster to them."]),
+            ("The inspection roster must not be received by contractors.", ["May contractors receive the inspection roster?"],
+             ["Please send the inspection roster to contractors."]),
+            ("Contractors are not permitted to receive the inspection roster.", ["Can we send the inspection roster to contractors?"],
+             ["Please send the inspection roster to contractors."]),
+            ("Only the duty lead may receive the inspection roster.", ["Please send the inspection roster to the duty lead."],
+             ["Please send the inspection roster to cleaners.", "Please send the inspection roster to the former duty lead."]),
+            ("Contractors are prohibited from receiving the inspection roster.", ["Can we send the inspection roster to contractors?"],
+             ["Please send the inspection roster to contractors."])
+        ]
+        let context = LocalMemoryContext(project: "Atlas", validThrough: nil)!
+        let recall = LocalMemoryRecall()
+        for entry in sample {
+            let item = LocalMemoryRecord(text: entry.rule, scope: .situational, context: context)
+            let snapshot = LocalMemorySnapshot(revision: UUID(), items: [item])
+            let library = LocalMemoryMatching.Library([item], indexRelations: true)
+            for task in entry.reject {
+                let input = "Atlas project: " + task
+                precondition(library.automaticEvidence(intent: input, source: "").candidates.isEmpty, "A transfer without a matching scope reached recall: \(entry.rule) / \(task)")
+                let actual = await recall.matches(snapshot, intent: input, source: "")
+                precondition(actual.isEmpty)
+            }
+            for task in entry.match {
+                let actual = await recall.matches(snapshot, intent: "Atlas project: " + task, source: "")
+                precondition(actual.map(\.record) == [item], "A matching transfer did not recall its policy: \(entry.rule) / \(task)")
+            }
+        }
+        let route = LocalMemoryRecord(text: "每周一把库存简报发给运维队。", scope: .situational, context: context)
+        let routes = LocalMemorySnapshot(revision: UUID(), items: [route])
+        let choice = await recall.matches(routes, intent: "库存简报发给财务队还是运维队？", source: "项目：atlas。")
+        let noAnchor = await recall.matches(routes, intent: "库存简报发给财务队还是运维队？", source: "")
+        precondition(choice.map(\.record) == [route] && noAnchor.isEmpty, "An explicit choice lost the approved project boundary")
+        let style = LocalMemoryRecord(text: "Use ‘may receive’ as the heading wording.", scope: .global)
+        precondition(LocalMemoryMatching.Library([style], indexRelations: true)
+            .automaticEvidence(intent: "Draft a short report.", source: "").candidates.first?.record == style,
+            "Quoted writing terminology became an operational permission")
     }
 
     private static func situationalTopics(_ root: URL) async throws {

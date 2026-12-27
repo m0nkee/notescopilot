@@ -220,7 +220,7 @@ enum LocalMemoryMatching {
                 let candidate = entry.profile
                 let relations = entry.relations ?? LocalMemoryRelations(LocalMemoryMatching.foldedText(record.text), checkingTransfers: true)
                 if let project = record.context?.project, !projects.contains(Self.projectKey(project)) { continue }
-                if restricted && !candidate.signals.negative { continue }
+                if restricted && !candidate.signals.negative && !taskRelations.checksTransferRule(in: relations) { continue }
                 if requiresAction && candidate.signals.negative && !task.signals.negative &&
                     !taskRelations.checksTransferRule(in: relations) { continue }
                 guard !task.signals.conflicts(with: candidate.signals, fallback: selection.signals),
