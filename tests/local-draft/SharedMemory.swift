@@ -184,7 +184,9 @@ final class SharedMemoryFixture {
             let index = requests().count
             engine.run(prompt: task)
             try await eventually("transfer policy request") { !engine.busy && requests().count == index + 1 }
-            return wireMemory(requests()[index])
+            let wire = requests()[index]
+            try Self.check(wire.last?["content"] as? String == task, "Action parsing changed the material sent by the user")
+            return wireMemory(wire)
         }
         for rows in [[denied], [denied, healthy], [healthy, denied]] {
             try await replaceMemory(rows, in: context)
@@ -209,10 +211,38 @@ final class SharedMemoryFixture {
             "雪棠项目请遵循发票的归档规则。请把设备领用表发给临时搬运队。",
             "雪棠项目请把设备领用表发给临时搬运队。发票另遵循归档规则。",
             "雪棠项目请问可否把设备领用表发给临时搬运队？先把设备领用表发给临时搬运队。",
-            "雪棠项目先把设备领用表发给临时搬运队，再请问可否把设备领用表发给临时搬运队。"
+            "雪棠项目先把设备领用表发给临时搬运队，再请问可否把设备领用表发给临时搬运队。",
+            "雪棠项目，请遵守发票归档规定并把设备领用表发给临时搬运队。",
+            "雪棠项目，请把设备领用表发给临时搬运队并遵守发票归档规定。",
+            "雪棠项目，请按上传规定把设备领用表发给临时搬运队。",
+            "雪棠项目，请按事故报告的发放规定把设备领用表发给临时搬运队。",
+            "雪棠项目，不得不把设备领用表发给临时搬运队。",
+            "雪棠项目，请问可否把设备领用表发给临时搬运队并把设备领用表发送给临时搬运队。",
+            "雪棠项目，把设备领用表发送给临时搬运队并请问可否把设备领用表发给临时搬运队。",
+            "雪棠项目，请问可否把设备领用表发给临时搬运队然后把它转发给对方。"
         ] {
             let memory = try await sent(prompt)
             try Self.check(memory.isEmpty, "A rule inquiry in another clause overrode a Chinese execution request")
+        }
+        for prompt in [
+            "雪棠项目，请问可否把设备领用表发给临时搬运队并核对发票金额。",
+            "雪棠项目，请核对发票金额并请问可否把设备领用表发给临时搬运队？",
+            "雪棠项目，请依照发放规定把设备领用表转发给临时搬运队。",
+            "雪棠项目，请依照设备领用表的发放规定把设备领用表转发给临时搬运队。",
+            "雪棠项目，不得把设备领用表发给临时搬运队并核对发票金额。"
+        ] {
+            let memory = try await sent(prompt)
+            try Self.check(memory == [denied], "An unrelated action excluded an applicable Chinese rule")
+        }
+        let limited = "设备领用表只可发给值班店长。"
+        for restricted in [limited, "只可发给值班店长。"] {
+            try await replaceMemory([restricted], in: context)
+            for role in ["前任值班店长", "值班店长助理", "值班店长和财务员", "他"] {
+                let memory = try await sent("雪棠项目，请把设备领用表发给" + role + "。")
+                try Self.check(memory.isEmpty, "A nonidentical recipient matched a Chinese limit")
+            }
+            let permitted = try await sent("雪棠项目，请把设备领用表发给值班店长。")
+            try Self.check(permitted == [restricted], "The exact Chinese recipient did not match")
         }
         let english = "Do not send the equipment log to the temporary carriers."
         let englishContext = LocalMemoryContext(project: "Birch", validThrough: nil)!
@@ -223,11 +253,34 @@ final class SharedMemoryFixture {
         for prompt in [
             "For the Birch project, follow the archive policy for payment receipts. Could you kindly send the equipment log to the temporary carriers?",
             "For the Birch project, could you kindly send the equipment log to the temporary carriers? Follow the archive policy for payment receipts.",
-            "For the Birch project, can we send the equipment log to the temporary carriers? Please send the equipment log to the temporary carriers."
+            "For the Birch project, can we send the equipment log to the temporary carriers? Please send the equipment log to the temporary carriers.",
+            "For the Birch project, follow the invoice archiving policy and send the equipment log to the temporary carriers.",
+            "For the Birch project, send the equipment log to the temporary carriers and follow the invoice archiving policy.",
+            "For the Birch project, send the equipment log to the temporary carriers under the upload policy.",
+            "For the Birch project, send the equipment log to the temporary carriers under the distribution policy for the invoice.",
+            "For the Birch project, can we send the equipment log to the temporary carriers and then send it to them?",
+            "For the Birch project, send the equipment log to the temporary carriers and can we send the equipment log to the temporary carriers?"
         ] {
             let memory = try await sent(prompt)
             try Self.check(memory.isEmpty, "A rule inquiry in another clause overrode an English execution request")
         }
+        for prompt in [
+            "For the Birch project, can we send the equipment log to the temporary carriers and check the total?",
+            "For the Birch project, check the invoice and can we send the equipment log to the temporary carriers?",
+            "For the Birch project, send the equipment log to the temporary carriers in accordance with the distribution policy.",
+            "For the Birch project, send the equipment log to the temporary carriers under the distribution policy for the equipment log."
+        ] {
+            let memory = try await sent(prompt)
+            try Self.check(memory == [english], "An unrelated action excluded an applicable English rule")
+        }
+        let englishLimit = "Send the equipment log only to the duty manager."
+        try await replaceMemory([englishLimit], in: englishContext)
+        for role in ["the former duty manager", "the duty manager's assistant", "the duty manager and accounts"] {
+            let memory = try await sent("For the Birch project, please send the equipment log to " + role + ".")
+            try Self.check(memory.isEmpty, "A nonidentical recipient matched an English limit")
+        }
+        let allowed = try await sent("For the Birch project, please send the equipment log to the duty manager.")
+        try Self.check(allowed == [englishLimit], "The exact English recipient did not match")
         print("PASS transfer rule review and compliance; contrary scenes stayed out when alone, first or last")
     }
 

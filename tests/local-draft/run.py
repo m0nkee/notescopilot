@@ -197,10 +197,11 @@ def run(output, fixture, shared_memory=False, ollama=None):
                        HTTP_PROXY=f"http://127.0.0.1:{other.server_port}",
                        HTTPS_PROXY=f"http://127.0.0.1:{other.server_port}", NO_PROXY="")
             try:
+                runtime_limit = 175 if ollama else 95 if shared_memory else 50
                 subprocess.run(["/usr/bin/sandbox-exec", "-f", str(sandbox), str(binary),
                                 str(work), str(output), str(primary.server_port), *acceptance,
                                 *([str(ollama[0]), ollama[1]] if ollama else [])],
-                               env=env, check=True, timeout=175 if ollama else 50)
+                               env=env, check=True, timeout=runtime_limit)
             finally:
                 if capture.exists():
                     shutil.copyfile(capture, output / "synthetic-requests.jsonl")

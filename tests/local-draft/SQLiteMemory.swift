@@ -110,6 +110,7 @@ struct SQLiteMemoryFixture {
         try await situationalTopics(root)
         await situationalOrder()
         await situationalPermission()
+        await coordinatedTransferScopes()
         matchingQuality()
         relationalMatching()
         typedMatching()
@@ -258,6 +259,83 @@ struct SQLiteMemoryFixture {
         let before = LocalMemoryRelations("when tracking freight risk, archive the review form before payment")
         let after = LocalMemoryRelations("for quartz project, after payment, archive the review form")
         precondition(after.conflicts(with: before), "An English condition hid a reversed business sequence")
+    }
+
+    private static func coordinatedTransferScopes() async {
+        let context = LocalMemoryContext(project: "霁岩", validThrough: nil)!
+        let denial = LocalMemoryRecord(text: "门店点检清册不得发给外聘保洁。", scope: .situational, context: context)
+        let restrictions = [
+            LocalMemoryRecord(text: "门店点检清册只可发给值班店长。", scope: .situational, context: context),
+            LocalMemoryRecord(text: "只可发给值班店长。", scope: .situational, context: context)
+        ]
+        let excluded = [
+            "霁岩项目，请遵守审批资料的归档规定并把门店点检清册发给外聘保洁。",
+            "霁岩项目，请把门店点检清册发给外聘保洁并遵守审批资料的归档规定。",
+            "霁岩项目，请按上传规定把门店点检清册发给外聘保洁。",
+            "霁岩项目，请按验收报告的发放规定把门店点检清册发给外聘保洁。",
+            "霁岩项目，不得不把门店点检清册发给外聘保洁。",
+            "霁岩项目，请问可否把门店点检清册发给外聘保洁并请把门店点检清册发给外聘保洁。",
+            "霁岩项目，先把门店点检清册发给外聘保洁并请问可否把门店点检清册发给外聘保洁。",
+            "霁岩项目，请问可否把门店点检清册发给外聘保洁然后把它发给对方。"
+        ]
+        let included = [
+            "霁岩项目，请核对发票金额并请问可否把门店点检清册发给外聘保洁？",
+            "霁岩项目，请问可否把门店点检清册发给外聘保洁并核对发票金额。",
+            "霁岩项目，请依照发放规定把门店点检清册发给外聘保洁。",
+            "霁岩项目，请依照门店点检清册的发放规定把门店点检清册发给外聘保洁。",
+            "霁岩项目，不得把门店点检清册发给外聘保洁并核对发票金额。"
+        ]
+        let recall = LocalMemoryRecall()
+        let state = LocalMemorySnapshot(revision: UUID(), items: [denial])
+        let library = LocalMemoryMatching.Library([denial], indexRelations: true)
+        for task in excluded {
+            precondition(library.automaticEvidence(intent: task, source: "").candidates.isEmpty,
+                         "Coordination bypassed the action gate: \(task)")
+            let matches = await recall.matches(state, intent: task, source: "")
+            precondition(matches.isEmpty, "Coordination leaked a denial: \(task)")
+        }
+        for task in included {
+            let matches = await recall.matches(state, intent: task, source: "")
+            precondition(matches.map(\.record) == [denial], "An explicit rule check was lost: \(task)")
+        }
+        for restricted in restrictions {
+            let policy = LocalMemoryMatching.Library([restricted], indexRelations: true)
+            for role in ["前任值班店长", "值班店长助理", "值班店长和财务人员", "他"] {
+                let task = "霁岩项目，请把门店点检清册发给" + role
+                precondition(policy.automaticEvidence(intent: task, source: "").candidates.isEmpty,
+                             "A partial recipient matched the role limit: \(role)")
+            }
+            let correct = LocalMemorySnapshot(revision: UUID(), items: [restricted])
+            let matches = await recall.matches(correct, intent: "霁岩项目，请把门店点检清册发给值班店长。", source: "")
+            precondition(matches.map(\.record) == [restricted], "A recipient limit lost the exact role")
+        }
+        func relations(_ text: String) -> LocalMemoryRelations { .init(text, checkingTransfers: true) }
+        let english = relations("never send the inspection roster to the temporary cleaners")
+        for task in [
+            "please follow the invoice archiving policy and send the inspection roster to the temporary cleaners",
+            "please send the inspection roster to the temporary cleaners and follow the invoice archiving policy",
+            "send the inspection roster to the temporary cleaners under the upload policy",
+            "send the inspection roster to the temporary cleaners under the distribution policy for the invoice",
+            "can we send the inspection roster to the temporary cleaners and please send the inspection roster to the temporary cleaners",
+            "can we send the inspection roster to the temporary cleaners and then send it to them"
+        ] {
+            precondition(!relations(task).permitsAutomaticUse(of: english), "An English transfer borrowed a rule check: \(task)")
+        }
+        for task in [
+            "can we send the inspection roster to the temporary cleaners and check the total",
+            "check the total before the meeting and can we send the inspection roster to the temporary cleaners",
+            "send the inspection roster to the temporary cleaners in accordance with the distribution policy",
+            "send the inspection roster to the temporary cleaners under the distribution policy for the inspection roster"
+        ] {
+            precondition(relations(task).permitsAutomaticUse(of: english), "An English rule check was lost: \(task)")
+        }
+        let englishLimit = relations("send the inspection roster only to the duty manager")
+        precondition(relations("send the inspection roster to the duty manager").permitsAutomaticUse(of: englishLimit))
+        precondition(!relations("send the inspection roster to the former duty manager").permitsAutomaticUse(of: englishLimit))
+        precondition(!relations("send the inspection roster to the duty manager's assistant").permitsAutomaticUse(of: englishLimit))
+        let addressed = relations("send the inspection roster to ops.lead@example.test only")
+        precondition(relations("send the inspection roster to ops.lead@example.test").permitsAutomaticUse(of: addressed))
+        precondition(!relations("send the inspection roster to ops").permitsAutomaticUse(of: addressed))
     }
 
     private static func situationalTopics(_ root: URL) async throws {
