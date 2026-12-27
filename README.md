@@ -10,15 +10,15 @@ Apple 备忘录与其他 Mac 应用里的原生写作工具，可连接自己的
 
 </div>
 
-## v2.22.0 共用记忆（发布前预览）
+## v2.22.0 共用记忆（稳定版）
 
 主 AI 面板、笔记库、写作工具、文字服务、受支持的网页字段、Notes AI 命令、模板和「＋」本机技能都可使用同一个本机短句库。每次默认零条，最多手选两条；发送前可核对本次材料和本机或远端模型地址。在写作工具的结果页和 `F` 追问中，从标题栏书签菜单开启记忆。无 AI 槽的模板可把已选短句作为纯文本追加到笔记。
 
 [![NotesCopilot v2.22.0 共用记忆架构图，展示入口、短句选择、模型端点与模板的区别](docs/architecture/v2.22.0/notescopilot-v2.22.0.png)](docs/architecture/v2.22.0/notescopilot-v2.22.0.png)
 
-[版本架构与使用表](docs/architecture/v2.22.0/README.md) · [下载矢量 SVG](docs/architecture/v2.22.0/notescopilot-v2.22.0.svg?raw=true) · [下载离线交互图（ZIP）](docs/architecture/v2.22.0/notescopilot-v2.22.0-offline.zip?raw=true) · [v2.21.0 完整架构](docs/architecture/v2.21.0/README.md)
+[下载 v2.22.0](https://github.com/m0nkee/notescopilot/releases/tag/v2.22.0) · [版本架构与使用表](docs/architecture/v2.22.0/README.md) · [下载矢量 SVG](docs/architecture/v2.22.0/notescopilot-v2.22.0.svg?raw=true) · [下载离线交互图（ZIP）](docs/architecture/v2.22.0/notescopilot-v2.22.0-offline.zip?raw=true) · [v2.21.0 完整架构](docs/architecture/v2.21.0/README.md)
 
-> 上图依据 v2.22.0 签名候选 `b142eaa7`。下文为默认分支 v2.16.3 的历史源码指南。
+> 本次在默认分支更新项目说明。应用源码见 [v2.22.0 标签](https://github.com/m0nkee/notescopilot/tree/v2.22.0)。下文是 v2.16.3 的历史指南。
 
 ## 本地中文校对（预览）
 
@@ -63,7 +63,7 @@ Refine 默认关闭。在「设置 → 斜杠与文本扩展 → 本地中文校
 
 ## 安装与第一次使用
 
-1. 准备一台运行 **macOS 13 或更高版本的 Apple Silicon Mac**。下载上方 DMG，将 `NotesCopilot.app` 拖入「应用程序」，从那里打开。首次启动遇到安全提示时，见本文末尾。
+1. 准备一台运行 **macOS 13 或更高版本的 Apple Silicon Mac**。从上方发布页下载 DMG，将 `NotesCopilot.app` 拖入「应用程序」，从那里打开。首次启动遇到安全提示时，见本文末尾。
 2. 在应用设置中选择模型服务商，按需填写 API Key 并点击「保存配置」。支持 DeepSeek、Kimi、通义千问、OpenAI、OpenRouter、硅基流动和自定义 OpenAI 兼容端点。也可连接本机的 Ollama、LM Studio、llama.cpp 或 vLLM。
 3. 打开「系统设置 → 隐私与安全性 → 辅助功能」，允许 NotesCopilot 读取选区并响应快捷键。然后在备忘录正文中选一句话，试试 `M`、`M`、`T`。
 

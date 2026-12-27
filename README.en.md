@@ -10,15 +10,15 @@ A native writing tool for Apple Notes and other Mac apps. Connect your own cloud
 
 </div>
 
-## v2.22.0 shared memory (pre-release preview)
+## v2.22.0 shared memory (stable release)
 
 The AI panel, Notes Library, Writing Tools, macOS text services, supported browser fields, Notes AI commands, templates, and the **+** local drafting workspace share one local snippet library. Each action starts with zero snippets selected. Pick up to two and review the request materials and the local or remote model address before sending. In Writing Tools results and `F` follow-ups, use the bookmark menu in the title bar. Templates without AI slots can append selected snippets as plain text in Notes.
 
 [![NotesCopilot v2.22.0 shared memory architecture in Simplified Chinese, showing entry points, snippet review, model endpoints, and templates](docs/architecture/v2.22.0/notescopilot-v2.22.0.png)](docs/architecture/v2.22.0/notescopilot-v2.22.0.png)
 
-[Architecture and usage table (Simplified Chinese)](docs/architecture/v2.22.0/README.md) · [Download SVG](docs/architecture/v2.22.0/notescopilot-v2.22.0.svg?raw=true) · [Download the offline diagram (ZIP)](docs/architecture/v2.22.0/notescopilot-v2.22.0-offline.zip?raw=true) · [v2.21.0 architecture](docs/architecture/v2.21.0/README.md)
+[Download v2.22.0](https://github.com/m0nkee/notescopilot/releases/tag/v2.22.0) · [Architecture and usage table (Simplified Chinese)](docs/architecture/v2.22.0/README.md) · [Download SVG](docs/architecture/v2.22.0/notescopilot-v2.22.0.svg?raw=true) · [Download the offline diagram (ZIP)](docs/architecture/v2.22.0/notescopilot-v2.22.0-offline.zip?raw=true) · [v2.21.0 architecture](docs/architecture/v2.21.0/README.md)
 
-> The diagram covers the v2.22.0 signed candidate, commit `b142eaa7`. The historical guide below describes the default branch’s v2.16.3 source.
+> The default branch carries this documentation update. The [v2.22.0 tag](https://github.com/m0nkee/notescopilot/tree/v2.22.0) points to the app source. The historical guide below covers v2.16.3.
 
 ## Local Chinese Proofreading (Preview)
 
@@ -63,7 +63,7 @@ Nearby text comes from the same editor and paragraph, at most one sentence on ea
 
 ## Install and try it
 
-1. Use an **Apple silicon Mac running macOS 13 or later**. Download the DMG above, drag `NotesCopilot.app` to Applications, then open it from there. If macOS displays a security warning, see the last section.
+1. Use an **Apple silicon Mac running macOS 13 or later**. Download the DMG from the release page above, drag `NotesCopilot.app` to Applications, then open it from there. If macOS displays a security warning, see the last section.
 2. Choose a model provider in Settings, enter credentials if required, and click **Save Profiles**. Supported providers include DeepSeek, Kimi, Qwen, OpenAI, OpenRouter, SiliconFlow, and custom OpenAI-compatible endpoints. You can also connect to local Ollama, LM Studio, llama.cpp, and vLLM services.
 3. Enable NotesCopilot in **System Settings → Privacy & Security → Accessibility** so it can read selections and respond to the shortcut. Select a sentence in the body of an Apple Notes note and try `M`, `M`, `T`.
 

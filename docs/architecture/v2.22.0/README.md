@@ -1,12 +1,12 @@
 # NotesCopilot v2.22.0 · 共用记忆
 
-> 发布前送验说明。图和源码链接对应签名候选提交 `b142eaa70b8831a395434e087b76a7b4501be184`。默认分支的应用源码指南单独维护。旧版本见 [v2.21.0 架构说明](../v2.21.0/README.md)。
+> v2.22.0 稳定版已发布。默认分支承载本次说明更新，应用源码以 [v2.22.0 标签](https://github.com/m0nkee/notescopilot/tree/v2.22.0) 为准。图和源码引用对应提交 `b142eaa70b8831a395434e087b76a7b4501be184`。旧版本见 [v2.21.0 架构说明](../v2.21.0/README.md)。
 
 [![NotesCopilot v2.22.0 共用记忆架构图，展示写作入口、短句确认、共用本机库、模型端点与模板插入](notescopilot-v2.22.0.png)](notescopilot-v2.22.0.png)
 
-[原图 PNG](notescopilot-v2.22.0.png) · [下载矢量 SVG](notescopilot-v2.22.0.svg?raw=true) · [下载离线交互图（ZIP）](notescopilot-v2.22.0-offline.zip?raw=true)
+[下载 v2.22.0](https://github.com/m0nkee/notescopilot/releases/tag/v2.22.0) · [原图 PNG](notescopilot-v2.22.0.png) · [下载矢量 SVG](notescopilot-v2.22.0.svg?raw=true) · [下载离线交互图（ZIP）](notescopilot-v2.22.0-offline.zip?raw=true)
 
-解压后打开 `notescopilot-v2.22.0.html`。缩放、专题、节点说明和关系可离线查看。源码链接需要联网，且签名候选须在 GitHub 可见。
+解压后打开 `notescopilot-v2.22.0.html`。缩放、专题、节点说明和关系可离线查看。打开源码链接需要联网。
 
 写作工具、主 AI 面板、文字服务、网页字段，以及 Notes 的 AI 命令、模板、独立「＋」技能共用同一个本机短句库。每次从 **0 条**开始，最多手选 **2 条**。搜索、匹配推荐和库编辑都在本机完成。 [选择状态与共用库](https://github.com/m0nkee/notescopilot/blob/b142eaa70b8831a395434e087b76a7b4501be184/src/LocalDraftSession.swift#L49-L94) · [选择上限](https://github.com/m0nkee/notescopilot/blob/b142eaa70b8831a395434e087b76a7b4501be184/src/LocalDraftSession.swift#L343-L355) · [选择器接入](https://github.com/m0nkee/notescopilot/blob/b142eaa70b8831a395434e087b76a7b4501be184/src/CopilotMemoryPanel.swift#L174-L185)
 
@@ -56,13 +56,13 @@
 
 **为什么换了笔记，`/stop` 停不到刚才的任务？** 正文 `/stop` 按启动时的笔记编辑目标停止。回到原编辑区执行。独立 AI 命令也可以在「备忘录命令结果」窗口点击「停止」。 [停止生成](#停止生成)
 
-## 送验场景
+## 验证场景
 
-| 场景 | 签名候选的验证覆盖 |
+| 场景 | v2.22.0 的回归验证覆盖 |
 | --- | --- |
 | 写作工具与主面板手改稿 | 夹具检查明确批准的手改稿进入请求，私人稿可在当前会话回看，普通会话存档排除此类答复。 [写作工具回归](https://github.com/m0nkee/notescopilot/blob/b142eaa70b8831a395434e087b76a7b4501be184/tests/local-draft/SharedMemory.swift#L185-L214) · [主面板回归](https://github.com/m0nkee/notescopilot/blob/b142eaa70b8831a395434e087b76a7b4501be184/tests/local-draft/SharedMemory.swift#L294-L315) |
 | Notes 正文独立命令 | 夹具检查独立窗口、换笔记后拒绝恢复、明确批准的中断稿续写，以及主面板草稿、附件与存档保持各自状态。 [独立窗口与恢复回归](https://github.com/m0nkee/notescopilot/blob/b142eaa70b8831a395434e087b76a7b4501be184/tests/local-draft/SharedMemory.swift#L411-L471) |
 | 从零记忆开始的多槽模板 | 夹具让第二槽失败，确认重试仅预览第二槽并可改选短句，第一槽结果保留。 [零记忆转有记忆回归](https://github.com/m0nkee/notescopilot/blob/b142eaa70b8831a395434e087b76a7b4501be184/tests/local-draft/SharedMemory.swift#L527-L552) |
 | 停止的笔记与任务范围 | 夹具覆盖从另一笔记停止、回原编辑区取消模板和独立命令，以及主面板与正文任务同时运行时分别停止。 [模板停止和面板继续](https://github.com/m0nkee/notescopilot/blob/b142eaa70b8831a395434e087b76a7b4501be184/tests/local-draft/SharedMemory.swift#L585-L628) · [独立命令与反向隔离](https://github.com/m0nkee/notescopilot/blob/b142eaa70b8831a395434e087b76a7b4501be184/tests/local-draft/SharedMemory.swift#L630-L666) |
 
-送验记录另列了前台系统验收范围，包括系统「服务」菜单、真实 Notes 和笔记库、浏览器焦点与写回、钥匙串跨升级访问，以及 DMG 安装、重启和回滚。 [送验与验收边界](https://github.com/m0nkee/notescopilot/blob/b142eaa70b8831a395434e087b76a7b4501be184/docs/validation/shared-copilot-memory-v2.22.0.md#L28-L50)
+版本验证记录还列出了前台系统验收范围，包括系统「服务」菜单、真实 Notes 和笔记库、浏览器焦点与写回、钥匙串跨升级访问，以及 DMG 安装、重启和回滚。 [验证方法与范围](https://github.com/m0nkee/notescopilot/blob/b142eaa70b8831a395434e087b76a7b4501be184/docs/validation/shared-copilot-memory-v2.22.0.md#L28-L50)
