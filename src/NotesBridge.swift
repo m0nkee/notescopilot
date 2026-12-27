@@ -328,7 +328,7 @@ final class NotesBridge {
             self.window = window
         }
 
-        func matches(_ other: SelectionSnapshot) -> Bool {
+        func sharesEditor(with other: SelectionSnapshot) -> Bool {
             let sameWindow: Bool
             if let lhs = window, let rhs = other.window {
                 sameWindow = CFEqual(lhs, rhs)
@@ -336,7 +336,10 @@ final class NotesBridge {
                 sameWindow = window == nil && other.window == nil
             }
             return sameWindow && !noteID.isEmpty && noteID == other.noteID && CFEqual(element, other.element)
-                && range.location == other.range.location && range.length == other.range.length
+        }
+
+        func matches(_ other: SelectionSnapshot) -> Bool {
+            sharesEditor(with: other) && range.location == other.range.location && range.length == other.range.length
                 && text.utf16.elementsEqual(other.text.utf16) && documentText.utf16.elementsEqual(other.documentText.utf16)
         }
     }

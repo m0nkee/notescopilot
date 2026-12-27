@@ -354,9 +354,9 @@ final class SharedMemoryFixture {
         defer { main.close(); notesWindow?.close(); NSApp.delegate = nil }
         let editor = AXUIElementCreateApplication(getpid())
         let window = AXUIElementCreateSystemWide()
-        func snapshot(_ value: String, cursor: Int? = nil) -> NotesBridge.SelectionSnapshot {
+        func snapshot(_ value: String, cursor: Int? = nil, noteID: String = "synthetic-notes") -> NotesBridge.SelectionSnapshot {
             .init(element: editor, range: .init(location: cursor ?? value.utf16.count, length: 0),
-                  text: "", bounds: .zero, noteID: "synthetic-notes", documentText: value, window: window)
+                  text: "", bounds: .zero, noteID: noteID, documentText: value, window: window)
         }
         var current = snapshot(source)
         var writes: [String] = []
@@ -364,7 +364,7 @@ final class SharedMemoryFixture {
             let value = (anchor.documentText as NSString).replacingCharacters(
                 in: NSRange(location: range.location, length: range.length), with: text)
             writes.append(text)
-            current = snapshot(value, cursor: range.location + text.utf16.count)
+            current = snapshot(value, cursor: range.location + text.utf16.count, noteID: anchor.noteID)
             return nil
         })
         TemplateRunner.testNotesBridge = notes
@@ -581,6 +581,89 @@ final class SharedMemoryFixture {
         try Self.check(requests().count == unchanged && writes.last == "Line one\n\n" + records[1].text,
                        "Plain template sent traffic or failed to append a literal snippet")
         print("PASS Notes command cancel before cleanup, isolated request, cross-note retry, slot revision fence, and offline plain template")
+
+        let stopTemplate = TemplateNote(name: "stopfixture", content: "Result\n{{ai:Stop slot one}}\n{{ai:Stop slot two}}")
+        let existingTemplates = TemplateStore.templates
+        TemplateStore.templates = existingTemplates + [stopTemplate]
+        defer { TemplateStore.templates = existingTemplates }
+        guard let templateCommand = buildSlashCommands().first(where: {
+            if case .insertTemplate(let template) = $0.action { return template.id == stopTemplate.id }
+            return false
+        }), let stopCommand = buildSlashCommands().first(where: {
+            if case .stopGeneration = $0.action { return true }
+            return false
+        }) else { throw Failure("Actual Notes template and stop commands were not registered") }
+        let templateToken = "/" + templateCommand.name + " "
+        let stopToken = "/" + stopCommand.alias + " "
+        func invoke(_ command: SlashCommand, token: String) {
+            KeywordListener.performGlobalSlash(command, deleteCount: token.count, target: current,
+                                               expectedToken: token, isExplicitSelection: true, notes: notes)
+        }
+        func containsRequest(_ marker: String, after index: Int) -> Bool {
+            requests().dropFirst(index).contains { text($0).contains(marker) }
+        }
+        CopilotMemoryPanel.chooseDirectAction = { .alertFirstButtonReturn }
+        try Data("delay".utf8).write(to: mode)
+        let parallelStart = requests().count
+        panelEngine.run(prompt: "Concurrent panel should finish")
+        let panelRun = panelEngine.operationGeneration
+        let originalTemplate = snapshot(source + " " + templateToken)
+        current = originalTemplate
+        invoke(templateCommand, token: templateToken)
+        try await eventually("parallel panel and template first slot reached the server") {
+            containsRequest("Concurrent panel should finish", after: parallelStart) &&
+                containsRequest("Stop slot one", after: parallelStart)
+        }
+        current = snapshot("Other synthetic note " + stopToken, noteID: "different-note")
+        invoke(stopCommand, token: stopToken)
+        current = snapshot(originalTemplate.documentText + stopToken)
+        let beforeStopWrites = writes
+        invoke(stopCommand, token: stopToken)
+        try Self.check(current.matches(originalTemplate) && panelEngine.operationGeneration == panelRun,
+                       "Notes stop did not restore the original cursor or canceled the ordinary panel")
+        try await eventually("the ordinary panel completes after Notes stopped") { !panelEngine.busy }
+        try await Task.sleep(for: .milliseconds(250))
+        try Self.check(!containsRequest("Stop slot two", after: parallelStart) &&
+                       writes == beforeStopWrites + [""] && current.matches(originalTemplate),
+                       "A delayed first slot started the second or wrote after /stop restored its exact original target")
+
+        current = snapshot(source + " " + token)
+        let isolatedStop = requests().count
+        guard let liveCommand = buildSlashCommands().first(where: { $0.name == command.name }) else {
+            throw Failure("The Notes command was lost after the template catalogue changed")
+        }
+        invoke(liveCommand, token: token)
+        try await eventually("独立命令正在等待回包") { requests().count == isolatedStop + 1 && engine.busy }
+        let directGeneration = engine.operationGeneration
+        let originalDirect = current
+        current = snapshot("Other synthetic note " + stopToken, noteID: "different-note")
+        invoke(stopCommand, token: stopToken)
+        try Self.check(engine.busy && engine.operationGeneration == directGeneration,
+                       "A stop from another note canceled the independent command")
+        current = originalDirect
+        current = snapshot(current.documentText + stopToken)
+        invoke(stopCommand, token: stopToken)
+        try Self.check(!engine.busy && engine.operationGeneration != directGeneration && engine.canRetry &&
+                       engine.output.isEmpty && engine.pendingResult.isEmpty,
+                       "Notes stop failed to cancel the active independent command")
+
+        current = originalTemplate
+        let fromPanelStop = requests().count
+        panelEngine.run(prompt: "Stop only the ordinary panel")
+        invoke(templateCommand, token: templateToken)
+        try await eventually("panel stop does not see a not-yet-started template") {
+            containsRequest("Stop only the ordinary panel", after: fromPanelStop) &&
+                containsRequest("Stop slot one", after: fromPanelStop)
+        }
+        panelEngine.stop()
+        try Self.check(!panelEngine.busy && panelEngine.canRetry, "The ordinary panel could not stop itself")
+        try FileManager.default.removeItem(at: mode)
+        try await eventually("the Notes template runs its remaining slot and writes") {
+            containsRequest("Stop slot two", after: fromPanelStop) && writes.last?.contains("Synthetic reply") == true
+        }
+        try Self.check(engine.pendingResult.isEmpty && engine.output.isEmpty,
+                       "A canceled isolated command published a late answer during a different operation")
+        print("PASS Notes /stop after anchor restoration, independent command cancellation and main-panel concurrency")
     }
 
     private func nativeFields() async throws {

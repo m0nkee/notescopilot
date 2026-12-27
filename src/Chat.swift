@@ -731,7 +731,7 @@ final class ChatEngine: ObservableObject {
 
     func stop() {
         operationGeneration = UUID()
-        if storesConversation { TemplateRunner.cancelAll() }
+        if storesConversation { TemplateRunner.cancelPanelRuns() }
         let wasBusy = busy
         currentRequestID = nil
         task?.cancel()
@@ -747,6 +747,12 @@ final class ChatEngine: ObservableObject {
         // Preserve an interrupted response for the next launch, just as
         // completed responses are preserved.
         persistSession()
+    }
+
+    func stopNotesCommand(in target: NotesBridge.SelectionSnapshot) {
+        guard busy, let request = lastRequest, request.isolatedNotesCommand,
+              request.target?.sharesEditor(with: target) == true else { return }
+        stop()
     }
 
     func dismissReview() {

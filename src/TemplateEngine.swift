@@ -331,7 +331,17 @@ enum TemplateRunner {
         var replacements: [TemplateTextReplacement] = []
     }
 
-    private static var tasks: [UUID: Task<Void, Never>] = [:]
+    enum Origin {
+        case panel
+        case notesCommand(NotesBridge.SelectionSnapshot)
+    }
+
+    private struct Run {
+        let origin: Origin
+        let task: Task<Void, Never>
+    }
+
+    private static var tasks: [UUID: Run] = [:]
     private static var cancellationGeneration = UUID()
     #if NC_APP_TEST
     static var testNotesBridge: NotesBridge?
@@ -342,7 +352,28 @@ enum TemplateRunner {
         cancellationGeneration = UUID()
         let pending = Array(tasks.values)
         tasks.removeAll()
-        for task in pending { task.cancel() }
+        for run in pending { run.task.cancel() }
+    }
+
+    static func cancelPanelRuns() {
+        cancel { origin in
+            if case .panel = origin { return true }
+            return false
+        }
+    }
+
+    static func cancelNotesCommands(in target: NotesBridge.SelectionSnapshot) {
+        cancel { origin in
+            guard case .notesCommand(let original) = origin else { return false }
+            return original.sharesEditor(with: target)
+        }
+    }
+
+    private static func cancel(where matches: (Origin) -> Bool) {
+        for (id, run) in tasks.filter({ matches($0.value.origin) }) {
+            tasks.removeValue(forKey: id)
+            run.task.cancel()
+        }
     }
 
     /// 展开并插入模板；返回任务供调用方取消或等待。剪贴板/ask 可注入以免测试触发系统 UI。
@@ -381,6 +412,7 @@ enum TemplateRunner {
                               resolveMissing: ResolveMissing?,
                               reviewMemory: MemoryReview? = nil,
                               reviewMemoryInitially: Bool = true,
+                              origin: Origin = .panel,
                               validateDraft: @escaping () -> Bool = { true },
                               isOperationValid: @escaping () -> Bool,
                               insert: @escaping (String, String?, @escaping () -> Bool) async -> Void,
@@ -468,7 +500,7 @@ enum TemplateRunner {
                 }
             } onCancel: { token.cancel() }
         }
-        tasks[id] = task
+        tasks[id] = Run(origin: origin, task: task)
         return task
     }
 
@@ -589,6 +621,7 @@ enum TemplateRunner {
                            resolveMissing: ResolveMissing? = nil,
                            target: NotesBridge.SelectionSnapshot? = nil,
                            replacementRange: CFRange? = nil,
+                           fromNotesCommand: Bool = false,
                            isOperationValid: @escaping () -> Bool = { true },
                            isSelectionCurrent: @escaping () -> Bool = { true },
                            onError: ((String) -> Void)? = nil) -> Task<Void, Never>? {
@@ -662,6 +695,7 @@ enum TemplateRunner {
         return start(template, selection: selection, clipboard: clipboard, ask: ask, complete: complete,
                      resolveMissing: resolveMissing ?? (production ? reviewMissing : nil),
                      reviewMemory: review, reviewMemoryInitially: reviewInitially,
+                     origin: fromNotesCommand ? .notesCommand(target) : .panel,
                      validateDraft: {
                          isSelectionCurrent() && (!production || bridge.readNotesSnapshot().map(target.matches) == true)
                      },

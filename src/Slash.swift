@@ -1223,9 +1223,7 @@ static func performGlobalSlash(_ cmd: SlashCommand, deleteCount: Int,
         // 一次替换命令与内容，避免清空新笔记标题时 Notes 暂时撤掉空草稿的身份。
         defer { NotesCommandExecution.shared.release(suppressUnchangedTarget: true, commandRange: range) }
         #if NC_APP
-        guard let engine = (NSApp.delegate as? AppDelegate)?.engine else { return }
-        engine.stop()
-        let generation = engine.operationGeneration
+        TemplateRunner.cancelNotesCommands(in: target)
         let contextDocument = (target.documentText as NSString).replacingCharacters(
             in: NSRange(location: range.location, length: range.length), with: "")
         let contextTarget = NotesBridge.SelectionSnapshot(element: target.element,
@@ -1233,9 +1231,7 @@ static func performGlobalSlash(_ cmd: SlashCommand, deleteCount: Int,
             noteID: target.noteID, documentText: contextDocument, window: target.window)
         let context = NotesBridge.context(in: contextTarget)?.text ?? ""
         TemplateRunner.runInNotes(template, selection: context, bridge: notes, target: target, replacementRange: range,
-                                 isOperationValid: { engine.operationGeneration == generation }, onError: { error in
-            guard engine.operationGeneration == generation else { return }
-            engine.lastError = error
+                                 fromNotesCommand: true, onError: { error in
             SlashSuggestPanel.shared.showFailure(error, at: target.bounds)
         })
         #endif
@@ -1244,7 +1240,8 @@ static func performGlobalSlash(_ cmd: SlashCommand, deleteCount: Int,
     if case .stopGeneration = cmd.action {
         #if NC_APP
         // 即使删除唯一标题后 Notes 暂时不可读，停止操作也必须立即生效。
-        (NSApp.delegate as? AppDelegate)?.notesResultActionEngine.stop()
+        TemplateRunner.cancelNotesCommands(in: target)
+        (NSApp.delegate as? AppDelegate)?.notesCommandEngine.stopNotesCommand(in: target)
         #endif
     }
     notes.removeSuffix(in: target, characterCount: deleteCount) { current, error in
