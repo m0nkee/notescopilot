@@ -82,9 +82,12 @@ enum LocalMemoryMatching {
     struct Library {
         private let entries: [(record: LocalMemoryRecord, folded: String, profile: Profile)]
         private let frequency: [Term: Int]
+        private let projectLabels: Set<String>
 
         init(_ records: [LocalMemoryRecord]) {
-            entries = records.map { ($0, LocalMemoryRecord.searchText($0.text), Profile($0.text)) }
+            entries = records.map { ($0, LocalMemoryRecord.searchText($0.matchingText), Profile($0.matchingText)) }
+            projectLabels = Set(entries.flatMap { $0.profile.signals.projects })
+                .union(records.compactMap { $0.context?.project.map(Self.projectKey) })
             var frequency: [Term: Int] = [:]
             for entry in entries {
                 for term in entry.profile.terms { frequency[term, default: 0] += 1 }
@@ -94,6 +97,7 @@ enum LocalMemoryMatching {
 
         private func queryProfile(_ text: String) -> Profile {
             var profile = Profile(text)
+            profile.signals.recognizeProjectLabels(projectLabels, in: profile.folded)
             profile.signals = profile.signals.resolvingModelSubjects(in: entries.lazy.map { $0.profile.signals })
             return profile
         }
@@ -173,10 +177,15 @@ enum LocalMemoryMatching {
         func compatible(_ record: LocalMemoryRecord, intent: String, selection: String) -> Bool {
             let task = queryProfile(intent)
             let context = queryProfile(selection)
-            let candidate = Profile(record.text)
+            let candidate = Profile(record.matchingText)
+            if let project = record.context?.project {
+                let effective = task.signals.projects.isEmpty ? context.signals.projects : task.signals.projects
+                guard effective.contains(Self.projectKey(project)) else { return false }
+            }
             let relations = LocalMemoryRelations(candidate.folded)
             guard !task.signals.conflicts(with: candidate.signals, fallback: context.signals),
-                  !LocalMemoryRelations(task.folded).conflicts(with: relations) else { return false }
+                  !LocalMemoryRelations(task.folded).conflicts(with: relations),
+                  !LocalMemorySignals.explicitStyleConflict(task.folded, candidate.folded) else { return false }
             // The current request can prohibit an action in wording that the
             // relation parser cannot attach to a named subject. A positive
             // saved rule must not weaken that explicit restriction.
@@ -185,14 +194,17 @@ enum LocalMemoryMatching {
                task.folded.range(of: #"允许|必须|务必|可以|\b(?:allow|permit|must|required|always)\b"#, options: .regularExpression) != nil {
                 return false
             }
+            if record.scope == .situational, LocalMemorySignals.explicitFactsConflict(task.folded, candidate.folded) { return false }
             return task.signals.changesProject(from: context.signals) ||
                 !LocalMemoryRelations(context.folded).conflicts(with: relations)
         }
 
+        private static func projectKey(_ project: String) -> String { LocalMemoryRecord.searchText(project).lowercased() }
+
         func semanticGrounding(_ record: LocalMemoryRecord, query: String) -> Bool {
             guard query.count >= 6 else { return false }
             let task = queryProfile(query)
-            let candidate = Profile(record.text)
+            let candidate = Profile(record.matchingText)
             let sharedSubject = !task.signals.projects.isDisjoint(with: candidate.signals.projects) ||
                 !task.signals.identifiers.isDisjoint(with: candidate.signals.identifiers)
             if sharedSubject { return task.signals.negative == candidate.signals.negative }
@@ -208,7 +220,7 @@ enum LocalMemoryMatching {
 
         func sharesSubject(_ record: LocalMemoryRecord, query: String) -> Bool {
             let task = queryProfile(query).signals
-            let candidate = Profile(record.text).signals
+            let candidate = Profile(record.matchingText).signals
             return !task.projects.isDisjoint(with: candidate.projects) ||
                 !task.identifiers.isDisjoint(with: candidate.identifiers)
         }
@@ -216,7 +228,7 @@ enum LocalMemoryMatching {
         func sharesFocusedTopic(_ record: LocalMemoryRecord, query: String) -> Bool {
             guard sharesSubject(record, query: query) else { return false }
             let task = queryProfile(query)
-            let candidate = Profile(record.text)
+            let candidate = Profile(record.matchingText)
             guard task.signals.negative == candidate.signals.negative else { return false }
             return task.terms.intersection(candidate.terms).contains { term in
                 term.text.count >= (term.han ? 2 : 4) && frequency[term, default: 0] <= 2 &&

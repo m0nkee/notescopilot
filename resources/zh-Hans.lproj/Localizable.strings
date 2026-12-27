@@ -903,6 +903,7 @@
 "No snippets saved yet." = "还没有保存短句。";
 "No supported local model is configured. You can still manage and copy snippets." = "当前没有受支持的本机模型。你仍可管理和复制短句。";
 "Permanently remove all %lld snippets from Local Memory?" = "从本机记忆永久移除全部 %lld 条短句？";
+"Reset the empty library and cancel pending learning?" = "重置空记忆库并取消尚未完成的学习？";
 "Reload Memory" = "重载记忆";
 "Remember This Text" = "记住这段";
 "Replace your edited draft if generation succeeds?" = "本次生成成功后替换手改稿？";
@@ -987,8 +988,14 @@
 "Situational Memory" = "场景记忆";
 "Memory Category" = "记忆类型";
 "All Snippets" = "全部短句";
+"Project Name (Optional)" = "项目名称（可选）";
+"Set an End Date" = "设置截止日期";
+"Applies Through" = "适用至";
+"Applies through %@" = "适用至 %@";
+"Use 2–30 letters or numbers for the project name. Spaces, dots, hyphens and underscores are allowed." = "项目名称须为 2–30 个字符，可用文字、数字、空格、点、连字符和下划线。";
 "Learned from My Request" = "从我提交的请求学习";
 "Saved Manually" = "手动保存";
+"Available by manual selection only." = "仅可手选使用。";
 "Private snippets require confirmation every time." = "每次使用私密短句都需手选确认。";
 "This category can be used automatically at an approved destination." = "获准的目的地可自动引用此类记忆。";
 "Automatic Memory Settings" = "自动记忆设置";

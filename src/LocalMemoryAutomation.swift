@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import CryptoKit
 import Foundation
 
 @MainActor
@@ -33,6 +34,8 @@ final class LocalMemoryAutomation: ObservableObject {
     private var generation = UUID()
     private var extraction: Task<Void, Never>?
     private var extractionOwner: UUID?
+    private var consolidation: Task<Void, Never>?
+    private var consolidationID: UUID?
     private var locked = false
     private var observers: Set<AnyCancellable> = []
     @Published private(set) var referenceEnabled: Bool
@@ -80,6 +83,7 @@ final class LocalMemoryAutomation: ObservableObject {
         }
         learningEnabled = model != nil
         defaults.set(learningEnabled, forKey: Key.learning)
+        if model != nil { scheduleTidying() }
     }
 
     func setReference(_ enabled: Bool) {
@@ -105,7 +109,9 @@ final class LocalMemoryAutomation: ObservableObject {
         guard let url = URLComponents(string: configuration.baseURL),
               url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
               url.scheme == "https" || (url.scheme == "http" && AIRequestConfiguration.isLoopback(url.host ?? "")) else { return nil }
-        return [configuration.profileIdentity, configuration.baseURL, configuration.model]
+        guard let boundSettings = try? JSONEncoder().encode([configuration.apiKey, configuration.systemPrompt]) else { return nil }
+        let fingerprint = SHA256.hash(data: boundSettings).map { String(format: "%02x", $0) }.joined()
+        return [configuration.profileIdentity, configuration.baseURL, fingerprint, configuration.model]
     }
 
     func isAuthorized(_ configuration: AIRequestConfiguration) -> Bool {
@@ -123,6 +129,10 @@ final class LocalMemoryAutomation: ObservableObject {
                    offlineDraft: Bool = false, store: LocalMemoryStore? = nil) async -> [LocalMemoryRecall.Match] {
         guard referenceEnabled, !locked, !Task.isCancelled, Self.allowsMemory(intent),
               offlineDraft || configuration.map(isAuthorized) == true else { return [] }
+        if source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           intent.trimmingCharacters(in: .whitespacesAndNewlines).range(
+            of: #"^(?:/[^\s]{1,24}|润色|翻译|解释|改写|polish|translate|explain|rewrite)[。.！!]?$"#,
+            options: [.regularExpression, .caseInsensitive]) != nil { return [] }
         let store = Self.resolveStore(store)
         guard let snapshot = try? await store.snapshot() else { return [] }
         let matches = await recall.matches(snapshot, intent: intent, source: source)
@@ -132,10 +142,15 @@ final class LocalMemoryAutomation: ObservableObject {
         return matches
     }
 
-    private static func allowsMemory(_ intent: String) -> Bool {
+    static func allowsMemory(_ intent: String) -> Bool {
         let chinese = #"(?:不用|不使用|无需|不引用|不要|不得|禁止|别|请勿|跳过|忽略|停用|关闭|禁用)(?:再|使用|引用|自动引用|自动使用|保存|学习|记住)?(?:本机|自动|已保存的|任何|之前的)*记忆|(?:不要|不再|禁止|别|停用|关闭|禁用)(?:自动|本机)?学习|(?:仅|只)(?:需|要)?(?:使用|依据|根据|处理)(?:我提供的|给定的)?原文|逐字|一字不(?:改|差)|原样(?:照抄|输出|转录|保留|复制)|照录|照抄"#
         let english = #"\b(?:no|without) (?:any |saved |automatic )*memory\b|\b(?:ignore|skip|disable|turn off|do not use|don't use) (?:my |any |saved |automatic )*(?:memory|preferences|learning)\b|\b(?:do not|don't) learn\b|\b(?:use|include|process) (?:only|just) (?:the )?(?:original|source) (?:text|material)\b|\bverbatim\b|\bword[ -]for[ -]word\b|\b(?:copy|transcribe|reproduce) (?:it |this |the text )?exactly\b"#
         return intent.range(of: chinese + "|" + english, options: [.regularExpression, .caseInsensitive]) == nil
+    }
+
+    static func refersToEarlierDraft(_ intent: String) -> Bool {
+        intent.range(of: #"上一稿|上一版|前稿|上一次的稿|刚才的稿|\b(?:previous|earlier|last|this) draft\b"#,
+                     options: [.regularExpression, .caseInsensitive]) != nil
     }
 
     func beginLearning(_ submitted: String?, owner: UUID, store: LocalMemoryStore? = nil) async -> LearningTicket? {
@@ -165,6 +180,7 @@ final class LocalMemoryAutomation: ObservableObject {
                 guard generation == ticket.generation else { return }
                 learningStatus = L10n.text("Saved a preference from your submitted request.")
                 NotificationCenter.default.post(name: Self.memoryChanged, object: nil, userInfo: ["ids": Set<UUID>()])
+                scheduleTidying(store: ticket.store)
             } catch let error as LocalMemoryError where [.conflict, .duplicate, .full].contains(error) {
                 if generation == ticket.generation { learningStatus = L10n.text("Memory changed or already has this preference.") }
             } catch {
@@ -176,7 +192,34 @@ final class LocalMemoryAutomation: ObservableObject {
     func cancelLearning() {
         generation = UUID()
         extraction?.cancel()
+        consolidation?.cancel()
+        consolidation = nil
+        consolidationID = nil
         Task { await recall.clear() }
+    }
+
+    func scheduleTidying(store: LocalMemoryStore? = nil) {
+        guard learningEnabled, !locked else { return }
+        consolidation?.cancel()
+        let id = UUID()
+        consolidationID = id
+        let store = Self.resolveStore(store)
+        consolidation = Task(priority: .utility) {
+            defer {
+                if consolidationID == id { consolidation = nil; consolidationID = nil }
+            }
+            do {
+                try await Task.sleep(for: .seconds(2))
+                guard extraction == nil, learningEnabled, !locked else { return }
+                let before = try await store.snapshot()
+                guard let revision = before.revision, before.items.count > 1, consolidationID == id else { return }
+                try Task.checkCancellation()
+                let after = try await store.commit(.tidy, expected: revision)
+                guard after.revision != revision else { return }
+                let deleted = Set(before.items.map(\.id)).subtracting(after.items.map(\.id))
+                NotificationCenter.default.post(name: Self.memoryChanged, object: nil, userInfo: ["ids": deleted])
+            } catch { return }
+        }
     }
 
     func cancelLearning(owner: UUID) {

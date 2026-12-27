@@ -26,6 +26,9 @@ struct SQLiteMemoryFixture {
                 ("以后英文邮件都先说结论", .global),
                 ("我通常偏好用短句分点写。", .global),
                 ("我平时偏好简短段落。", .global),
+                ("I prefer concise punctuation and brief reports.", .global),
+                ("以后为青屿项目都先写摘要。", .situational),
+                ("I prefer short reports for Quartz project.", .situational),
                 ("给远海项目写周报时，固定先列风险", .situational)
             ]
             for (statement, expected) in cases {
@@ -93,9 +96,13 @@ struct SQLiteMemoryFixture {
         let global = try await store.commit(.learn("I prefer concise bullet points.", scope: .global), expected: old.revision)
         precondition(global.items[0].wasLearned)
         try await reject(.duplicate) {
-            try await otherWindow.commit(.learn("I prefer concise bullet points", scope: .global), expected: global.revision)
+            try await otherWindow.commit(.learn("I prefer concise bullet points.", scope: .global), expected: global.revision)
         }
-        let added = try await store.commit(.add("松湾项目交付节点用表格记录。", scope: .situational), expected: global.revision)
+        let variants = try await otherWindow.commit(.learn("I prefer concise bullet points", scope: .global), expected: global.revision)
+        precondition(variants.items.count == global.items.count + 1)
+        let tidied = try await store.commit(.tidy, expected: variants.revision)
+        precondition(tidied.items == global.items)
+        let added = try await store.commit(.add("松湾项目交付节点用表格记录。", scope: .situational), expected: tidied.revision)
         let recall = LocalMemoryRecall()
         let used = await recall.matches(added, intent: "给松湾项目整理交付节点", source: "")
         precondition(Set(used.map(\.record.scope)) == [.global, .situational])
@@ -146,12 +153,44 @@ struct SQLiteMemoryFixture {
         precondition(LocalMemoryOllama.validatedScope(good, statement: sample) == .global)
         precondition([extra, duplicate, wrongType].allSatisfy { LocalMemoryOllama.validatedScope($0, statement: sample) == nil })
         let mixed = "我偏好简短的审阅报告，家人姓名是合成葵木，住在合成滩涂东巷。"
-        let variations = [mixed, "我偏好简短段落并且葵木是我妹妹", "I prefer short paragraphs my sister is Coal", "I prefer short paragraphs\nStreet names follow"]
+        let variations = [mixed, "我偏好简短段落并且葵木是我妹妹", "I prefer short paragraphs my sister is Coal", "I prefer short paragraphs\nStreet names follow",
+                          "以后为我乳腺癌项目都先写摘要。", "I prefer short reports for My Bipolar project."]
         precondition(variations.allSatisfy { LocalMemoryExtraction.statement($0) == nil })
         try await reject(.conflict) { try await store.commit(.learn(mixed, scope: .global), expected: cleared.revision) }
         let oldUnsafe = LocalMemoryRecord(text: mixed, scope: .global, learned: true)
         let filtered = await recall.matches(.init(revision: UUID(), items: [oldUnsafe]), intent: "Write a report", source: "")
         precondition(filtered.isEmpty, "An unsafe record from an older candidate could still be sent")
+        let namedPreference = "在皓桐项目，我习惯用表格记录配件验收。"
+        precondition(LocalMemoryExtraction.statement(namedPreference) == namedPreference)
+        let masked = LocalMemoryExtraction.modelInput(for: namedPreference)
+        precondition(masked == "在MX项目，我习惯用表格记录配件验收。")
+        let learnedScope = try await store.commit(.learn(namedPreference, scope: .situational), expected: cleared.revision)
+        let learnedMatch = await recall.matches(learnedScope, intent: "整理皓桐项目配件验收表格。", source: "")
+        precondition(learnedMatch.map(\.record) == learnedScope.items && learnedScope.items.first?.context?.project == "皓桐")
+        let cleaned = try await store.commit(.clear, expected: learnedScope.revision)
+        let sameText = "交接清单须双签。"
+        let current = LocalMemoryContext(project: "项目甲", validThrough: nil)!
+        let past = LocalMemoryContext(project: "项目乙", validThrough: Date(timeIntervalSince1970: 1))!
+        let scoped = try await store.commit(.add(sameText, scope: .situational, context: current), expected: cleaned.revision)
+        let scopes = try await otherWindow.commit(.add(sameText, scope: .situational, context: past), expected: scoped.revision)
+        let polished = await recall.matches(scopes, intent: "整理项目甲的交接清单", source: "")
+        let expired = await recall.matches(scopes, intent: "整理项目乙的交接清单", source: "")
+        precondition(polished.map(\.record) == scoped.items && expired.isEmpty)
+        precondition(scopes.items.count == 2 && (try? sql(db(directory), "PRAGMA user_version")) == "2")
+        let unchanged = try await store.commit(.tidy, expected: scopes.revision)
+        precondition(unchanged == scopes, "Idle compaction touched manually scoped and expired records")
+
+        let rollbackDirectory = root.appendingPathComponent("ContextRollback")
+        let rollbackStore = makeStore(rollbackDirectory)
+        let baseline = try await rollbackStore.commit(.add(sameText), expected: nil)
+        await rollbackStore.onMigration { progress in
+            if progress == .mutating { throw LocalMemoryError.diskFull }
+        }
+        try await reject(.diskFull) {
+            try await rollbackStore.commit(.add(sameText, scope: .situational, context: current), expected: baseline.revision)
+        }
+        try await expect(makeStore(rollbackDirectory).snapshot(), baseline)
+        precondition((try? sql(db(rollbackDirectory), "PRAGMA user_version")) == "1", "Failed upgrade changed the schema fence")
         print("Adaptive rows: private default, typed recall, stale extraction/clear fencing; system vectors \(languages)")
     }
 

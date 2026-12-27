@@ -3,7 +3,7 @@ import Foundation
 /// Explicit constraints are independent of lexical overlap. Only patterns that
 /// identify an object or a written constraint participate in these checks.
 struct LocalMemorySignals {
-    let projects: Set<String>
+    private(set) var projects: Set<String>
     let identifiers: Set<String>
     let versions: Set<String>
     let environments: Set<String>
@@ -161,6 +161,13 @@ struct LocalMemorySignals {
         return resolved
     }
 
+    mutating func recognizeProjectLabels(_ labels: Set<String>, in text: String) {
+        for label in labels {
+            let pattern = #"(?<![a-z0-9])"# + NSRegularExpression.escapedPattern(for: label) + #"(?![a-z0-9])"#
+            if text.range(of: pattern, options: .regularExpression) != nil { projects.insert(label) }
+        }
+    }
+
     private static func disjoint(_ left: Set<String>, _ right: Set<String>) -> Bool {
         !left.isEmpty && !right.isEmpty && left.isDisjoint(with: right)
     }
@@ -217,6 +224,35 @@ struct LocalMemorySignals {
         let dates = fragments(englishDatePattern, in: versionless) + fragments(relativeDatePattern, in: text)
         let originalIDs = fragments(identifierPattern, in: LocalMemoryRelations.withoutScalars(widthFolded)).filter { !$0.contains(" ") }
         return Facts(measures: measures + hanMeasures, dates: dates, identifiers: originalIDs.sorted())
+    }
+
+    private static let comparableAmount = try! NSRegularExpression(pattern:
+        #"(?:[$€£¥￥]|\b(?:usd|eur|cad|cny|rmb|gbp|jpy)\s*)\s*[0-9][0-9.,]*|[0-9][0-9.,]*\s*(?:美元|加元|人民币|元|欧元|英镑|日元|公斤|千克|克|分钟|小时|件|台|箱|托|%|\b(?:usd|eur|cad|cny|rmb|gbp|jpy|kg|mg|lbs?|hours?|units?)\b)"#)
+    private static let namedParty = try! NSRegularExpression(pattern: #"[甲乙丙丁]方|\bparty\s+[a-d]\b"#)
+
+    static func explicitFactsConflict(_ current: String, _ saved: String) -> Bool {
+        func amounts(_ text: String) -> Set<String> {
+            Set(fragments(comparableAmount, in: LocalMemoryRelations.canonicalScalars(text)).map {
+                replacing(whitespace, in: $0, with: "")
+            })
+        }
+        let currentAmounts = amounts(current), savedAmounts = amounts(saved)
+        if disjoint(currentAmounts, savedAmounts) { return true }
+        let currentParties = Set(fragments(namedParty, in: current)), savedParties = Set(fragments(namedParty, in: saved))
+        return currentParties.count == 1 && savedParties.count == 1 && disjoint(currentParties, savedParties)
+    }
+
+    static func explicitStyleConflict(_ current: String, _ saved: String) -> Bool {
+        let pairs = [
+            (#"简短|简明|精简|\b(?:concise|brief|short)\b"#, #"详尽|详细|全面展开|\b(?:detailed|comprehensive|in depth)\b"#),
+            (#"(?:只用|改用|使用|写成|用)表格|\b(?:use|only as|as a) tables?\b"#, #"(?:只用|改用|使用|写成|用)(?:纯文本|段落)|\b(?:use|only as|as) (?:plain text|paragraphs)\b"#)
+        ]
+        return pairs.contains { first, second in
+            let left = current.range(of: first, options: .regularExpression) != nil
+            let right = current.range(of: second, options: .regularExpression) != nil
+            guard left != right else { return false }
+            return saved.range(of: left ? second : first, options: .regularExpression) != nil
+        }
     }
 
     private struct Recipient: Equatable {

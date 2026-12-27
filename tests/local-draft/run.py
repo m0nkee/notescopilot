@@ -114,6 +114,8 @@ def run(output, fixture, shared_memory=False):
                         (work / "extraction-started").touch()
                         wait.wait(1)
                     classification = {"scope": "global", "quote": statement}
+                    if statement == "I prefer formal headings for weekly reports.":
+                        classification["action"] = "forget"
                     response = {"response": json.dumps(classification), "done": True}
                 payload = json.dumps(response).encode()
                 self.send_response(200)
@@ -152,6 +154,7 @@ def run(output, fixture, shared_memory=False):
             shutil.copy2(ROOT / "tools/AppDelegateStub.swift", work)
             shutil.copy2(ROOT / "tests/local-draft/Fixture.swift", work)
             shutil.copy2(ROOT / "tests/local-draft/SlashAcceptance.swift", work)
+            shutil.copy2(ROOT / "tests/local-draft/SharedMemory.swift", work)
             shutil.copy2(ROOT / "tests/local-draft/LegacyMemoryFixture.swift", work)
             sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
             sources = [str(p) for p in sorted((work / "src").glob("*.swift")) if p.name != "main.swift"]
@@ -162,7 +165,7 @@ def run(output, fixture, shared_memory=False):
                 delegate, marker, _ = (work / "src" / "main.swift").read_text().partition("// MARK: - 入口")
                 assert marker
                 (work / "AppDelegate.swift").write_text(delegate)
-                test_sources = [str(ROOT / "tests" / "local-draft" / name) for name in ("SharedMemory.swift", "LegacyMemoryFixture.swift")]
+                test_sources = [str(work / name) for name in ("SharedMemory.swift", "LegacyMemoryFixture.swift")]
             subprocess.run(["swiftc", "-parse-as-library", "-D", "NC_LOCAL_DRAFT_TEST", "-D", "NC_APP_TEST",
                             *flags,
                             "-sdk", sdk, "-target", "arm64-apple-macos13", "-module-cache-path", str(work / "modules"),

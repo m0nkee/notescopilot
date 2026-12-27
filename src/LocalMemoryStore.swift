@@ -4,7 +4,7 @@ import Foundation
 import Security
 
 enum LocalMemoryError: LocalizedError, Equatable {
-    case blank, tooLong, duplicate, full, conflict, keyUnavailable, corrupt, futureVersion, readFailed, writeFailed, diskFull
+    case blank, tooLong, duplicate, full, conflict, invalidContext, keyUnavailable, corrupt, futureVersion, readFailed, writeFailed, diskFull
 
     var errorDescription: String? {
         switch self {
@@ -13,6 +13,7 @@ enum LocalMemoryError: LocalizedError, Equatable {
         case .duplicate: return L10n.text("This snippet is already saved.")
         case .full: return L10n.text("The memory library already contains 100 snippets.")
         case .conflict: return L10n.text("Memory changed in another window. Review the latest version before saving.")
+        case .invalidContext: return L10n.text("Use 2–30 letters or numbers for the project name. Spaces, dots, hyphens and underscores are allowed.")
         case .keyUnavailable: return L10n.text("The local memory key is unavailable. Unlock the keychain and try again.")
         case .corrupt: return L10n.text("The encrypted memory file could not be verified.")
         case .futureVersion: return L10n.text("This memory file requires a newer NotesCopilot version.")
@@ -35,6 +36,25 @@ enum LocalMemoryScope: String, Codable, CaseIterable, Sendable {
     }
 }
 
+struct LocalMemoryContext: Codable, Equatable, Hashable, Sendable {
+    let project: String?
+    let validThrough: Date?
+
+    init?(project: String, validThrough: Date?) {
+        let normalized = project.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping
+        guard !normalized.isEmpty || validThrough != nil else { return nil }
+        guard normalized.isEmpty || (2...30).contains(normalized.count), normalized.utf8.count <= 120,
+              normalized.range(of: #"^[\p{L}\p{M}\p{N} _.-]*$"#, options: .regularExpression) != nil,
+              validThrough?.timeIntervalSinceReferenceDate.isFinite != false else { return nil }
+        self.project = normalized.isEmpty ? nil : normalized
+        self.validThrough = validThrough
+    }
+
+    var isCurrent: Bool {
+        validThrough.map { $0 >= Calendar.current.startOfDay(for: .now) } ?? true
+    }
+}
+
 struct LocalMemoryRecord: Codable, Equatable, Identifiable, Sendable {
     let id: UUID
     let text: String
@@ -43,18 +63,29 @@ struct LocalMemoryRecord: Codable, Equatable, Identifiable, Sendable {
     // Optional keys keep v2.22 rows readable without touching their ciphertext.
     private let classification: LocalMemoryScope?
     private let learned: Bool?
+    let context: LocalMemoryContext?
     var scope: LocalMemoryScope { classification ?? .privateOnly }
     var wasLearned: Bool { learned == true }
 
     init(id: UUID = UUID(), text: String, updatedAt: Date = .now, revision: UUID = UUID(),
-         scope: LocalMemoryScope = .privateOnly, learned: Bool = false) {
+         scope: LocalMemoryScope = .privateOnly, learned: Bool = false, context: LocalMemoryContext? = nil) {
         self.id = id
         self.text = text
         self.updatedAt = updatedAt
         self.revision = revision
         classification = scope == .privateOnly ? nil : scope
         self.learned = learned ? true : nil
+        self.context = context
     }
+
+    struct Identity: Hashable {
+        let text: String
+        let scope: LocalMemoryScope
+        let context: LocalMemoryContext?
+    }
+
+    var identity: Identity { Identity(text: text, scope: scope, context: context) }
+    var matchingText: String { context?.project.map { "「\($0)」 project · \(text)" } ?? text }
 
     static func normalized(_ text: String) throws -> String {
         let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping
@@ -80,9 +111,10 @@ struct LocalMemorySnapshot: Codable, Equatable, Sendable {
 }
 
 enum LocalMemoryChange: Sendable {
-    case add(String, scope: LocalMemoryScope = .privateOnly)
-    case edit(UUID, String, scope: LocalMemoryScope? = nil)
+    case add(String, scope: LocalMemoryScope = .privateOnly, context: LocalMemoryContext? = nil)
+    case edit(UUID, String, scope: LocalMemoryScope? = nil, context: LocalMemoryContext? = nil)
     case learn(String, scope: LocalMemoryScope), delete(UUID), clear
+    case tidy
 }
 
 actor LocalMemoryStore {
@@ -204,7 +236,7 @@ actor LocalMemoryStore {
         switch mutation {
         case .add(let record): return LocalMemorySnapshot(revision: UUID(), items: [record])
         case .clear: return LocalMemorySnapshot(revision: UUID(), items: [])
-        case .edit, .delete: throw LocalMemoryError.conflict
+        case .edit, .delete, .tidy: throw LocalMemoryError.conflict
         }
     }
 
@@ -262,39 +294,61 @@ actor LocalMemoryStore {
         guard current.revision == expected else { throw LocalMemoryError.conflict }
         let items = current.items
         switch change {
-        case .add(let text, let scope):
+        case .add(let text, let scope, let context):
             guard items.count < 100 else { throw LocalMemoryError.full }
             let normalized = try LocalMemoryRecord.normalized(text)
-            guard !items.contains(where: { $0.text == normalized }) else { throw LocalMemoryError.duplicate }
-            return .add(LocalMemoryRecord(text: normalized, scope: scope))
+            let record = LocalMemoryRecord(text: normalized, scope: scope, context: scope == .situational ? context : nil)
+            guard !items.contains(where: { $0.identity == record.identity }) else { throw LocalMemoryError.duplicate }
+            return .add(record)
         case .learn(let text, let scope):
             try Task.checkCancellation()
             guard scope != .privateOnly, LocalMemoryExtraction.statement(text) == text,
                   LocalMemoryExtraction.scope(of: text, model: scope) == scope else { throw LocalMemoryError.conflict }
             guard items.count < 100 else { throw LocalMemoryError.full }
             let normalized = try LocalMemoryRecord.normalized(text)
-            guard !items.contains(where: { Self.learningIdentity($0.text) == Self.learningIdentity(normalized) }) else {
+            guard !items.contains(where: {
+                $0.text == normalized || (!$0.wasLearned && Self.learningIdentity($0.text) == Self.learningIdentity(normalized))
+            }) else {
                 throw LocalMemoryError.duplicate
             }
-            return .add(LocalMemoryRecord(text: normalized, scope: scope, learned: true))
-        case .edit(let id, let text, let scope):
+            return .add(LocalMemoryRecord(text: normalized, scope: scope, learned: true,
+                                          context: LocalMemoryExtraction.context(of: normalized, scope: scope)))
+        case .edit(let id, let text, let scope, let context):
             guard let index = items.firstIndex(where: { $0.id == id }) else { throw LocalMemoryError.conflict }
             let normalized = try LocalMemoryRecord.normalized(text)
-            guard !items.contains(where: { $0.id != id && $0.text == normalized }) else { throw LocalMemoryError.duplicate }
-            return .edit(index, LocalMemoryRecord(id: id, text: normalized, scope: scope ?? items[index].scope))
+            let current = items[index]
+            let category = scope ?? current.scope
+            let contextual = category == .situational ? (scope == nil ? current.context : context) : nil
+            let record = LocalMemoryRecord(id: id, text: normalized, scope: category, learned: current.wasLearned, context: contextual)
+            if record.identity == current.identity { return .tidy([]) }
+            guard !items.contains(where: { $0.id != id && $0.identity == record.identity }) else { throw LocalMemoryError.duplicate }
+            return .edit(index, record)
         case .delete(let id):
             guard let index = items.firstIndex(where: { $0.id == id }) else { throw LocalMemoryError.conflict }
             return .delete(index)
         case .clear:
             return .clear
+        case .tidy:
+            try Task.checkCancellation()
+            var seen: Set<LocalMemoryRecord.Identity> = []
+            let remove = items.indices.reversed().filter { index in
+                let item = items[index]
+                guard item.wasLearned, LocalMemoryExtraction.permitsRecall(item) else { return false }
+                return !seen.insert(Self.learningKey(item)).inserted
+            }
+            return .tidy(Array(remove.reversed()))
         }
+    }
+
+    static func learningKey(_ item: LocalMemoryRecord) -> LocalMemoryRecord.Identity {
+        .init(text: learningIdentity(item.text), scope: item.scope, context: item.context)
     }
 
     private static func learningIdentity(_ text: String) -> String {
         // Coalesce presentation-only duplicates without rewriting any item or
         // normalizing case, digits, negation, subjects, or internal punctuation.
-        text.trimmingCharacters(in: CharacterSet(charactersIn: ".。"))
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        let prose = text.last.map { ".。".contains($0) } == true ? String(text.dropLast()) : text
+        return prose.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
     }
 
     private func importSnapshot(_ snapshot: LocalMemorySnapshot, database: LocalMemoryDatabase,

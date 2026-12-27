@@ -441,6 +441,11 @@ final class SelectionAIRequest {
         return answeredConfiguration != configuration || configuration.flatMap(LocalMemoryAutomation.shared.approval) != answeredAutomaticApproval
     }
 
+    func priorDraftRequiresReview(for instruction: String) -> Bool {
+        priorDraftRequiresReview || (answeredAutomaticApproval != nil && !LocalMemoryAutomation.allowsMemory(instruction) &&
+            LocalMemoryAutomation.refersToEarlierDraft(instruction))
+    }
+
     private func replayable(_ history: [ChatMessageRecord], for configuration: AIRequestConfiguration?) -> [ChatMessageRecord] {
         let approval = configuration.flatMap(LocalMemoryAutomation.shared.approval)
         return history.filter { $0.canReplay(under: approval) }
@@ -452,7 +457,9 @@ final class SelectionAIRequest {
              reference: @escaping () throws -> ExplainReference = { .init() }) {
         var history: [ChatMessageRecord] = []
         if followUp { history = historyForFollowUp() }
-        let wrapsContext = !followUp || history.isEmpty
+        let permitsDerivedHistory = LocalMemoryAutomation.allowsMemory(instruction)
+        if !permitsDerivedHistory { history.removeAll { $0.automaticApproval != nil } }
+        let wrapsContext = !followUp || history.isEmpty || !permitsDerivedHistory
         let user = AIService.selectionUserMessage(instruction: instruction,
                                                   context: wrapsContext ? (selection?.text ?? "") : "")
         submit(Prompt(instruction: instruction, history: history, user: user, wrapsContext: wrapsContext),
@@ -526,7 +533,10 @@ final class SelectionAIRequest {
                 }
                 let context = prompt.wrapsContext ? selection.text : ""
                 let fields = try reference()
-                var history = self.replayable(prompt.history, for: configuration)
+                let permitsDerivedHistory = LocalMemoryAutomation.allowsMemory(prompt.instruction)
+                var history = self.replayable(prompt.history, for: configuration).filter {
+                    permitsDerivedHistory || $0.automaticApproval == nil
+                }
                 let inheritedAutomatic = history.contains { $0.automaticApproval != nil }
                 let ordinaryApproval = memory == nil && (!matches.isEmpty || inheritedAutomatic) ? approval : nil
                 if let draft = memory?.previousDraft {
@@ -1505,14 +1515,15 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     private func submit(_ action: SelectionQuickAction, instruction: String, followUp: Bool, authored: Bool = false) {
-        let shouldReview = reviewMemoryOnNextAction || (followUp && request.priorDraftRequiresReview)
+        let reviewDraft = followUp && request.priorDraftRequiresReview(for: instruction)
+        let shouldReview = reviewMemoryOnNextAction || reviewDraft
         reviewMemoryOnNextAction = false
         let allowAutomatic = !skipAutomaticMemory
         skipAutomaticMemory = false
         if shouldReview {
             let reference = action.titleKey == "Explain" && !isStandaloneSession ? explainPreview : .init()
             chooseMemory(instruction: instruction, reference: reference,
-                         previousDraft: followUp && request.priorDraftRequiresReview ? result : nil,
+                         previousDraft: reviewDraft ? result : nil,
                          history: followUp ? request.historyForFollowUp() : []) {
                 [weak self] permit, valid in
                 self?.send(action, instruction: instruction, followUp: followUp, memory: permit,

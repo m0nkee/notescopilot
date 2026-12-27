@@ -495,7 +495,7 @@ struct PanelView: View {
     }
 
     private func submitPrompt(_ submitted: String, authored: Bool = true) {
-        let previous = engine.previousMemoryDraft
+        let previous = engine.previousDraftForReview(task: submitted)
         let shouldReview = reviewMemoryOnNextAction || previous != nil
         reviewMemoryOnNextAction = false
         let allowAutomatic = !skipAutomaticMemory
@@ -528,7 +528,7 @@ struct PanelView: View {
             guard engine.operationGeneration == generation, !engine.busy, engine.noteContext == source,
                   engine.contextSource == sourceName, engine.images.map(\.id) == imageIDs,
                   engine.outgoingHistory == history, engine.continuous == continuous, prompt == currentPrompt,
-                  engine.previousMemoryDraft == previous,
+                  engine.previousDraftForReview(task: submitted) == previous,
                   engine.nextWriteTarget.map({ live in writeTarget.map(live.sharesHostCapture) == true }) ?? (writeTarget == nil),
                   writeTarget.map({ $0.isCurrentForReview(panelIsKey: true) }) != false,
                   (try? AIRequestConfiguration.current()) == configuration else {

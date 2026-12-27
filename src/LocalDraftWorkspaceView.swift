@@ -254,7 +254,7 @@ struct LocalDraftWorkspaceView: View {
                 }
                 if !suggested.isEmpty && !browse.isEmpty { Divider() }
                 ForEach(browse) { record in recordRow(record) }
-                if session.isManager && !snapshot.items.isEmpty {
+                if session.isManager && (!snapshot.items.isEmpty || automation.learningEnabled) {
                     Button(L10n.text("Clear All Snippets…"), action: session.requestClearMemory)
                         .disabled(session.memoryBusy)
                 }
@@ -300,8 +300,15 @@ struct LocalDraftWorkspaceView: View {
         VStack(alignment: .leading, spacing: 2) {
             Text(verbatim: record.text).frame(maxWidth: .infinity, alignment: .leading)
             let origin = L10n.text(record.wasLearned ? "Learned from My Request" : "Saved Manually")
-            Text([record.scope.title, origin, reason].compactMap { $0 }.joined(separator: " · "))
+            Text([record.scope.title, record.context?.project, origin, reason].compactMap { $0 }.joined(separator: " · "))
                 .font(.caption2).foregroundStyle(.secondary)
+            if record.wasLearned && record.scope != .privateOnly && !LocalMemoryExtraction.permitsRecall(record) {
+                Text(L10n.text("Available by manual selection only.")).font(.caption2).foregroundStyle(.secondary)
+            }
+            if let date = record.context?.validThrough {
+                Text(L10n.format("Applies through %@", date.formatted(date: .abbreviated, time: .omitted)))
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -322,6 +329,19 @@ struct LocalDraftWorkspaceView: View {
                 Picker(L10n.text("Memory Category"), selection: Binding(get: { editor.scope }, set: session.updateEditorScope)) {
                     ForEach(LocalMemoryScope.allCases, id: \.self) { Text($0.title).tag($0) }
                 }.accessibilityIdentifier("localMemory.scope")
+                if editor.scope == .situational {
+                    TextField(L10n.text("Project Name (Optional)"), text: Binding(get: { editor.project }, set: {
+                        session.updateEditorContext(project: $0)
+                    })).accessibilityIdentifier("localMemory.project")
+                    Toggle(L10n.text("Set an End Date"), isOn: Binding(get: { editor.validThrough != nil }, set: { enabled in
+                        session.updateEditorContext(through: enabled ? .now : nil)
+                    }))
+                    if let date = editor.validThrough {
+                        DatePicker(L10n.text("Applies Through"), selection: Binding(get: { date }, set: {
+                            session.updateEditorContext(through: $0)
+                        }), displayedComponents: .date)
+                    }
+                }
                 Text(L10n.text(editor.scope == .privateOnly ? "Private snippets require confirmation every time." :
                                 "This category can be used automatically at an approved destination."))
                     .font(.caption).foregroundStyle(.secondary)
@@ -493,7 +513,8 @@ struct LocalDraftWorkspaceView: View {
             question = L10n.format("Delete this snippet? %@", record.text)
             action = L10n.text("Delete")
         case .clear(let count, _):
-            question = L10n.format("Permanently remove all %lld snippets from Local Memory?", Int64(count))
+            question = count == 0 ? L10n.text("Reset the empty library and cancel pending learning?") :
+                L10n.format("Permanently remove all %lld snippets from Local Memory?", Int64(count))
             action = L10n.text("Clear All Snippets")
         }
         return VStack(alignment: .leading, spacing: 5) {

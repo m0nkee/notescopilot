@@ -18,7 +18,7 @@ final class LocalDraftSession: ObservableObject {
     }
 
     enum Confirmation: Equatable {
-        case replaceDraft, discardDraft, delete(LocalMemoryRecord), clear(count: Int, revision: UUID)
+        case replaceDraft, discardDraft, delete(LocalMemoryRecord), clear(count: Int, revision: UUID?)
     }
 
     struct Editor {
@@ -26,6 +26,8 @@ final class LocalDraftSession: ObservableObject {
         let expected: UUID?
         var text: String
         var scope: LocalMemoryScope
+        var project: String
+        var validThrough: Date?
         var rebased = false
     }
 
@@ -215,7 +217,8 @@ final class LocalDraftSession: ObservableObject {
     func beginEdit(_ record: LocalMemoryRecord? = nil, startingWith text: String? = nil) {
         guard !memoryBusy, let snapshot else { return }
         editor = Editor(record: record, expected: snapshot.revision, text: text ?? record?.text ?? original ?? "",
-                        scope: record?.scope ?? .privateOnly)
+                        scope: record?.scope ?? .privateOnly, project: record?.context?.project ?? "",
+                        validThrough: record?.context?.validThrough)
         duplicate = nil
         confirmation = nil
     }
@@ -229,6 +232,12 @@ final class LocalDraftSession: ObservableObject {
     func updateEditorScope(_ scope: LocalMemoryScope) {
         guard !memoryBusy else { return }
         editor?.scope = scope
+        duplicate = nil
+    }
+
+    func updateEditorContext(project: String? = nil, through date: Date? = nil) {
+        guard !memoryBusy else { return }
+        if let project { editor?.project = project } else { editor?.validThrough = date }
         duplicate = nil
     }
 
@@ -257,27 +266,44 @@ final class LocalDraftSession: ObservableObject {
         }
         do {
             let proposal = try LocalMemoryRecord.normalized(editor.text)
+            let context = try Self.context(for: editor)
+            if let record = editor.record, record.text == proposal, record.scope == editor.scope, record.context == context {
+                cancelEditor()
+                return
+            }
+            let comparable = snapshot.items.filter { $0.scope == editor.scope && $0.context == context }
             if proposal != editor.record?.text,
-               let duplicate = LocalMemoryMatching.duplicate(of: proposal, in: snapshot.items, excluding: editor.record?.id) {
+               let duplicate = LocalMemoryMatching.duplicate(of: proposal, in: comparable, excluding: editor.record?.id) {
                 self.duplicate = duplicate
                 memoryError = nil
                 return
             }
-            persistEditor(editor)
+            try persistEditor(editor)
         } catch {
             memoryError = error.localizedDescription
         }
     }
 
-    private func persistEditor(_ editor: Editor) {
-        let change = editor.record.map { LocalMemoryChange.edit($0.id, editor.text, scope: editor.scope) }
-            ?? .add(editor.text, scope: editor.scope)
+    private static func context(for editor: Editor) throws -> LocalMemoryContext? {
+        guard editor.scope == .situational else { return nil }
+        let project = editor.project.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !project.isEmpty || editor.validThrough != nil else { return nil }
+        guard let context = LocalMemoryContext(project: project, validThrough: editor.validThrough) else {
+            throw LocalMemoryError.invalidContext
+        }
+        return context
+    }
+
+    private func persistEditor(_ editor: Editor) throws {
+        let context = try Self.context(for: editor)
+        let change = editor.record.map { LocalMemoryChange.edit($0.id, editor.text, scope: editor.scope, context: context) }
+            ?? .add(editor.text, scope: editor.scope, context: context)
         commit(change, expected: editor.expected, affected: Set([editor.record?.id].compactMap { $0 }))
     }
 
     func keepBothSnippets() {
         guard let duplicate, !duplicate.exact, let editor, editorIsCurrent else { return }
-        persistEditor(editor)
+        do { try persistEditor(editor) } catch { memoryError = error.localizedDescription }
     }
 
     func updateExistingSnippet() {
@@ -323,7 +349,8 @@ final class LocalDraftSession: ObservableObject {
             memoryError = L10n.text("This snippet was deleted. Copy your changes or start a new snippet.")
             return
         }
-        self.editor = Editor(record: latest, expected: snapshot.revision, text: editor.text, scope: editor.scope, rebased: true)
+        self.editor = Editor(record: latest, expected: snapshot.revision, text: editor.text, scope: editor.scope,
+                             project: editor.project, validThrough: editor.validThrough, rebased: true)
         duplicate = nil
         memoryError = nil
     }
@@ -338,6 +365,11 @@ final class LocalDraftSession: ObservableObject {
             do {
                 let latest = try await store.commit(change, expected: expected)
                 LocalMemoryAutomation.shared.fenceEarlierDrafts()
+                if case .clear = change {
+                    LocalMemoryAutomation.shared.cancelLearning()
+                } else {
+                    LocalMemoryAutomation.shared.scheduleTidying(store: store)
+                }
                 NotificationCenter.default.post(name: Self.memoryChanged, object: self, userInfo: ["ids": affected])
                 guard let self, self.lifetime == lifetime else { return }
                 self.memoryBusy = false
@@ -549,8 +581,8 @@ final class LocalDraftSession: ObservableObject {
     }
 
     func requestClearMemory() {
-        guard let snapshot, let revision = snapshot.revision, !snapshot.items.isEmpty else { return }
-        confirmation = .clear(count: snapshot.items.count, revision: revision)
+        guard let snapshot else { return }
+        confirmation = .clear(count: snapshot.items.count, revision: snapshot.revision)
     }
 
     func acceptConfirmation(close: () -> Void) {

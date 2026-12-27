@@ -199,11 +199,16 @@ final class SharedMemoryFixture {
         try Self.check(restored.output == edited && restored.outgoingHistory.last?.content == edited,
                        "Restore lost the latest ordinary draft")
         var index = requests().count
-        restored.run(prompt: "本次跳过记忆，请缩短上一稿。")
+        restored.run(prompt: "请缩短上一稿。", allowAutomaticMemory: false)
         try await eventually("restored pause followed up") { !restored.busy }
         try Self.check(wireMemory(requests()[index]).isEmpty &&
                        requests()[index].contains { $0["role"] as? String == "assistant" && $0["content"] as? String == edited },
                        "Pause repeated the injected block or dropped the edited prior draft")
+        index += 1
+        restored.run(prompt: "本次禁止引用任何记忆，原样输出选区材料。")
+        try await eventually("strict task filtered old derived history") { !restored.busy }
+        try Self.check(wireMemory(requests()[index]).isEmpty && !text(requests()[index]).contains("prior-draft marker"),
+                       "A strict same-destination task carried earlier memory through history")
         index += 1
         chat.run(prompt: "给 Quartz 项目写周报时不得列运费与交付安排。")
         try await eventually("explicit restriction") { !chat.busy }
@@ -242,7 +247,8 @@ final class SharedMemoryFixture {
         let latestEdit = service.result + "\nServices edited draft marker"
         service.updateResult(latestEdit)
         try Self.check(service.performToolKey("f"), "Could not start ordinary F")
-        service.customInstruction = "Shorten this draft without memory"
+        service.skipAutomaticMemory = true
+        service.customInstruction = "Shorten this draft"
         service.runCustom()
         await serviceRequest.task?.value
         index += 1
@@ -288,6 +294,18 @@ final class SharedMemoryFixture {
         let invalid = LocalMemoryRecord(text: mixed, scope: .global, learned: true)
         try LegacyMemoryFixture.write(.init(revision: UUID(), items: [invalid] + current.items), to: priorCandidate, key: candidateKey)
         LocalMemoryAutomation.testStore = LocalMemoryStore(directory: priorCandidate, key: { _ in candidateKey })
+        let reopenedStore = LocalMemoryAutomation.testStore!
+        let managerSession = LocalDraftSession(store: reopenedStore)
+        defer { managerSession.dispose() }
+        try await eventually("old invalid row loaded for management") { managerSession.snapshot?.items.contains(invalid) == true }
+        let beforeUnchanged = managerSession.snapshot
+        managerSession.beginEdit(invalid)
+        managerSession.saveEditor()
+        let afterUnchanged = try await reopenedStore.snapshot()
+        try Self.check(afterUnchanged == beforeUnchanged && afterUnchanged.items.contains(invalid),
+                       "An unchanged save rewrote the old learned record or cleared its origin")
+        let revised = try await reopenedStore.commit(.edit(invalid.id, mixed + "。", scope: .global), expected: afterUnchanged.revision)
+        try Self.check(revised.items.first?.wasLearned == true, "A manual revision erased extracted provenance")
         let candidateIndex = requests().count
         chat.run(prompt: "Draft the Quartz project freight and delivery schedule")
         try await eventually("old unsafe row guarded at transport") { !chat.busy }
@@ -306,6 +324,15 @@ final class SharedMemoryFixture {
         }
         try Self.check(captures().filter { $0["path"] as? String == "/api/generate" }.count == learningCalls,
                        "A non-writing assertion, exact request, or mixed input reached the extraction service")
+        let beforeInvalidReply = try await store.snapshot()
+        chat.run(prompt: "I prefer formal headings for weekly reports.")
+        try await eventually("faulty model reply ignored") {
+            !chat.busy && automation.learningStatus == L10n.text("No eligible writing preference found.")
+        }
+        let afterInvalidReply = try await store.snapshot()
+        try Self.check(afterInvalidReply == beforeInvalidReply &&
+                       captures().filter { $0["path"] as? String == "/api/generate" }.count == learningCalls + 1,
+                       "The completed writing turn accepted the model's extra action field")
 
         let beforeRevocation = chat.output
         automation.authorize(nil)
@@ -318,6 +345,16 @@ final class SharedMemoryFixture {
         try await eventually("destination change") { !chat.busy }
         try Self.check(wireMemory(requests()[changedIndex]).isEmpty && !text(requests()[changedIndex]).contains("prior-draft marker"),
                        "Changing destinations carried the old approval or generated history")
+        let tidyingView = LocalDraftSession(store: store)
+        defer { tidyingView.dispose() }
+        chat.run(prompt: "I prefer concise bullet points")
+        try await eventually("presentation variant inserted") {
+            tidyingView.snapshot?.items.contains { $0.text == "I prefer concise bullet points" } == true
+        }
+        try await eventually("idle compaction kept the earliest revision") {
+            let items = tidyingView.snapshot?.items ?? []
+            return items.contains { $0.id == learned.items.first?.id } && !items.contains { $0.text == "I prefer concise bullet points" }
+        }
         chat.run(prompt: "I prefer plain paragraphs for routine updates.")
         try await eventually("late extraction started") {
             FileManager.default.fileExists(atPath: work.appendingPathComponent("extraction-started").path)
@@ -878,7 +915,18 @@ final class SharedMemoryFixture {
     }
 
     private func nativeFields() async throws {
-        for (safari, selected) in [(false, true), (true, false)] {
+        let automation = LocalMemoryAutomation.shared
+        let initial = try await store.snapshot()
+        let global = "I prefer concise opening statements."
+        let added = try await store.commit(.add(global, scope: .global), expected: initial.revision)
+        LocalMemoryAutomation.testStore = store
+        automation.setReference(true)
+        automation.authorize(try AIRequestConfiguration.current())
+        defer {
+            automation.setReference(false)
+            LocalMemoryAutomation.testStore = nil
+        }
+        for (safari, selected, manual) in [(false, true, true), (true, false, true), (false, true, false), (true, false, false)] {
             let id = UUID().uuidString
             var panel: SelectionAIPanel?
             let harness = ChromeFieldDesktopSession.Harness(canOpen: { true }, ownsFocus: { true }, restore: { true },
@@ -893,17 +941,20 @@ final class SharedMemoryFixture {
             session.begin()
             session.receive(.init(type: "desktop-handoff", id: id))
             guard let panel else { throw Failure("Native browser did not present a panel") }
-            panel.reviewMemoryOnNextAction = true
+            panel.reviewMemoryOnNextAction = manual
             let count = requests().count
             if selected { _ = panel.performToolKey("r") }
             else { panel.customInstruction = "Quartz cursor task"; panel.runCustom() }
-            let current = try await waitForPicker()
-            current.session.toggle(records[1].id)
-            current.confirm(false)
+            if manual {
+                let current = try await waitForPicker()
+                current.session.toggle(records[1].id)
+                current.confirm(false)
+            }
             try await eventually("native browser generation") { panel.phase == .review }
-            try Self.check(requests().count == count + 1 && wireMemory(requests()[count]) == [records[1].text],
-                           "Configured browser field skipped the approved short snippet")
+            try Self.check(requests().count == count + 1 && wireMemory(requests()[count]) == [manual ? records[1].text : global],
+                           "Configured browser field skipped the approved short snippet or ignored manual priority")
             session.receive(.init(type: "desktop-cancel", id: id))
         }
+        _ = try await store.commit(.delete(added.items[0].id), expected: added.revision)
     }
 }

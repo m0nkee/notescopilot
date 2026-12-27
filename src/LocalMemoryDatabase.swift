@@ -20,7 +20,7 @@ final class LocalMemoryDatabase {
     }
 
     enum Mutation {
-        case add(LocalMemoryRecord), edit(Int, LocalMemoryRecord), delete(Int), clear
+        case add(LocalMemoryRecord), edit(Int, LocalMemoryRecord), delete(Int), clear, tidy([Int])
     }
 
     private enum Binding {
@@ -28,7 +28,7 @@ final class LocalMemoryDatabase {
     }
 
     private static let applicationID = 0x4E434D45 // NCME
-    private static let schemaVersion = 1
+    private static let schemaVersion: Int64 = 2
     private static let metadataAAD = Data("NotesCopilot/Memory/SQLite/1/metadata".utf8)
     private static let recordSize = 2048
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
@@ -71,7 +71,7 @@ final class LocalMemoryDatabase {
         let application = try pragmaInteger("PRAGMA application_id")
         if application == Self.applicationID, version > Self.schemaVersion { throw LocalMemoryError.futureVersion }
         if application == 0, version == 0, try pragmaInteger("PRAGMA page_count") == 0 { return false }
-        guard application == Self.applicationID, version == Self.schemaVersion else { throw LocalMemoryError.corrupt }
+        guard application == Self.applicationID, (1...Self.schemaVersion).contains(version) else { throw LocalMemoryError.corrupt }
         let schema = try query("SELECT sql FROM sqlite_schema ORDER BY name LIMIT 3") { Self.string($0) }
         guard schema == [Self.metadataSchema, Self.recordsSchema] else { throw LocalMemoryError.corrupt }
         return true
@@ -127,7 +127,7 @@ final class LocalMemoryDatabase {
                 \(Self.metadataSchema);
                 \(Self.recordsSchema);
                 PRAGMA application_id=\(Self.applicationID);
-                PRAGMA user_version=\(Self.schemaVersion);
+                PRAGMA user_version=1;
                 """, writing: true)
         }
         let metadata = Metadata(identity: UUID(), active: active, revision: snapshot.revision,
@@ -136,6 +136,7 @@ final class LocalMemoryDatabase {
             try insert(record, position: Int64(snapshot.items.count - index), metadata: metadata, key: key)
         }
         try save(metadata, key: key)
+        try fenceForContext(snapshot.items)
     }
 
     func save(_ metadata: Metadata, key: SymmetricKey) throws {
@@ -167,20 +168,38 @@ final class LocalMemoryDatabase {
         case .clear:
             try execute("DELETE FROM records", writing: true)
             items.removeAll()
+        case .tidy(let indices):
+            guard !indices.isEmpty else { return current.snapshot }
+            for index in indices.reversed() {
+                try mutate("DELETE FROM records WHERE position=?", bindings: [.integer(current.positions[index])])
+                guard sqlite3_changes(db) == 1 else { throw LocalMemoryError.conflict }
+                items.remove(at: index)
+            }
         }
         let revision = UUID()
         metadata.revision = revision
         metadata.recordRevisions = items.map(\.revision)
         try save(metadata, key: key)
+        try fenceForContext(items)
         return LocalMemorySnapshot(revision: revision, items: items)
     }
 
     static func validate(_ records: [LocalMemoryRecord]) throws {
         guard records.count <= 100,
               Set(records.map(\.id)).count == records.count,
-              Set(records.map(\.text)).count == records.count,
-              records.allSatisfy({ (try? LocalMemoryRecord.normalized($0.text)) == $0.text }) else {
+              Set(records.map(\.identity)).count == records.count,
+              records.allSatisfy({ record in
+                  guard (try? LocalMemoryRecord.normalized(record.text)) == record.text else { return false }
+                  guard let context = record.context else { return true }
+                  return record.scope == .situational && LocalMemoryContext(project: context.project ?? "", validThrough: context.validThrough) == context
+              }) else {
             throw LocalMemoryError.corrupt
+        }
+    }
+
+    private func fenceForContext(_ items: [LocalMemoryRecord]) throws {
+        if items.contains(where: { $0.context != nil }) || Set(items.map(\.text)).count != items.count {
+            try execute("PRAGMA user_version=\(Self.schemaVersion)", writing: true)
         }
     }
 

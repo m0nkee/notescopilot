@@ -694,6 +694,13 @@ final class ChatEngine: ObservableObject {
         notesCommandContextCount == nil && outputMayContainMemory && !output.isEmpty ? output : nil
     }
 
+    func previousDraftForReview(task: String) -> String? {
+        if let previousMemoryDraft { return previousMemoryDraft }
+        guard outputAutomaticApproval != nil, !output.isEmpty, notesCommandContextCount == nil,
+              !LocalMemoryAutomation.allowsMemory(task), LocalMemoryAutomation.refersToEarlierDraft(task) else { return nil }
+        return output
+    }
+
     private func historyForRequest(_ configuration: AIRequestConfiguration) -> [ChatMessageRecord] {
         guard continuous, notesCommandContextCount != nil || !outputMayContainMemory,
               sessionProfileIdentity == nil || sessionProfileIdentity == configuration.profileIdentity else { return [] }
@@ -1115,7 +1122,10 @@ final class ChatEngine: ObservableObject {
             sessionProfileIdentity = configuration.profileIdentity
         }
         let context = (notesCommandContext ?? noteContext).trimmingCharacters(in: .whitespacesAndNewlines)
-        let sentHistory = isNotesCommand ? [] : historyForRequest(configuration)
+        let permitsDerivedHistory = LocalMemoryAutomation.allowsMemory(prompt)
+        let sentHistory = isNotesCommand ? [] : historyForRequest(configuration).filter {
+            permitsDerivedHistory || $0.automaticApproval == nil
+        }
         let priorWasPrivate = notesCommandContextCount == nil && outputMayContainMemory
         let prefixApproval = continuationPrefix.isEmpty ? nil : outputAutomaticApproval
         let originalContext = noteContext

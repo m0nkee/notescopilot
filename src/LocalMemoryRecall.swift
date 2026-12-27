@@ -61,6 +61,7 @@ actor LocalMemoryRecall {
     private var vectors: [UUID: Vector] = [:]
     private var evaluated: Set<UUID> = []
     private var revision: UUID?
+    private var indexed: [UUID] = []
     private var library: LocalMemoryMatching.Library?
 
     private static func embeddingModels() -> [NLLanguage: NLEmbedding] {
@@ -75,6 +76,7 @@ actor LocalMemoryRecall {
         vectors.removeAll()
         evaluated.removeAll()
         revision = nil
+        indexed.removeAll()
         library = nil
     }
 
@@ -90,13 +92,19 @@ actor LocalMemoryRecall {
 
     func matches(_ snapshot: LocalMemorySnapshot, intent: String, source: String) -> [Match] {
         guard !Task.isCancelled else { return [] }
-        let records = snapshot.items.filter(LocalMemoryExtraction.permitsRecall)
+        var seen: Set<LocalMemoryRecord.Identity> = []
+        let records = snapshot.items.filter {
+            LocalMemoryExtraction.permitsRecall($0) && $0.context?.isCurrent != false &&
+                (!$0.wasLearned || seen.insert(LocalMemoryStore.learningKey($0)).inserted)
+        }
         guard !records.isEmpty else { clear(); return [] }
         let source = String(source.prefix(1600))
         let intent = String(intent.prefix(600))
-        if revision != snapshot.revision || library == nil {
+        let currentRecordIDs = records.map(\.id)
+        if revision != snapshot.revision || indexed != currentRecordIDs || library == nil {
             clear()
             revision = snapshot.revision
+            indexed = currentRecordIDs
             library = LocalMemoryMatching.Library(records)
         }
         guard let library else { return [] }
