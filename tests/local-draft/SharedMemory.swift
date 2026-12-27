@@ -955,6 +955,18 @@ final class SharedMemoryFixture {
                            "Configured browser field skipped the approved short snippet or ignored manual priority")
             session.receive(.init(type: "desktop-cancel", id: id))
         }
+        let request = SelectionAIRequest()
+        let service = SelectionAIPanel(request: request, defaults: defaults)
+        service.presentOffscreen = { $0.contentView?.layoutSubtreeIfNeeded() }
+        defer { service.hide() }
+        for tool in selectionQuickActions {
+            showService(service, text: source)
+            let index = requests().count
+            service.run(tool)
+            await request.task?.value
+            try Self.check(requests().count == index + 1 && wireMemory(requests()[index]) == [global],
+                           "Built-in \(tool.titleKey) treated its output formatting as a user opt-out")
+        }
         _ = try await store.commit(.delete(added.items[0].id), expected: added.revision)
     }
 }

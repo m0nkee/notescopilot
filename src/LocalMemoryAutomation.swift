@@ -131,7 +131,7 @@ final class LocalMemoryAutomation: ObservableObject {
               offlineDraft || configuration.map(isAuthorized) == true else { return [] }
         if source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            intent.trimmingCharacters(in: .whitespacesAndNewlines).range(
-            of: #"^(?:/[^\s]{1,24}|润色|翻译|解释|改写|polish|translate|explain|rewrite)[。.！!]?$"#,
+            of: #"^(?:/[^\s]{1,24}|润色|翻译|解释|改写|校对|续写|精简|总结|扩写|要点|标题|修拼写|格式检查|变短|变长|polish|translate|explain|rewrite|proofread|summarize|shorten)[。.！!]?$"#,
             options: [.regularExpression, .caseInsensitive]) != nil { return [] }
         let store = Self.resolveStore(store)
         guard let snapshot = try? await store.snapshot() else { return [] }

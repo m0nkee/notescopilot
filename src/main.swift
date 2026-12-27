@@ -489,6 +489,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         p.contentViewController = NSHostingController(rootView: PanelView(engine: engine))
         p.acceptsKeyboard = true
+        p.onClose = { [weak engine] in engine?.pauseMemoryLearning() }
         p.performResultKey = { [weak engine] action in engine?.performResultKey(action) == true }
         p.performToolKey = { [weak engine] key in
             guard let action = key == "a" ? .insert : ResultWriteAction(rawValue: key) else { return false }

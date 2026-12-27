@@ -494,14 +494,14 @@ struct PanelView: View {
                    manage: true) { _ in copilotMemoryPanel = nil }
     }
 
-    private func submitPrompt(_ submitted: String, authored: Bool = true) {
+    private func submitPrompt(_ submitted: String, authored: Bool = true, recallIntent: String? = nil) {
         let previous = engine.previousDraftForReview(task: submitted)
         let shouldReview = reviewMemoryOnNextAction || previous != nil
         reviewMemoryOnNextAction = false
         let allowAutomatic = !skipAutomaticMemory
         skipAutomaticMemory = false
         guard shouldReview else {
-            engine.run(prompt: submitted, allowAutomaticMemory: allowAutomatic, authored: authored)
+            engine.run(prompt: submitted, allowAutomaticMemory: allowAutomatic, authored: authored, recallIntent: recallIntent)
             return
         }
         guard let configuration = try? AIRequestConfiguration.current() else {
@@ -537,8 +537,9 @@ struct PanelView: View {
             }
             switch decision {
             case .withMemory(let permit):
-                engine.run(prompt: submitted, memory: permit, allowAutomaticMemory: allowAutomatic, authored: authored)
-            case .withoutMemory: engine.run(prompt: submitted, allowAutomaticMemory: false, authored: authored)
+                engine.run(prompt: submitted, memory: permit, allowAutomaticMemory: allowAutomatic, authored: authored, recallIntent: recallIntent)
+            case .withoutMemory:
+                engine.run(prompt: submitted, allowAutomaticMemory: false, authored: authored, recallIntent: recallIntent)
             case .cancelled: break
             }
         }
@@ -1061,8 +1062,8 @@ struct PanelView: View {
 
     // MARK: 斜杠命令执行
 
-    private func run(_ instruction: WritingInstruction) {
-        submitPrompt(instruction.prompt(for: engine.noteContext), authored: false)
+    private func run(_ instruction: WritingInstruction, recallIntent: String?) {
+        submitPrompt(instruction.prompt(for: engine.noteContext), authored: false, recallIntent: recallIntent)
     }
 
     private func commandDetail(_ cmd: SlashCommand) -> String {
@@ -1075,7 +1076,7 @@ struct PanelView: View {
         suggestions = []
         switch cmd.action {
         case .run(let instruction):
-            run(instruction)
+            run(instruction, recallIntent: cmd.builtInRecallIntent)
         case .fill(let p):
             prompt = p
         case .clearContext:

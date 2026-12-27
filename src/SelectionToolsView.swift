@@ -13,6 +13,7 @@ final class SelectionKeyPanel: NSPanel {
     var performToolKey: ((String) -> Bool)?
     var performResultKey: ((ResultWriteAction) -> Bool)?
     var dismiss: (() -> Void)?
+    var onClose: (() -> Void)?
     /// Escape leaves the active editor after the input method has finished composing.
     var cancelEditing: (() -> Void)?
     private var consumedKey: UInt16?
@@ -27,6 +28,11 @@ final class SelectionKeyPanel: NSPanel {
     }
 
     deinit { NotificationCenter.default.removeObserver(self) }
+
+    override func close() {
+        onClose?()
+        super.close()
+    }
 
     var reviewScrollPositions: [NSPoint] {
         scrollViews(in: contentView).map { $0.contentView.bounds.origin }

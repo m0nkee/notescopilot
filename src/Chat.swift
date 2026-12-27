@@ -696,8 +696,10 @@ final class ChatEngine: ObservableObject {
 
     func previousDraftForReview(task: String) -> String? {
         if let previousMemoryDraft { return previousMemoryDraft }
-        guard outputAutomaticApproval != nil, !output.isEmpty, notesCommandContextCount == nil,
-              !LocalMemoryAutomation.allowsDerivedHistory(task), LocalMemoryAutomation.refersToEarlierDraft(task) else { return nil }
+        guard let outputAutomaticApproval, !output.isEmpty, notesCommandContextCount == nil,
+              LocalMemoryAutomation.refersToEarlierDraft(task) else { return nil }
+        let approval = (try? AIRequestConfiguration.current()).flatMap(LocalMemoryAutomation.shared.approval)
+        guard approval != outputAutomaticApproval || !LocalMemoryAutomation.allowsDerivedHistory(task) else { return nil }
         return output
     }
 
@@ -1069,10 +1071,10 @@ final class ChatEngine: ObservableObject {
 
     func run(prompt raw: String, writebackTarget: NotesBridge.SelectionSnapshot? = nil,
              resultTarget: InstructionInsertionTarget? = nil, memory: CopilotMemoryPermit? = nil,
-             allowAutomaticMemory: Bool = true, authored: Bool = true) {
+             allowAutomaticMemory: Bool = true, authored: Bool = true, recallIntent: String? = nil) {
         start(prompt: raw, writebackTarget: writebackTarget,
               resultTarget: resultTarget ?? nextWriteTarget, continuationPrefix: "", memory: memory,
-              allowAutomaticMemory: allowAutomaticMemory, authored: authored)
+              allowAutomaticMemory: allowAutomaticMemory, authored: authored, recallIntent: recallIntent)
     }
 
     /// A command typed in Notes uses the verified note snapshot. Unsent panel
@@ -1080,11 +1082,11 @@ final class ChatEngine: ObservableObject {
     func runNotesCommand(_ instruction: WritingInstruction, target: NotesBridge.SelectionSnapshot,
                          resultTarget: InstructionInsertionTarget? = nil, memory: CopilotMemoryPermit? = nil,
                          allowAutomaticMemory: Bool = true,
-                         commandContext: String? = nil, isSourceCurrent: (() -> Bool)? = nil) {
+                         commandContext: String? = nil, recallIntent: String? = nil, isSourceCurrent: (() -> Bool)? = nil) {
         let context = commandContext ?? NotesBridge.context(in: target)?.text ?? ""
         start(prompt: instruction.prompt(for: context), writebackTarget: target,
               resultTarget: resultTarget, continuationPrefix: "", notesCommandContext: context,
-              memory: memory, allowAutomaticMemory: allowAutomaticMemory, isSourceCurrent: isSourceCurrent)
+              memory: memory, allowAutomaticMemory: allowAutomaticMemory, recallIntent: recallIntent, isSourceCurrent: isSourceCurrent)
     }
 
     private func start(prompt raw: String, writebackTarget: NotesBridge.SelectionSnapshot?,
@@ -1092,6 +1094,7 @@ final class ChatEngine: ObservableObject {
                        attachedImages: [ImageAttachment]? = nil, notesCommandContext: String? = nil,
                        updateTaskField: Bool = true, memory: CopilotMemoryPermit? = nil,
                        allowAutomaticMemory: Bool = false, authored: Bool = false,
+                       recallIntent: String? = nil,
                        isSourceCurrent: (() -> Bool)? = nil) {
         let prompt = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return }
@@ -1122,7 +1125,8 @@ final class ChatEngine: ObservableObject {
             sessionProfileIdentity = configuration.profileIdentity
         }
         let context = (notesCommandContext ?? noteContext).trimmingCharacters(in: .whitespacesAndNewlines)
-        let permitsDerivedHistory = LocalMemoryAutomation.allowsDerivedHistory(prompt)
+        let memoryIntent = recallIntent ?? prompt
+        let permitsDerivedHistory = LocalMemoryAutomation.allowsDerivedHistory(memoryIntent)
         let sentHistory = isNotesCommand ? [] : historyForRequest(configuration).filter {
             permitsDerivedHistory || $0.automaticApproval == nil
         }
@@ -1179,7 +1183,7 @@ final class ChatEngine: ObservableObject {
                                         self.continuous == originalContinuous && self.images.map(\.id) == originalImageIDs))
                 }
                 let matches = memory == nil && allowAutomaticMemory ? await automation.automatic(
-                    intent: prompt, source: context, configuration: configuration) : []
+                    intent: memoryIntent, source: context, configuration: configuration) : []
                 let snippets = try await memory?.prepare(for: configuration, while: current) ?? matches.map(\.record.text)
                 guard self.currentRequestID == requestID, !Task.isCancelled else { return }
                 let approval = automation.approval(for: configuration)

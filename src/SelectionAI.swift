@@ -320,6 +320,7 @@ final class SelectionAIRequest {
 
     private struct Prompt {
         let instruction: String
+        var recallIntent: String? = nil
         let history: [ChatMessageRecord]
         /// 最终发给模型的用户消息；追问时用于把完整首轮任务放进历史。
         let user: String
@@ -452,17 +453,17 @@ final class SelectionAIRequest {
     }
 
     func run(instruction: String, followUp: Bool = false, memory: CopilotMemoryPermit? = nil,
-             allowAutomaticMemory: Bool = true, authored: Bool = false,
+             allowAutomaticMemory: Bool = true, authored: Bool = false, recallIntent: String? = nil,
              isCurrent: @escaping () -> Bool = { true }, automaticSourceIsCurrent: @escaping () -> Bool = { true },
              reference: @escaping () throws -> ExplainReference = { .init() }) {
         var history: [ChatMessageRecord] = []
         if followUp { history = historyForFollowUp() }
-        let permitsDerivedHistory = LocalMemoryAutomation.allowsDerivedHistory(instruction)
+        let permitsDerivedHistory = LocalMemoryAutomation.allowsDerivedHistory(recallIntent ?? instruction)
         if !permitsDerivedHistory { history.removeAll { $0.automaticApproval != nil } }
         let wrapsContext = !followUp || history.isEmpty || !permitsDerivedHistory
         let user = AIService.selectionUserMessage(instruction: instruction,
                                                   context: wrapsContext ? (selection?.text ?? "") : "")
-        submit(Prompt(instruction: instruction, history: history, user: user, wrapsContext: wrapsContext),
+        submit(Prompt(instruction: instruction, recallIntent: recallIntent, history: history, user: user, wrapsContext: wrapsContext),
                display: followUp ? .followUp : .newTool, memory: memory, allowAutomaticMemory: allowAutomaticMemory,
                authored: authored, isCurrent: isCurrent, automaticSourceIsCurrent: automaticSourceIsCurrent, reference: reference)
     }
@@ -518,10 +519,11 @@ final class SelectionAIRequest {
             do {
                 guard let self, !Task.isCancelled, self.requestID == id else { return }
                 let automation = LocalMemoryAutomation.shared
+                let recallIntent = prompt.recallIntent ?? prompt.instruction
                 let ticket = await automation.beginLearning(
                     authored && allowAutomaticMemory && self.complete == nil ? prompt.instruction : nil, owner: self.learningOwner)
                 let matches = memory == nil && allowAutomaticMemory ? await automation.automatic(
-                    intent: prompt.instruction, source: selection.text, configuration: configuration) : []
+                    intent: recallIntent, source: selection.text, configuration: configuration) : []
                 let snippets = try await memory?.prepare(for: configuration) {
                     self.requestID == id && isCurrent()
                 } ?? matches.map(\.record.text)
@@ -533,7 +535,7 @@ final class SelectionAIRequest {
                 }
                 let context = prompt.wrapsContext ? selection.text : ""
                 let fields = try reference()
-                let permitsDerivedHistory = LocalMemoryAutomation.allowsDerivedHistory(prompt.instruction)
+                let permitsDerivedHistory = LocalMemoryAutomation.allowsDerivedHistory(recallIntent)
                 var history = self.replayable(prompt.history, for: configuration).filter {
                     permitsDerivedHistory || $0.automaticApproval == nil
                 }
@@ -1556,7 +1558,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         present(.working)
         let session = sessionID
         request.run(instruction: instruction, followUp: followUp, memory: memory, allowAutomaticMemory: allowAutomaticMemory,
-                    authored: authored, isCurrent: isCurrent, automaticSourceIsCurrent: { [weak self] in
+                    authored: authored, recallIntent: authored ? nil : action.name, isCurrent: isCurrent, automaticSourceIsCurrent: { [weak self] in
                         self?.sessionID == session && self?.memorySourceIsCurrent() == true
                     }) { [weak self] in
             guard let self, self.sessionID == session else { throw CopilotMemoryError.changed }

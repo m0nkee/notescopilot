@@ -236,6 +236,8 @@ struct SlashCommand: Identifiable {
 
     var detail: String { localizedDetail() }
 
+    var builtInRecallIntent: String? { titleKey == nil ? nil : name }
+
     /// 所属分组：由 action 推导（.format→Markdown，模板→模板，.run→AI，其余→工具）
     var group: SlashGroup {
         switch action {
@@ -1310,6 +1312,7 @@ private static func runGlobalNotesAI(_ command: SlashCommand, instruction: Writi
                         delegate.revealNotesCommandResults()
                         engine.runNotesCommand(instruction, target: current, resultTarget: writeTarget,
                                                memory: permit, allowAutomaticMemory: automatic, commandContext: context,
+                                               recallIntent: command.builtInRecallIntent,
                                                isSourceCurrent: { notes.readNotesSnapshot().map(current.matches) == true })
                     }
                 }
@@ -1358,7 +1361,8 @@ private static func executeGlobalSlash(_ cmd: SlashCommand, target: NotesBridge.
             SelectionScope.allowsResultWrite(in: $0) ? InstructionInsertionTarget.capture(in: $0, notesSelection: target) : nil
         }
         delegate.revealNotesCommandResults()
-        delegate.notesCommandEngine.runNotesCommand(instruction, target: target, resultTarget: writeTarget)
+        delegate.notesCommandEngine.runNotesCommand(instruction, target: target, resultTarget: writeTarget,
+                                                   recallIntent: cmd.builtInRecallIntent)
         #endif
     case .insertTemplate:
         break // 模板已在删除命令之前绑定原始目标并执行。
