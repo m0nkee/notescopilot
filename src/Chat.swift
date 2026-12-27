@@ -690,11 +690,17 @@ final class ChatEngine: ObservableObject {
         return historyForRequest(configuration)
     }
 
+    func outgoingHistory(for task: String) -> [ChatMessageRecord] {
+        guard let configuration = try? AIRequestConfiguration.current() else { return [] }
+        return historyForRequest(configuration, intent: task)
+    }
+
     var previousMemoryDraft: String? {
         notesCommandContextCount == nil && outputMayContainMemory && !output.isEmpty ? output : nil
     }
 
     func previousDraftForReview(task: String) -> String? {
+        guard !LocalMemoryAutomation.onlyCurrentMaterials(task) else { return nil }
         if let previousMemoryDraft { return previousMemoryDraft }
         guard let outputAutomaticApproval, !output.isEmpty, notesCommandContextCount == nil,
               LocalMemoryAutomation.refersToEarlierDraft(task) else { return nil }
@@ -703,11 +709,15 @@ final class ChatEngine: ObservableObject {
         return output
     }
 
-    private func historyForRequest(_ configuration: AIRequestConfiguration) -> [ChatMessageRecord] {
+    private func historyForRequest(_ configuration: AIRequestConfiguration, intent: String = "") -> [ChatMessageRecord] {
         guard continuous, notesCommandContextCount != nil || !outputMayContainMemory,
               sessionProfileIdentity == nil || sessionProfileIdentity == configuration.profileIdentity else { return [] }
+        guard !LocalMemoryAutomation.onlyCurrentMaterials(intent) else { return [] }
         let approval = LocalMemoryAutomation.shared.approval(for: configuration)
-        return history.suffix(Self.historyMessageLimit).compactMap(ChatMessageRecord.init).filter { $0.canReplay(under: approval) }
+        let derived = LocalMemoryAutomation.allowsDerivedHistory(intent)
+        return history.suffix(Self.historyMessageLimit).compactMap(ChatMessageRecord.init).filter {
+            $0.canReplay(under: approval) && (derived || $0.automaticApproval == nil)
+        }
     }
 
     static func historyDisplayContent(_ message: [String: Any]) -> String {
@@ -995,7 +1005,7 @@ final class ChatEngine: ObservableObject {
     var recoveryMaterials: (prompt: String, context: String, imageCount: Int, historyCount: Int)? {
         guard let previous = lastRequest else { return nil }
         return (previous.prompt, previous.context.trimmingCharacters(in: .whitespacesAndNewlines),
-                retainedImages(from: previous).count, previous.isolatedNotesCommand ? 0 : outgoingHistoryCount)
+                retainedImages(from: previous).count, previous.isolatedNotesCommand ? 0 : outgoingHistory(for: previous.prompt).count)
     }
 
     var recoveryPreviousDraft: String? { lastRequest?.priorDraftForReview }
@@ -1031,7 +1041,7 @@ final class ChatEngine: ObservableObject {
             lastError = CopilotMemoryError.changed.localizedDescription
             return
         }
-        let prefix = continuing ? output : ""
+        let prefix = continuing && !LocalMemoryAutomation.onlyCurrentMaterials(previous.prompt) ? output : ""
         if previous.isolatedNotesCommand {
             start(prompt: previous.prompt, writebackTarget: previous.target,
                   resultTarget: previous.resultTarget, continuationPrefix: prefix,
@@ -1098,6 +1108,9 @@ final class ChatEngine: ObservableObject {
                        isSourceCurrent: (() -> Bool)? = nil) {
         let prompt = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return }
+        let memoryIntent = recallIntent ?? prompt
+        let onlyCurrent = LocalMemoryAutomation.onlyCurrentMaterials(memoryIntent)
+        let memory = onlyCurrent ? nil : memory
         guard isSourceCurrent?() != false else {
             lastError = L10n.text("The original note changed. Return to it or run the command again.")
             return
@@ -1125,11 +1138,7 @@ final class ChatEngine: ObservableObject {
             sessionProfileIdentity = configuration.profileIdentity
         }
         let context = (notesCommandContext ?? noteContext).trimmingCharacters(in: .whitespacesAndNewlines)
-        let memoryIntent = recallIntent ?? prompt
-        let permitsDerivedHistory = LocalMemoryAutomation.allowsDerivedHistory(memoryIntent)
-        let sentHistory = isNotesCommand ? [] : historyForRequest(configuration).filter {
-            permitsDerivedHistory || $0.automaticApproval == nil
-        }
+        let sentHistory = isNotesCommand ? [] : historyForRequest(configuration, intent: memoryIntent)
         let priorWasPrivate = notesCommandContextCount == nil && outputMayContainMemory
         let prefixApproval = continuationPrefix.isEmpty ? nil : outputAutomaticApproval
         let originalContext = noteContext

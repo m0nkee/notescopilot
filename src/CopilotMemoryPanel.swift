@@ -254,7 +254,8 @@ final class CopilotMemoryPanel: NSObject, NSWindowDelegate {
     /// A direct command keeps its original host transaction until the user decides.
     static let pauseAutomatic = NSApplication.ModalResponse(rawValue: NSApplication.ModalResponse.alertThirdButtonReturn.rawValue + 1)
 
-    static func directAction(title: String, details: String, automaticMemory: Bool = false) -> NSApplication.ModalResponse {
+    static func directAction(title: String, details: String, automaticMemory: Bool = false,
+                             manualMemory: Bool = true) -> NSApplication.ModalResponse {
         #if NC_APP_TEST
         if let decision = chooseDirectAction { return decision() }
         #endif
@@ -263,9 +264,11 @@ final class CopilotMemoryPanel: NSObject, NSWindowDelegate {
         alert.informativeText = automaticMemory ? details + "\n" +
             L10n.text("Approved global or relevant memory can be included automatically.") : details
         alert.addButton(withTitle: L10n.text("Continue"))
-        alert.addButton(withTitle: L10n.text("Use Local Memory…"))
+        if manualMemory { alert.addButton(withTitle: L10n.text("Use Local Memory…")) }
         alert.addButton(withTitle: L10n.text("Cancel")).keyEquivalent = "\u{1b}"
         if automaticMemory { alert.addButton(withTitle: L10n.text("Continue Without Memory")) }
-        return alert.runModal()
+        let decision = alert.runModal()
+        if !manualMemory && decision == .alertSecondButtonReturn { return .alertThirdButtonReturn }
+        return decision
     }
 }

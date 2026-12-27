@@ -449,6 +449,12 @@ enum TemplateRunner {
                         if let permit = memory, let configuration {
                             complete = { instruction, context in
                                 let destination = try configuration.get()
+                                if LocalMemoryAutomation.onlyCurrentMaterials(instruction) {
+                                    guard valid(), validateDraft(), (try? AIRequestConfiguration.current()) == destination else {
+                                        throw CopilotMemoryError.changed
+                                    }
+                                    return try await AIService.complete(instruction: instruction, context: context, configuration: destination)
+                                }
                                 let snippets = try await permit.prepare(for: destination) { valid() && validateDraft() }
                                 LocalMemoryAutomation.shared.recordUsage([], manual: snippets.count)
                                 return try await AIService.complete(instruction: instruction, context: context,

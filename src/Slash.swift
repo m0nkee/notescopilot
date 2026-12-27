@@ -1324,9 +1324,11 @@ private static func runGlobalNotesAI(_ command: SlashCommand, instruction: Writi
         }
     }
     let destination = AIRequestConfiguration.destination(for: Config.activeProfile)
-    let automatic = (try? config.get()).map(LocalMemoryAutomation.shared.isAuthorized) == true
+    let onlyCurrent = LocalMemoryAutomation.onlyCurrentMaterials(command.builtInRecallIntent ?? instruction.prompt(for: context))
+    let automatic = !onlyCurrent && (try? config.get()).map(LocalMemoryAutomation.shared.isAuthorized) == true
     let decision = CopilotMemoryPanel.directAction(title: command.displayName,
-        details: L10n.format("Sends the Notes cursor context and command to %@.", destination), automaticMemory: automatic)
+        details: L10n.format("Sends the Notes cursor context and command to %@.", destination),
+        automaticMemory: automatic, manualMemory: !onlyCurrent)
     switch decision {
     case .alertFirstButtonReturn: execute(nil, automatic)
     case CopilotMemoryPanel.pauseAutomatic: execute(nil, false)

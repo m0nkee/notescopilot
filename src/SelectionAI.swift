@@ -363,7 +363,8 @@ final class SelectionAIRequest {
     var regenerationHistory: [ChatMessageRecord] {
         let configuration = try? AIRequestConfiguration.current()
         guard complete != nil || answeredConfiguration == configuration else { return [] }
-        return replayable(submittedPrompt?.history ?? [], for: configuration)
+        guard let prompt = submittedPrompt else { return [] }
+        return replayable(prompt.history, for: configuration, intent: prompt.recallIntent ?? prompt.instruction)
     }
     private var requestID: UUID?
     private let learningOwner = UUID()
@@ -426,13 +427,14 @@ final class SelectionAIRequest {
         busy = false
     }
 
-    func historyForFollowUp() -> [ChatMessageRecord] {
+    func historyForFollowUp(for instruction: String = "") -> [ChatMessageRecord] {
         let configuration = try? AIRequestConfiguration.current()
         guard let answeredPrompt, !resultMayContainMemory,
               complete != nil || answeredConfiguration == configuration else { return [] }
         let turn = [ChatMessageRecord(role: "user", content: answeredPrompt.user, automaticApproval: answeredAutomaticApproval),
                     ChatMessageRecord(role: "assistant", content: resultText, automaticApproval: answeredAutomaticApproval)]
-        return replayable(Array((answeredPrompt.history + turn).suffix(ChatEngine.historyMessageLimit)), for: configuration)
+        return replayable(Array((answeredPrompt.history + turn).suffix(ChatEngine.historyMessageLimit)),
+                          for: configuration, intent: instruction)
     }
 
     var priorDraftRequiresReview: Bool {
@@ -443,13 +445,16 @@ final class SelectionAIRequest {
     }
 
     func priorDraftRequiresReview(for instruction: String) -> Bool {
-        priorDraftRequiresReview || (answeredAutomaticApproval != nil && !LocalMemoryAutomation.allowsDerivedHistory(instruction) &&
+        guard !LocalMemoryAutomation.onlyCurrentMaterials(instruction) else { return false }
+        return priorDraftRequiresReview || (answeredAutomaticApproval != nil && !LocalMemoryAutomation.allowsDerivedHistory(instruction) &&
             LocalMemoryAutomation.refersToEarlierDraft(instruction))
     }
 
-    private func replayable(_ history: [ChatMessageRecord], for configuration: AIRequestConfiguration?) -> [ChatMessageRecord] {
+    private func replayable(_ history: [ChatMessageRecord], for configuration: AIRequestConfiguration?, intent: String) -> [ChatMessageRecord] {
+        guard !LocalMemoryAutomation.onlyCurrentMaterials(intent) else { return [] }
         let approval = configuration.flatMap(LocalMemoryAutomation.shared.approval)
-        return history.filter { $0.canReplay(under: approval) }
+        let derived = LocalMemoryAutomation.allowsDerivedHistory(intent)
+        return history.filter { $0.canReplay(under: approval) && (derived || $0.automaticApproval == nil) }
     }
 
     func run(instruction: String, followUp: Bool = false, memory: CopilotMemoryPermit? = nil,
@@ -457,9 +462,8 @@ final class SelectionAIRequest {
              isCurrent: @escaping () -> Bool = { true }, automaticSourceIsCurrent: @escaping () -> Bool = { true },
              reference: @escaping () throws -> ExplainReference = { .init() }) {
         var history: [ChatMessageRecord] = []
-        if followUp { history = historyForFollowUp() }
         let permitsDerivedHistory = LocalMemoryAutomation.allowsDerivedHistory(recallIntent ?? instruction)
-        if !permitsDerivedHistory { history.removeAll { $0.automaticApproval != nil } }
+        if followUp { history = historyForFollowUp(for: recallIntent ?? instruction) }
         let wrapsContext = !followUp || history.isEmpty || !permitsDerivedHistory
         let user = AIService.selectionUserMessage(instruction: instruction,
                                                   context: wrapsContext ? (selection?.text ?? "") : "")
@@ -491,6 +495,9 @@ final class SelectionAIRequest {
                         isCurrent: @escaping () -> Bool, automaticSourceIsCurrent: @escaping () -> Bool = { true },
                         reference: @escaping () throws -> ExplainReference) {
         guard let selection else { return }
+        let recallIntent = prompt.recallIntent ?? prompt.instruction
+        let onlyCurrent = LocalMemoryAutomation.onlyCurrentMaterials(recallIntent)
+        let memory = onlyCurrent ? nil : memory
         lastRunWasPrivate = memory != nil
         memoryUsage = nil
         submittedPrompt = prompt
@@ -519,7 +526,6 @@ final class SelectionAIRequest {
             do {
                 guard let self, !Task.isCancelled, self.requestID == id else { return }
                 let automation = LocalMemoryAutomation.shared
-                let recallIntent = prompt.recallIntent ?? prompt.instruction
                 let ticket = await automation.beginLearning(
                     authored && allowAutomaticMemory && self.complete == nil ? prompt.instruction : nil, owner: self.learningOwner)
                 let matches = memory == nil && allowAutomaticMemory ? await automation.automatic(
@@ -534,11 +540,8 @@ final class SelectionAIRequest {
                     throw CopilotMemoryError.changed
                 }
                 let context = prompt.wrapsContext ? selection.text : ""
-                let fields = try reference()
-                let permitsDerivedHistory = LocalMemoryAutomation.allowsDerivedHistory(recallIntent)
-                var history = self.replayable(prompt.history, for: configuration).filter {
-                    permitsDerivedHistory || $0.automaticApproval == nil
-                }
+                let fields = onlyCurrent ? ExplainReference() : try reference()
+                var history = self.replayable(prompt.history, for: configuration, intent: recallIntent)
                 let inheritedAutomatic = history.contains { $0.automaticApproval != nil }
                 let ordinaryApproval = memory == nil && (!matches.isEmpty || inheritedAutomatic) ? approval : nil
                 if let draft = memory?.previousDraft {
@@ -1518,7 +1521,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
 
     private func submit(_ action: SelectionQuickAction, instruction: String, followUp: Bool, authored: Bool = false) {
         let reviewDraft = followUp && request.priorDraftRequiresReview(for: instruction)
-        let shouldReview = reviewMemoryOnNextAction || reviewDraft
+        let shouldReview = !LocalMemoryAutomation.onlyCurrentMaterials(instruction) && (reviewMemoryOnNextAction || reviewDraft)
         reviewMemoryOnNextAction = false
         let allowAutomatic = !skipAutomaticMemory
         skipAutomaticMemory = false
@@ -1526,7 +1529,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
             let reference = action.titleKey == "Explain" && !isStandaloneSession ? explainPreview : .init()
             chooseMemory(instruction: instruction, reference: reference,
                          previousDraft: reviewDraft ? result : nil,
-                         history: followUp ? request.historyForFollowUp() : []) {
+                         history: followUp ? request.historyForFollowUp(for: instruction) : []) {
                 [weak self] permit, valid in
                 self?.send(action, instruction: instruction, followUp: followUp, memory: permit,
                            allowAutomaticMemory: allowAutomatic && permit != nil, authored: authored, isCurrent: valid)
@@ -1776,7 +1779,8 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
             return
         }
         let previous = request.regenerationDraft
-        let shouldReview = reviewMemoryOnNextAction || request.lastRunWasPrivate || request.resultMayContainMemory
+        let shouldReview = !LocalMemoryAutomation.onlyCurrentMaterials(request.regenerationInstruction ?? "") &&
+            (reviewMemoryOnNextAction || request.lastRunWasPrivate || request.resultMayContainMemory)
         reviewMemoryOnNextAction = false
         skipAutomaticMemory = false
         if shouldReview {

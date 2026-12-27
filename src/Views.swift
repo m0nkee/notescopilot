@@ -496,7 +496,8 @@ struct PanelView: View {
 
     private func submitPrompt(_ submitted: String, authored: Bool = true, recallIntent: String? = nil) {
         let previous = engine.previousDraftForReview(task: submitted)
-        let shouldReview = reviewMemoryOnNextAction || previous != nil
+        let shouldReview = !LocalMemoryAutomation.onlyCurrentMaterials(recallIntent ?? submitted) &&
+            (reviewMemoryOnNextAction || previous != nil)
         reviewMemoryOnNextAction = false
         let allowAutomatic = !skipAutomaticMemory
         skipAutomaticMemory = false
@@ -511,7 +512,7 @@ struct PanelView: View {
         let generation = engine.operationGeneration
         let source = engine.noteContext
         let sourceName = engine.contextSource
-        let history = engine.outgoingHistory
+        let history = engine.outgoingHistory(for: recallIntent ?? submitted)
         let imageIDs = engine.images.map(\.id)
         let continuous = engine.continuous
         let currentPrompt = prompt
@@ -527,7 +528,8 @@ struct PanelView: View {
             if case .cancelled = decision { return }
             guard engine.operationGeneration == generation, !engine.busy, engine.noteContext == source,
                   engine.contextSource == sourceName, engine.images.map(\.id) == imageIDs,
-                  engine.outgoingHistory == history, engine.continuous == continuous, prompt == currentPrompt,
+                  engine.outgoingHistory(for: recallIntent ?? submitted) == history,
+                  engine.continuous == continuous, prompt == currentPrompt,
                   engine.previousDraftForReview(task: submitted) == previous,
                   engine.nextWriteTarget.map({ live in writeTarget.map(live.sharesHostCapture) == true }) ?? (writeTarget == nil),
                   writeTarget.map({ $0.isCurrentForReview(panelIsKey: true) }) != false,
@@ -548,7 +550,8 @@ struct PanelView: View {
     private func recover(continuing: Bool) {
         guard engine.canReviewRecovery() else { return }
         let isPrivateContinuation = continuing && engine.outputMayContainMemory
-        let shouldReview = reviewMemoryOnNextAction || engine.outputMayContainMemory
+        let shouldReview = (reviewMemoryOnNextAction || engine.outputMayContainMemory) &&
+            !LocalMemoryAutomation.onlyCurrentMaterials(engine.recoveryMaterials?.prompt ?? "")
         reviewMemoryOnNextAction = false
         skipAutomaticMemory = false
         guard shouldReview else {
@@ -563,7 +566,7 @@ struct PanelView: View {
         let output = engine.output
         let images = engine.images.map(\.id)
         let continuous = engine.continuous
-        let history = engine.outgoingHistory
+        let history = engine.outgoingHistory(for: materials.prompt)
         var details = materials.historyCount == 0 ? [] :
             history.map { ($0.role == "assistant" ? "AI response" : "My task", $0.content) }
         if materials.imageCount > 0 {
@@ -579,7 +582,8 @@ struct PanelView: View {
             copilotMemoryPanel = nil
             if case .cancelled = decision { return }
             guard engine.operationGeneration == generation, !engine.busy, engine.output == output,
-                  engine.images.map(\.id) == images, engine.continuous == continuous, engine.outgoingHistory == history,
+                  engine.images.map(\.id) == images, engine.continuous == continuous,
+                  engine.outgoingHistory(for: materials.prompt) == history,
                   (try? AIRequestConfiguration.current()) == configuration else {
                 engine.lastError = CopilotMemoryError.changed.localizedDescription
                 return
@@ -612,7 +616,7 @@ struct PanelView: View {
     private var sendDetails: some View {
         let context = engine.outgoingContext
         let attachments = engine.images.count
-        let messages = engine.outgoingHistoryCount
+        let messages = engine.outgoingHistory(for: prompt).count
         let source = (engine.contextSource.hasPrefix("笔记库 · ") ? L10n.text("Full note")
                       : engine.contextSourceLabel.isEmpty ? L10n.text("Context") : engine.contextSourceLabel)
         var parts = context.isEmpty ? [] : [L10n.format("%@ · %lld characters", source, Int64(context.count))]

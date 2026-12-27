@@ -171,6 +171,9 @@ final class SharedMemoryFixture {
         automation.setReference(true)
         let chat = ChatEngine()
         chat.setContext(source + " I prefer writing quoted material.", source: "fixture")
+        let oldAddress = "ordinary earlier address marker 17 Synthetic River Lane"
+        chat.run(prompt: "Write ordinary feedback about \(oldAddress)")
+        try await eventually("ordinary history before enabling destination") { !chat.busy }
         let start = requests().count
         chat.run(prompt: "I prefer concise bullet points.")
         try await eventually("authored preference saved") {
@@ -205,10 +208,14 @@ final class SharedMemoryFixture {
                        requests()[index].contains { $0["role"] as? String == "assistant" && $0["content"] as? String == edited },
                        "Pause repeated the injected block or dropped the edited prior draft")
         index += 1
-        restored.run(prompt: "本次禁止引用任何记忆，原样输出选区材料。")
+        let exact = "本次禁止引用任何记忆。只处理本次原文，逐字抄录：实验记录完毕。"
+        try Self.check(restored.outgoingHistory(for: exact).isEmpty, "Preview still showed old history for an exact task")
+        let exactPermit = CopilotMemoryPermit(records: [records[1]], configuration: config, store: store, previousDraft: edited)
+        restored.run(prompt: exact, memory: exactPermit)
         try await eventually("strict task filtered old derived history") { !restored.busy }
-        try Self.check(wireMemory(requests()[index]).isEmpty && !text(requests()[index]).contains("prior-draft marker"),
-                       "A strict same-destination task carried earlier memory through history")
+        try Self.check(wireMemory(requests()[index]).isEmpty && !text(requests()[index]).contains("prior-draft marker") &&
+                       !text(requests()[index]).contains(oldAddress) && restored.history.contains { ($0["content"] as? String)?.contains(oldAddress) == true },
+                       "Exact work sent earlier ordinary history, previous draft, or selected memory, or dropped the local transcript")
         index += 1
         chat.run(prompt: "给 Quartz 项目写周报时不得列运费与交付安排。")
         try await eventually("explicit restriction") { !chat.busy }
@@ -239,6 +246,12 @@ final class SharedMemoryFixture {
         service.presentOffscreen = { $0.contentView?.layoutSubtreeIfNeeded() }
         defer { service.hide() }
         showService(service, text: source)
+        service.skipAutomaticMemory = true
+        service.customInstruction = "Ordinary Services task about \(oldAddress)"
+        service.runCustom()
+        await serviceRequest.task?.value
+        try Self.check(service.performToolKey("f"), "Could not start Services F from an ordinary turn")
+        index += 1
         service.customInstruction = "Outline the Quartz project freight and delivery schedule"
         service.runCustom()
         await serviceRequest.task?.value
@@ -255,6 +268,16 @@ final class SharedMemoryFixture {
         try Self.check(picker == nil && requests().count == index + 1 && wireMemory(requests()[index]).isEmpty &&
                        requests()[index].contains { $0["role"] as? String == "assistant" && $0["content"] as? String == latestEdit },
                        "Ordinary Services F lost the edited draft or opened a private review")
+        try Self.check(service.performToolKey("f"), "Could not start Services F from the edited draft")
+        service.reviewMemoryOnNextAction = true
+        service.customInstruction = "Use only the original text verbatim. Do not include any prior conversation."
+        service.runCustom()
+        await serviceRequest.task?.value
+        index += 1
+        try Self.check(picker == nil && requests().count == index + 1 && wireMemory(requests()[index]).isEmpty &&
+                       !text(requests()[index]).contains(oldAddress) && !text(requests()[index]).contains("Services edited draft marker") &&
+                       text(requests()[index]).contains(source) && service.displayEarlierTurns.contains { $0.answer == latestEdit },
+                       "Services exact task carried old material or discarded the local draft")
 
         let port = port
         let target = LocalDraftTarget(id: UUID(), baseURL: "http://127.0.0.1:11434/v1", model: "fixture", hasKey: false)!
