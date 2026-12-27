@@ -89,7 +89,7 @@ enum LocalMemoryMatching {
             entries = records.map { record in
                 let profile = Profile(record.matchingText)
                 return (record, LocalMemoryRecord.searchText(record.matchingText), profile,
-                        indexRelations ? LocalMemoryRelations(profile.folded) : nil,
+                        indexRelations ? LocalMemoryRelations(LocalMemoryMatching.foldedText(record.text), checkingTransfers: true) : nil,
                         indexRelations ? LocalMemorySignals.ExplicitFacts(profile.folded) : nil)
             }
             let labels = Set(entries.flatMap { $0.profile.signals.projects })
@@ -198,12 +198,12 @@ enum LocalMemoryMatching {
             let task = queryProfile(intent)
             let selection = queryProfile(source)
             let action = LocalMemoryMatching.foldedText(LocalMemoryMatching.separateInlineMaterial(in: intent).task)
-            let taskRelations = LocalMemoryRelations(action)
+            let taskRelations = LocalMemoryRelations(action, checkingTransfers: true)
             let taskFacts = LocalMemorySignals.ExplicitFacts(task.folded)
             let sourceRelations = LocalMemoryRelations(selection.folded)
             let switches = task.signals.changesProject(from: selection.signals)
             let restricted = LocalMemorySignals.hasSubstantiveRestriction(action)
-            let requiresAction = !LocalMemoryRelations.isRuleInquiry(action) &&
+            let requiresAction = !taskRelations.consultsTransferRule && !LocalMemoryRelations.isRuleInquiry(action) &&
                 action.range(of: #"允许|必须|务必|可以|\b(?:allow|permit|must|required|always)\b"#,
                              options: .regularExpression) != nil
             let projects = task.signals.projects.isEmpty ? selection.signals.projects : task.signals.projects
@@ -218,11 +218,12 @@ enum LocalMemoryMatching {
                 guard !Task.isCancelled else { return ([], []) }
                 let record = entry.record
                 let candidate = entry.profile
-                let relations = entry.relations ?? LocalMemoryRelations(candidate.folded)
+                let relations = entry.relations ?? LocalMemoryRelations(LocalMemoryMatching.foldedText(record.text), checkingTransfers: true)
                 if let project = record.context?.project, !projects.contains(Self.projectKey(project)) { continue }
                 if restricted && !candidate.signals.negative { continue }
                 if requiresAction && candidate.signals.negative && !task.signals.negative { continue }
                 guard !task.signals.conflicts(with: candidate.signals, fallback: selection.signals),
+                      taskRelations.permitsAutomaticUse(of: relations),
                       !taskRelations.conflicts(with: relations), switches || !sourceRelations.conflicts(with: relations),
                       !LocalMemorySignals.explicitStyleConflict(action, candidate.folded) else { continue }
                 if record.scope == .situational,
@@ -321,7 +322,7 @@ enum LocalMemoryMatching {
         init(_ task: String) {
             let profile = Profile(task)
             self.profile = profile
-            relations = LocalMemoryRelations(profile.folded)
+            relations = LocalMemoryRelations(profile.folded, checkingTransfers: true)
         }
 
         func conflicts(with earlier: String, scopeFrom source: String? = nil) -> Bool {
@@ -330,7 +331,7 @@ enum LocalMemoryMatching {
                 let scope = prior.signals.projects.isEmpty && prior.signals.identifiers.isEmpty ? Profile(source) : prior
                 if profile.signals.changesProject(from: scope.signals) { return true }
             }
-            return relations.conflicts(with: LocalMemoryRelations(prior.folded))
+            return relations.conflicts(with: LocalMemoryRelations(prior.folded, checkingTransfers: true))
         }
     }
 

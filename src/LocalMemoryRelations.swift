@@ -21,6 +21,27 @@ struct LocalMemoryRelations {
         let explicit: Bool
     }
 
+    private struct Transfer {
+        enum Action: Int, CaseIterable {
+            case send, publish, submit, upload
+        }
+
+        let action: Action
+        let object: String
+        let recipient: String
+        let prohibited: Bool
+
+        func sameObject(as other: Self) -> Bool {
+            action == other.action && !object.isEmpty && !other.object.isEmpty &&
+                sameScope(object, other.object)
+        }
+
+        func covers(_ other: Self) -> Bool {
+            sameObject(as: other) &&
+                (other.recipient.isEmpty || (!recipient.isEmpty && sameScope(recipient, other.recipient)))
+        }
+    }
+
     private static let absolute = #"(?<![a-z0-9.])(?<!版本)(?<!版本[ :：])(?<!构建号)(?<!构建号[ :：])(?<!version )(?<!release )(?<!build )(?<!v )(?:(?:[0-9]{4}[-/.][0-9]{1,2}[-/.][0-9]{1,2})|[0-9]{4}年[0-9]{1,2}月[0-9]{1,2}[日号])(?![0-9.])"#
     private static let relative = #"[0-9]{1,2}月[0-9]{1,2}[日号]|(?:上|下|本|这)?(?:星期|礼拜|周)[一二三四五六日天]|(?:今|明|昨|后)天|\b(?:(?:next|last|this)\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|today|tomorrow|yesterday)\b"#
     private static let absoluteDate = try! NSRegularExpression(pattern: absolute)
@@ -83,19 +104,29 @@ struct LocalMemoryRelations {
     private static let sentence = try! NSRegularExpression(pattern: #"[^。；;！？!?\n]+[。；;！？!?]?"#)
     private static let inquiry = try! NSRegularExpression(pattern:
         #"[?？]$|(?:吗|么)[。！!]?$|^(?:请问|能否|可否|是否|能不能|\b(?:can|could|should|may|whether|is it)\b)"#)
-    private static let politeDelivery = try! NSRegularExpression(pattern:
-        #"^(?:(?:能否|可以)?(?:请)?(?:您)?(?:帮忙|麻烦)(?:把|将)|\b(?:(?:could|can|would|will) you)\s+(?:please\s+)?(?:send|share|forward|submit|upload|publish)\b)"#)
-    private static let imperative = try! NSRegularExpression(pattern:
-        #"^(?:(?:(?:请|烦请|麻烦)(?:您|先)?(?:帮忙|协助)?)?(?:(?:把|将)[^，。]{2,64}?)?(?:发送|发给|转发|交给|交付|提交|发布|传达|上传|执行)|\b(?:please\s+)?(?:send|forward|share|publish|hand over|submit|upload|release)\b)"#)
+    private static let transferVerbs = [
+        #"转发给?|发送给?|发给|交给|交付给?|寄给|传给|分发给?|\b(?:send|sent|e-?mail|forward|share|deliver|distribute)(?:s|ed|ing)?\b"#,
+        #"发布|公布|公开发布|\b(?:publish|release)(?:s|d|ed|ing)?\b"#,
+        #"提交|呈交|\b(?:submit|submitted|submitting|submits)\b"#,
+        #"上传|\bupload(?:s|ed|ing)?\b"#
+    ].map { try! NSRegularExpression(pattern: $0) }
+    private static let transferRecipient = try! NSRegularExpression(pattern:
+        #"(?:^|\s+)(?:to|with|for)\s+|^[给到至]"#)
+    private static let recipientBeforeTransfer = try! NSRegularExpression(pattern: #"(?:向|给)([^，。\s]{2,24})$"#)
+    private static let objectBeforeRecipient = try! NSRegularExpression(pattern: #"^(.{2,48}?)(?:给|至|到)([^，。\s]{2,24})$"#)
+    private static let objectIntroduction = try! NSRegularExpression(pattern: #"^.*(?:把|将)"#)
+    private static let recipientInquiry = try! NSRegularExpression(pattern:
+        #"遵守|遵循|遵照|依据|按(?:照)?[^，。]{0,14}(?:规则|规定|要求)|(?:查询|核对|请问).{0,24}(?:规则|规定|权限|是否允许|是否可以)|(?:可以|能否|可否|是否允许|能不能)(?!(?:帮忙|麻烦|请|替我)).{1,45}(?:吗|么)$|\b(?:comply with|adhere to|follow)\b.{0,40}\b(?:rule|rules|policy|guidelines)\b|\b(?:can|may|could) (?:i|we|one)\b|\b(?:is|are)\b.{0,55}\b(?:permitted|allowed|prohibited)\b|\b(?:who|which recipients?)\b.{0,35}\b(?:can|may)\b"#)
     private static let edgeWords: Set<String> = ["完成", "集合", "开始", "结束", "发生", "为准", "进行", "左右", "以上", "以下",
         "日期", "日期为", "时间", "时间为", "安排", "暂定", "约定"]
 
     private var bindings: [Binding] = []
-    private var requestedActions: [Binding] = []
     private var order: [Order] = []
     private var opening: [String] = []
+    private var transfers: [Transfer] = []
+    private(set) var consultsTransferRule = false
 
-    init(_ text: String) {
+    init(_ text: String, checkingTransfers: Bool = false) {
         let text = text.contains(",") ? LocalMemorySignals.replacing(Self.groupingComma, in: text, with: "") : text
         // The short record limit usually makes this a single clause. Skip the
         // relationship patterns when the record has no possible marker.
@@ -109,9 +140,12 @@ struct LocalMemoryRelations {
                 .contains(where: text.contains)
         let hasOrder = ["先", "前", "后", "第一句", "第一段", "首句", "首段", "开头", "开篇",
                         "before", "after", "prior to", "following"].contains(where: text.contains)
-        guard hasBindings || hasOrder else { return }
+        guard hasBindings || hasOrder || checkingTransfers else { return }
         for sentence in LocalMemorySignals.fragments(Self.sentence, in: text) {
-            let isInquiry = Self.isRuleInquiry(sentence)
+            let wording = sentence.trimmingCharacters(in: CharacterSet(charactersIn: "。！？!?；;").union(.whitespaces))
+            let ruleRequest = checkingTransfers && !LocalMemorySignals.matches(Self.recipientInquiry, in: wording).isEmpty
+            let isInquiry = Self.isRuleInquiry(sentence) || ruleRequest
+            if ruleRequest { consultsTransferRule = true }
             let pieces: [String]
             if let condition = LocalMemorySignals.leadingCondition(in: sentence) {
                 pieces = [String(sentence[..<condition.bodyStart]), String(sentence[condition.bodyStart...])]
@@ -125,6 +159,7 @@ struct LocalMemoryRelations {
                 let next = index + 1 < clauses.count ? clauses[index + 1] : ""
                 let previous = index > 0 ? clauses[index - 1] : ""
                 if hasBindings { addBindings(clause, previous: previous, next: next, isInquiry: isInquiry) }
+                if checkingTransfers { transfers.append(contentsOf: Self.readTransfers(clause)) }
                 if hasOrder {
                     if let match = LocalMemorySignals.matches(Self.openingPlacement, in: clause).first,
                        let range = (1...2).compactMap({ Range(match.range(at: $0), in: clause) }).first {
@@ -142,6 +177,62 @@ struct LocalMemoryRelations {
 
     static func isRuleInquiry(_ text: String) -> Bool {
         !LocalMemorySignals.matches(inquiry, in: text.trimmingCharacters(in: .whitespacesAndNewlines)).isEmpty
+    }
+
+    private static func readTransfers(_ text: String) -> [Transfer] {
+        Transfer.Action.allCases.compactMap { action in
+            guard let verb = LocalMemorySignals.matches(transferVerbs[action.rawValue], in: text).first,
+                  let range = Range(verb.range, in: text) else { return nil }
+            let lead = String(text[..<range.lowerBound])
+            let tail = String(text[range.upperBound...])
+            let banned = LocalMemorySignals.matches(constraint, in: text).contains { match in
+                guard kind(of: match) == .permission, let span = Range(match.range, in: text),
+                      span.upperBound <= range.lowerBound else { return false }
+                return value(text[span], kind: .permission) == "prohibited"
+            } || LocalMemorySignals.hasSubstantiveRestriction(lead)
+            let object: String
+            let recipient: String
+            if text[range].unicodeScalars.first?.properties.isIdeographic == true {
+                let unwrapped = LocalMemorySignals.replacing(objectIntroduction, in: lead, with: "")
+                if let before = LocalMemorySignals.matches(recipientBeforeTransfer, in: unwrapped).first,
+                   let role = Range(before.range(at: 1), in: unwrapped),
+                   let whole = Range(before.range, in: unwrapped), !tail.isEmpty {
+                    recipient = String(unwrapped[role])
+                    let earlierObject = unwrapped[..<whole.lowerBound]
+                    object = earlierObject.isEmpty || unwrapped == lead ? tail : String(earlierObject)
+                } else if !text[range].hasSuffix("给"), let split = LocalMemorySignals.matches(objectBeforeRecipient, in: tail).first,
+                          let subject = Range(split.range(at: 1), in: tail), let role = Range(split.range(at: 2), in: tail) {
+                    object = String(tail[subject])
+                    recipient = String(tail[role])
+                } else {
+                    object = LocalMemorySignals.replacing(constraint, in: unwrapped, with: "")
+                    recipient = LocalMemorySignals.replacing(transferRecipient, in: tail, with: "")
+                }
+            } else if let delimiter = LocalMemorySignals.matches(transferRecipient, in: tail).first,
+                      let target = Range(delimiter.range, in: tail) {
+                let followingVerb = tail[..<target.lowerBound].trimmingCharacters(in: .whitespaces)
+                object = followingVerb.isEmpty ? LocalMemorySignals.replacing(constraint, in: lead, with: "") : followingVerb
+                recipient = String(tail[target.upperBound...])
+            } else {
+                object = tail
+                recipient = ""
+            }
+            let destination = recipient.trimmingCharacters(in: CharacterSet(charactersIn: "吗么呢?？").union(.whitespaces))
+            return Transfer(action: action, object: context(object[...]), recipient: context(destination[...]), prohibited: banned)
+        }
+    }
+
+    func permitsAutomaticUse(of candidate: Self) -> Bool {
+        for request in transfers where !request.recipient.isEmpty {
+            let alternatives = candidate.transfers.filter { request.sameObject(as: $0) && !$0.recipient.isEmpty }
+                if !alternatives.isEmpty && !alternatives.contains(where: { request.covers($0) }) { return false }
+        }
+        // A matching subject can rank a prohibition highly, but only an
+        // aligned negative instruction or a rule request makes it applicable.
+        let prohibitions = candidate.transfers.filter(\.prohibited)
+        return prohibitions.allSatisfy { banned in
+            transfers.contains { request in request.covers(banned) && (request.prohibited || consultsTransferRule) }
+        }
     }
 
     private static func joinsOrder(_ first: String, _ second: String) -> Bool {
@@ -200,11 +291,6 @@ struct LocalMemoryRelations {
         let located = LocalMemorySignals.matches(Self.constraint, in: clause).compactMap { match -> (Kind, Range<String.Index>)? in
             guard let kind = Self.kind(of: match), let span = Range(match.range, in: clause) else { return nil }
             return (kind, span)
-        }
-        let polite = !LocalMemorySignals.matches(Self.politeDelivery, in: clause).isEmpty
-        if !located.contains(where: { $0.0 == .permission }) &&
-            (polite || (!isInquiry && !LocalMemorySignals.matches(Self.imperative, in: clause).isEmpty)) {
-            requestedActions.append(Binding(kind: .permission, value: "allowed", scope: Self.context(clause[...]), leadingScope: ""))
         }
         for (index, match) in located.enumerated() {
             let (kind, span) = match
@@ -399,13 +485,17 @@ struct LocalMemoryRelations {
     }
 
     func conflicts(with candidate: @autoclosure () -> Self) -> Bool {
-        guard !bindings.isEmpty || !requestedActions.isEmpty || !order.isEmpty || !opening.isEmpty else { return false }
+        guard !bindings.isEmpty || !order.isEmpty || !opening.isEmpty || !transfers.isEmpty else { return false }
         let other = candidate()
-        for binding in bindings + requestedActions {
+        if !consultsTransferRule && transfers.contains(where: { current in
+            other.transfers.contains { earlier in current.prohibited != earlier.prohibited &&
+                (current.covers(earlier) || earlier.covers(current)) }
+        }) { return true }
+        for binding in bindings {
             guard !binding.scope.isEmpty else { continue }
             if binding.kind == .permission && other.bindings.contains(where: { Self.opposesExclusiveMode(binding, $0) }) { return true }
             let numeric = [.money, .count, .mass, .volume, .duration, .rate].contains(binding.kind)
-            let peers = (other.bindings + other.requestedActions).filter {
+            let peers = other.bindings.filter {
                 $0.kind == binding.kind && (Self.sameScope($0.scope, binding.scope)
                     || (numeric && !binding.leadingScope.isEmpty && Self.sameScope($0.leadingScope, binding.leadingScope)))
             }

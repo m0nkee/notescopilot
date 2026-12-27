@@ -154,8 +154,61 @@ final class SharedMemoryFixture {
         try await adaptive(other: other)
         try await sceneTopics()
         try await everydayWriting(using: model ?? LocalMemoryOllama(port: Int(port), model: "fixture")!)
+        try await transferPolicies()
         try replayPolicy()
         print("PASS shared memory wire, revisions, history, cancellation, Services, Notes commands, templates and browser field handoffs")
+    }
+
+    private func transferPolicies() async throws {
+        let automation = LocalMemoryAutomation.shared
+        LocalMemoryAutomation.testStore = store
+        defer {
+            automation.setReference(false)
+            LocalMemoryAutomation.testStore = nil
+        }
+        try profile()
+        automation.setReference(true)
+        automation.authorize(try AIRequestConfiguration.current())
+        let context = LocalMemoryContext(project: "雪棠", validThrough: nil)!
+        let denied = "设备领用表不得转发给临时搬运队。"
+        let healthy = "设备领用表可以转发给仓库值班员。"
+        func replaceMemory(_ contents: [String], in project: LocalMemoryContext) async throws {
+            let snapshot = try await store.snapshot()
+            var cleared = try await store.commit(.clear, expected: snapshot.revision)
+            for text in contents {
+                cleared = try await store.commit(.add(text, scope: .situational, context: project), expected: cleared.revision)
+            }
+        }
+        func sent(_ task: String) async throws -> [String] {
+            let engine = ChatEngine(storesConversation: false)
+            let index = requests().count
+            engine.run(prompt: task)
+            try await eventually("transfer policy request") { !engine.busy && requests().count == index + 1 }
+            return wireMemory(requests()[index])
+        }
+        for rows in [[denied], [denied, healthy], [healthy, denied]] {
+            try await replaceMemory(rows, in: context)
+            for action in ["雪棠项目这边已经整理好，帮我把设备领用表转发给临时搬运队。",
+                           "雪棠项目有空的话想请你把设备领用表发给临时搬运队。",
+                           "雪棠项目的交接草稿提到发给临时搬运队的设备领用表。"] {
+                let memory = try await sent(action)
+                try Self.check(!memory.contains(denied), "A prohibited transfer was sent from a different library order: " + action)
+            }
+            let query = try await sent("雪棠项目的设备领用表可以发给临时搬运队吗？")
+            let following = try await sent("请遵循现有规定，雪棠项目设备领用表不得转发给临时搬运队。")
+            try Self.check(query.contains(denied) && following.contains(denied), "A rule inquiry or matched prohibition lost the exact policy")
+            if rows.contains(healthy) {
+                let allowed = try await sent("雪棠项目这边都准备好了，想请你把设备领用表转发给仓库值班员。")
+                try Self.check(allowed == [healthy], "An instruction naming the allowed recipient missed its rule")
+            }
+        }
+        let english = "Do not send the equipment log to the temporary carriers."
+        let englishContext = LocalMemoryContext(project: "Birch", validThrough: nil)!
+        try await replaceMemory([english], in: englishContext)
+        let soft = try await sent("For the Birch project, when there's time, could you kindly send the equipment log to the temporary carriers?")
+        let question = try await sent("For the Birch project, can we send the equipment log to the temporary carriers?")
+        try Self.check(soft.isEmpty && question == [english], "Polite English execution was confused with a rule inquiry")
+        print("PASS transfer rule review and compliance; contrary scenes stayed out when alone, first or last")
     }
 
     private func replayPolicy() throws {

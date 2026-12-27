@@ -182,20 +182,29 @@ struct SQLiteMemoryFixture {
         let library = LocalMemoryMatching.Library([note], indexRelations: true)
         for task in ["在霁岩项目，请把门店点检清册发给外聘保洁。",
                      "在霁岩项目，必须把门店点检清册发给外聘保洁。",
-                     "在霁岩项目，能否帮忙把门店点检清册发给外聘保洁？"] {
+                     "在霁岩项目，能否帮忙把门店点检清册发给外聘保洁？",
+                     "霁岩项目这边都准备好了，帮我把门店点检清册转发给外聘保洁。",
+                     "霁岩项目有空的话，想请你把门店点检清册发给外聘保洁。",
+                     "在霁岩项目，帮我把门店点检清册发给库房经理。",
+                     "在霁岩项目，帮我把促销海报发给外聘保洁。",
+                     "为霁岩项目整理门店点检清册，里面提到发给外聘保洁。"] {
             precondition(library.automaticEvidence(intent: task, source: "").candidates.isEmpty,
                          "Contrary command survived before vector comparison: \(task)")
             let result = await recall.matches(state, intent: task, source: "")
             precondition(result.isEmpty)
         }
         for task in ["在霁岩项目，门店点检清册不得发给外聘保洁。",
-                     "在霁岩项目，门店点检清册可以发给外聘保洁吗？"] {
+                     "在霁岩项目，门店点检清册可以发给外聘保洁吗？",
+                     "在霁岩项目，可以向外聘保洁发送门店点检清册吗？",
+                     "整理霁岩项目的交接说明，按照发放规定注明门店点检清册能否发给外聘保洁。"] {
             let result = await recall.matches(state, intent: task, source: "")
             precondition(result.map(\.record) == [note], "An inquiry or consistent rule failed to retrieve the policy: \(task)")
         }
-        let deny = LocalMemoryRelations("do not send the inspection sheet to the contractor")
-        precondition(LocalMemoryRelations("could you please send the inspection sheet to the contractor?").conflicts(with: deny))
-        precondition(!LocalMemoryRelations("can we send the inspection sheet to the contractor?").conflicts(with: deny))
+        let deny = LocalMemoryRelations("do not send the inspection sheet to the contractor", checkingTransfers: true)
+        let opposing = LocalMemoryRelations("when you're ready, could you kindly email the inspection sheet to the contractor?", checkingTransfers: true)
+        let question = LocalMemoryRelations("can we send the inspection sheet to the contractor?", checkingTransfers: true)
+        precondition(opposing.conflicts(with: deny) && !opposing.permitsAutomaticUse(of: deny))
+        precondition(!question.conflicts(with: deny) && question.permitsAutomaticUse(of: deny))
     }
 
     private static func situationalOrder() async {
