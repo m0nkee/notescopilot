@@ -846,14 +846,14 @@ struct PanelView: View {
             ForEach(visible) { action in
                 Button(action.title) {
                     suggestions = []
-                    run(action.instruction)
+                    run(action.instruction, recallIntent: action.title)
                 }
             }
             Menu(L10n.text("More Writing Actions")) {
                 ForEach(quickActions.filter { action in !visible.contains(where: { $0.id == action.id }) }) { action in
                     Button(action.title) {
                         suggestions = []
-                        run(action.instruction)
+                        run(action.instruction, recallIntent: action.title)
                     }
                 }
             }
