@@ -442,7 +442,7 @@ final class SelectionAIRequest {
     }
 
     func priorDraftRequiresReview(for instruction: String) -> Bool {
-        priorDraftRequiresReview || (answeredAutomaticApproval != nil && !LocalMemoryAutomation.allowsMemory(instruction) &&
+        priorDraftRequiresReview || (answeredAutomaticApproval != nil && !LocalMemoryAutomation.allowsDerivedHistory(instruction) &&
             LocalMemoryAutomation.refersToEarlierDraft(instruction))
     }
 
@@ -457,7 +457,7 @@ final class SelectionAIRequest {
              reference: @escaping () throws -> ExplainReference = { .init() }) {
         var history: [ChatMessageRecord] = []
         if followUp { history = historyForFollowUp() }
-        let permitsDerivedHistory = LocalMemoryAutomation.allowsMemory(instruction)
+        let permitsDerivedHistory = LocalMemoryAutomation.allowsDerivedHistory(instruction)
         if !permitsDerivedHistory { history.removeAll { $0.automaticApproval != nil } }
         let wrapsContext = !followUp || history.isEmpty || !permitsDerivedHistory
         let user = AIService.selectionUserMessage(instruction: instruction,
@@ -533,7 +533,7 @@ final class SelectionAIRequest {
                 }
                 let context = prompt.wrapsContext ? selection.text : ""
                 let fields = try reference()
-                let permitsDerivedHistory = LocalMemoryAutomation.allowsMemory(prompt.instruction)
+                let permitsDerivedHistory = LocalMemoryAutomation.allowsDerivedHistory(prompt.instruction)
                 var history = self.replayable(prompt.history, for: configuration).filter {
                     permitsDerivedHistory || $0.automaticApproval == nil
                 }

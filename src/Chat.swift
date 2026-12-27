@@ -697,7 +697,7 @@ final class ChatEngine: ObservableObject {
     func previousDraftForReview(task: String) -> String? {
         if let previousMemoryDraft { return previousMemoryDraft }
         guard outputAutomaticApproval != nil, !output.isEmpty, notesCommandContextCount == nil,
-              !LocalMemoryAutomation.allowsMemory(task), LocalMemoryAutomation.refersToEarlierDraft(task) else { return nil }
+              !LocalMemoryAutomation.allowsDerivedHistory(task), LocalMemoryAutomation.refersToEarlierDraft(task) else { return nil }
         return output
     }
 
@@ -1122,7 +1122,7 @@ final class ChatEngine: ObservableObject {
             sessionProfileIdentity = configuration.profileIdentity
         }
         let context = (notesCommandContext ?? noteContext).trimmingCharacters(in: .whitespacesAndNewlines)
-        let permitsDerivedHistory = LocalMemoryAutomation.allowsMemory(prompt)
+        let permitsDerivedHistory = LocalMemoryAutomation.allowsDerivedHistory(prompt)
         let sentHistory = isNotesCommand ? [] : historyForRequest(configuration).filter {
             permitsDerivedHistory || $0.automaticApproval == nil
         }

@@ -189,7 +189,7 @@ enum LocalMemoryMatching {
             // The current request can prohibit an action in wording that the
             // relation parser cannot attach to a named subject. A positive
             // saved rule must not weaken that explicit restriction.
-            if task.signals.negative && !candidate.signals.negative { return false }
+            if LocalMemorySignals.hasSubstantiveRestriction(task.folded) && !candidate.signals.negative { return false }
             if candidate.signals.negative && !task.signals.negative,
                task.folded.range(of: #"允许|必须|务必|可以|\b(?:allow|permit|must|required|always)\b"#, options: .regularExpression) != nil {
                 return false

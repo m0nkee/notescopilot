@@ -23,6 +23,14 @@ struct LocalMemorySignals {
         #"(?:生产|线上|测试|开发)(?:环境|服务器|服务|库|服)|(?:生产|线上)(?=(?:自动)?(?:回滚|部署|发布|变更|切流))|预发布(?:环境)?|演练(?:环境)?|沙箱|\b(?:production|prod|staging|preprod|sandbox|uat)\b|\b(?:test|dev|development)\s+(?:environment|env)\b"#)
     private static let negativePattern = try! NSRegularExpression(pattern:
         #"不(?!锈钢|干胶)|未(?!来)|勿|禁止|无须|无需|拒绝|避免|\bno\b(?!\s*\.?\s*\d)|\b(?:not|never|cannot|without|avoid|prohibit(?:ed)?|forbid(?:den)?|don't|doesn't|mustn't|can't)\b"#)
+    private static let outputBoilerplate = try! NSRegularExpression(pattern:
+        #"(?:不要|无需|无须|不必)(?:另外|另行|额外)?(?:解释|添加解释|说明原因|添加评论)|\b(?:(?:do not|don't) explain|without (?:any )?commentary|no additional explanation)\b"#,
+        options: .caseInsensitive)
+
+    static func hasSubstantiveRestriction(_ intent: String) -> Bool {
+        let clean = replacing(outputBoilerplate, in: intent, with: " ")
+        return !matches(negativePattern, in: clean).isEmpty
+    }
     private static let reverseActionPattern = try! NSRegularExpression(pattern:
         #"关闭|禁用|停用|撤销|撤回|\b(?:disable|disabled|deactivate|deactivated|revoke|revoked)\b"#)
     private static let materialPattern = try! NSRegularExpression(pattern:

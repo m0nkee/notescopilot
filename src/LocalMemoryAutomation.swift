@@ -153,6 +153,10 @@ final class LocalMemoryAutomation: ObservableObject {
                      options: [.regularExpression, .caseInsensitive]) != nil
     }
 
+    static func allowsDerivedHistory(_ intent: String) -> Bool {
+        allowsMemory(intent) && !LocalMemorySignals.hasSubstantiveRestriction(LocalMemoryRecord.searchText(intent).lowercased())
+    }
+
     func beginLearning(_ submitted: String?, owner: UUID, store: LocalMemoryStore? = nil) async -> LearningTicket? {
         guard learningEnabled, !locked, extraction == nil, let extractor,
               let submitted, Self.allowsMemory(submitted), let statement = LocalMemoryExtraction.statement(submitted) else { return nil }
