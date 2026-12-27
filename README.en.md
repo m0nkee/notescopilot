@@ -10,15 +10,15 @@ A native writing tool for Apple Notes and other Mac apps. Connect your own cloud
 
 </div>
 
-## v2.21.0 features and architecture
+## v2.22.0 shared memory (pre-release preview)
 
-Double-press `M` to work with a selection or start a custom prompt. Review, follow up, scroll back through the session, and copy the current draft. Apple Notes tools include slash commands, templates, and a local library. A selection can also open Skills & Memory for drafting with your own local model.
+The AI panel, Notes Library, Writing Tools, macOS text services, supported browser fields, Notes AI commands, templates, and the **+** local drafting workspace share one local snippet library. Each action starts with zero snippets selected. Pick up to two and review the request materials and the local or remote model address before sending. In Writing Tools results and `F` follow-ups, use the bookmark menu in the title bar. Templates without AI slots can append selected snippets as plain text in Notes.
 
-[![NotesCopilot v2.21.0 architecture diagram in Simplified Chinese showing writing, Apple Notes, local skills and encrypted memory, settings, and updates](docs/architecture/v2.21.0/notescopilot-v2.21.0.png)](docs/architecture/v2.21.0/notescopilot-v2.21.0.png)
+[![NotesCopilot v2.22.0 shared memory architecture in Simplified Chinese, showing entry points, snippet review, model endpoints, and templates](docs/architecture/v2.22.0/notescopilot-v2.22.0.png)](docs/architecture/v2.22.0/notescopilot-v2.22.0.png)
 
-[Version architecture and permissions (Simplified Chinese)](docs/architecture/v2.21.0/README.md) · [Download the offline diagram (ZIP)](docs/architecture/v2.21.0/notescopilot-v2.21.0-offline.zip?raw=true)
+[Architecture and usage table (Simplified Chinese)](docs/architecture/v2.22.0/README.md) · [Download SVG](docs/architecture/v2.22.0/notescopilot-v2.22.0.svg?raw=true) · [Download the offline diagram (ZIP)](docs/architecture/v2.22.0/notescopilot-v2.22.0-offline.zip?raw=true) · [v2.21.0 architecture](docs/architecture/v2.21.0/README.md)
 
-> The diagram covers the [v2.21.0 release](https://github.com/m0nkee/notescopilot/releases/tag/v2.21.0). The guide below describes the default branch’s v2.16.3 source. Automatic proofreading was removed in v2.18.0. In v2.21.0, copy ordinary writing results and paste them into the source app.
+> The diagram covers the v2.22.0 signed candidate, commit `b142eaa7`. The historical guide below describes the default branch’s v2.16.3 source.
 
 ## Local Chinese Proofreading (Preview)
 
@@ -117,6 +117,10 @@ With an Apple-issued code signing identity, run `scripts/check-update-install.sh
 [Architecture (Chinese)](docs/ARCHITECTURE.md) · [Validation (Chinese)](docs/VALIDATION.md) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE)
 
 ## Known limitations and troubleshooting
+
+**Where do I edit or retry a v2.22.0 result?** Choose **Edit**, then **Use Edited Draft** in the main AI panel. AI slash commands run directly in Apple Notes show their results and retry controls in a separate **Notes Command Result** window. An AI template can start with zero snippets and offer a fresh selection when you retry unfinished slots. [v2.22.0 FAQ in Simplified Chinese](docs/architecture/v2.22.0/README.md#常见问题)
+
+**Which tasks can I stop in v2.22.0?** Use `/stop` in the original Notes editor to cancel a command or template started there. The main panel’s Stop control applies to work started in that panel. [Stopping generation in Simplified Chinese](docs/architecture/v2.22.0/README.md#停止生成)
 
 **macOS says it cannot check the app for malicious software on first launch.** The release is signed with an Apple Development certificate and has yet to receive Apple notarization. If you obtained the DMG from this project's GitHub release and its SHA-256 matches the checksum for that version, dismiss the initial alert with **Done**. Open **System Settings → Privacy & Security**, find NotesCopilot in the Security section, choose **Open Anyway**, and confirm the system prompt. This option appears after you attempt to open the app. [Apple's guide to opening apps on your Mac](https://support.apple.com/en-us/102445)
 

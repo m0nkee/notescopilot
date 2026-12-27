@@ -10,15 +10,15 @@ Apple 备忘录与其他 Mac 应用里的原生写作工具，可连接自己的
 
 </div>
 
-## v2.21.0 功能与架构
+## v2.22.0 共用记忆（发布前预览）
 
-双按 `M` 可处理选区或打开自定义写作。生成后可以审稿、继续追问、上滑回看，再复制当前稿。兼顾备忘录的斜杠命令、模板和本机笔记库，选区内还可主动打开「技能与记忆」用自备本机模型起草。
+主 AI 面板、笔记库、写作工具、文字服务、受支持的网页字段、Notes AI 命令、模板和「＋」本机技能都可使用同一个本机短句库。每次默认零条，最多手选两条；发送前可核对本次材料和本机或远端模型地址。在写作工具的结果页和 `F` 追问中，从标题栏书签菜单开启记忆。无 AI 槽的模板可把已选短句作为纯文本追加到笔记。
 
-[![NotesCopilot v2.21.0 架构总图，展示写作与追问、备忘录、技能与加密记忆，以及设置和更新路径](docs/architecture/v2.21.0/notescopilot-v2.21.0.png)](docs/architecture/v2.21.0/notescopilot-v2.21.0.png)
+[![NotesCopilot v2.22.0 共用记忆架构图，展示入口、短句选择、模型端点与模板的区别](docs/architecture/v2.22.0/notescopilot-v2.22.0.png)](docs/architecture/v2.22.0/notescopilot-v2.22.0.png)
 
-[版本架构与权限说明](docs/architecture/v2.21.0/README.md) · [下载离线交互图（ZIP）](docs/architecture/v2.21.0/notescopilot-v2.21.0-offline.zip?raw=true)
+[版本架构与使用表](docs/architecture/v2.22.0/README.md) · [下载矢量 SVG](docs/architecture/v2.22.0/notescopilot-v2.22.0.svg?raw=true) · [下载离线交互图（ZIP）](docs/architecture/v2.22.0/notescopilot-v2.22.0-offline.zip?raw=true) · [v2.21.0 完整架构](docs/architecture/v2.21.0/README.md)
 
-> 上图对应 [v2.21.0 发行版](https://github.com/m0nkee/notescopilot/releases/tag/v2.21.0)。下文保留默认分支 v2.16.3 的源码指南。自动校对已在 v2.18.0 移除，v2.21.0 普通写作结果请复制后粘贴。
+> 上图依据 v2.22.0 签名候选 `b142eaa7`。下文为默认分支 v2.16.3 的历史源码指南。
 
 ## 本地中文校对（预览）
 
@@ -117,6 +117,10 @@ scripts/package-dmg.sh
 [架构说明](docs/ARCHITECTURE.md) · [验证记录](docs/VALIDATION.md) · [版本历史](CHANGELOG.md) · [MIT 许可证](LICENSE)
 
 ## 常见问题与当前限制
+
+**v2.22.0 在哪里编辑结果和重试？** 在主 AI 面板点「编辑」并采用手改稿。Notes 正文 AI 斜杠的结果及重试在独立的「备忘录命令结果」窗口。AI 模板初次可零选，失败后可为待填槽重新选记忆。 [v2.22.0 常见问题](docs/architecture/v2.22.0/README.md#常见问题)
+
+**v2.22.0 的停止命令影响哪些任务？** 在 Notes 正文用 `/stop` 停止原编辑区的正文命令或模板，主面板的「停止」处理面板任务。 [停止生成](docs/architecture/v2.22.0/README.md#停止生成)
 
 **首次打开时，macOS 提示「无法检查是否包含恶意软件」。** 当前发布包使用 Apple Development 证书签名，尚未经过 Apple 公证。若确认 DMG 来自本项目的 GitHub 发布页，且 SHA-256 与同版校验文件一致，可先点「完成」，再到「系统设置 → 隐私与安全性」，在安全性区域找到 NotesCopilot，点「仍要打开」并按系统提示确认。该选项会在尝试打开应用后出现。[Apple 官方说明](https://support.apple.com/zh-cn/102445)
 
