@@ -25,11 +25,14 @@ struct LocalMemoryRelations {
         enum Action: Int, CaseIterable {
             case send, publish, submit, upload
         }
+        enum Intent {
+            case execute, prohibit, checkRule
+        }
 
         let action: Action
         let object: String
         let recipient: String
-        let prohibited: Bool
+        let intent: Intent
 
         func sameObject(as other: Self) -> Bool {
             action == other.action && !object.isEmpty && !other.object.isEmpty &&
@@ -101,7 +104,7 @@ struct LocalMemoryRelations {
         #"(?:把|将)([^，。！？]{2,45}?)(?:放|写|移|排)(?:在|到)?(?:第一句|第一段|首句|首段|开头|开篇)|(?:第一句|第一段|首句|首段|开头|开篇)(?:要|应|先|须)?(?:写|说|交代|说明|列出|列|放|强调)([^，。！？]{2,45})$"#)
     private static let boundary = CharacterSet(charactersIn: "，,。；;！？!?\n")
     private static let groupingComma = try! NSRegularExpression(pattern: #"(?<=\d),(?=\d{3}(?:\D|$))"#)
-    private static let sentence = try! NSRegularExpression(pattern: #"[^。；;！？!?\n]+[。；;！？!?]?"#)
+    private static let sentence = try! NSRegularExpression(pattern: #"(?:(?<=\d)\.(?=\d)|[^.。；;！？!?\n])+[.。；;！？!?]?"#)
     private static let inquiry = try! NSRegularExpression(pattern:
         #"[?？]$|(?:吗|么)[。！!]?$|^(?:请问|能否|可否|是否|能不能|\b(?:can|could|should|may|whether|is it)\b)"#)
     private static let transferVerbs = [
@@ -116,7 +119,7 @@ struct LocalMemoryRelations {
     private static let objectBeforeRecipient = try! NSRegularExpression(pattern: #"^(.{2,48}?)(?:给|至|到)([^，。\s]{2,24})$"#)
     private static let objectIntroduction = try! NSRegularExpression(pattern: #"^.*(?:把|将)"#)
     private static let recipientInquiry = try! NSRegularExpression(pattern:
-        #"遵守|遵循|遵照|依据|按(?:照)?[^，。]{0,14}(?:规则|规定|要求)|(?:查询|核对|请问).{0,24}(?:规则|规定|权限|是否允许|是否可以)|(?:可以|能否|可否|是否允许|能不能)(?!(?:帮忙|麻烦|请|替我)).{1,45}(?:吗|么)$|\b(?:comply with|adhere to|follow)\b.{0,40}\b(?:rule|rules|policy|guidelines)\b|\b(?:can|may|could) (?:i|we|one)\b|\b(?:is|are)\b.{0,55}\b(?:permitted|allowed|prohibited)\b|\b(?:who|which recipients?)\b.{0,35}\b(?:can|may)\b"#)
+        #"遵守|遵循|遵照|依据|按(?:照)?[^，。]{0,14}(?:规则|规定|要求)|(?:查询|核对|请问).{0,24}(?:规则|规定|权限|是否允许|是否可以)|^(?:请问\s*)?(?:能否|可否|是否允许|是否可以|能不能)(?!\s*(?:帮忙|麻烦|请|替我|帮我|你|您))|(?:可以|能否|可否|是否允许|能不能)(?!(?:帮忙|麻烦|请|替我|帮我|你|您)).{1,45}(?:吗|么)$|\b(?:comply with|adhere to|follow)\b.{0,40}\b(?:rule|rules|policy|guidelines)\b|\b(?:can|may|could) (?:i|we|one)\b|\b(?:is|are)\b.{0,55}\b(?:permitted|allowed|prohibited)\b|\b(?:who|which recipients?)\b.{0,35}\b(?:can|may)\b"#)
     private static let edgeWords: Set<String> = ["完成", "集合", "开始", "结束", "发生", "为准", "进行", "左右", "以上", "以下",
         "日期", "日期为", "时间", "时间为", "安排", "暂定", "约定"]
 
@@ -124,7 +127,6 @@ struct LocalMemoryRelations {
     private var order: [Order] = []
     private var opening: [String] = []
     private var transfers: [Transfer] = []
-    private(set) var consultsTransferRule = false
 
     init(_ text: String, checkingTransfers: Bool = false) {
         let text = text.contains(",") ? LocalMemorySignals.replacing(Self.groupingComma, in: text, with: "") : text
@@ -142,10 +144,7 @@ struct LocalMemoryRelations {
                         "before", "after", "prior to", "following"].contains(where: text.contains)
         guard hasBindings || hasOrder || checkingTransfers else { return }
         for sentence in LocalMemorySignals.fragments(Self.sentence, in: text) {
-            let wording = sentence.trimmingCharacters(in: CharacterSet(charactersIn: "。！？!?；;").union(.whitespaces))
-            let ruleRequest = checkingTransfers && !LocalMemorySignals.matches(Self.recipientInquiry, in: wording).isEmpty
-            let isInquiry = Self.isRuleInquiry(sentence) || ruleRequest
-            if ruleRequest { consultsTransferRule = true }
+            let isInquiry = Self.isRuleInquiry(sentence)
             let pieces: [String]
             if let condition = LocalMemorySignals.leadingCondition(in: sentence) {
                 pieces = [String(sentence[..<condition.bodyStart]), String(sentence[condition.bodyStart...])]
@@ -158,8 +157,10 @@ struct LocalMemoryRelations {
             for (index, clause) in clauses.enumerated() {
                 let next = index + 1 < clauses.count ? clauses[index + 1] : ""
                 let previous = index > 0 ? clauses[index - 1] : ""
-                if hasBindings { addBindings(clause, previous: previous, next: next, isInquiry: isInquiry) }
-                if checkingTransfers { transfers.append(contentsOf: Self.readTransfers(clause)) }
+                let task = clause.trimmingCharacters(in: CharacterSet(charactersIn: ".").union(.whitespaces))
+                let ruleRequest = checkingTransfers && !LocalMemorySignals.matches(Self.recipientInquiry, in: task).isEmpty
+                if hasBindings { addBindings(clause, previous: previous, next: next, isInquiry: ruleRequest || (next.isEmpty && isInquiry)) }
+                if checkingTransfers { transfers.append(contentsOf: Self.readTransfers(task, checkingRule: ruleRequest)) }
                 if hasOrder {
                     if let match = LocalMemorySignals.matches(Self.openingPlacement, in: clause).first,
                        let range = (1...2).compactMap({ Range(match.range(at: $0), in: clause) }).first {
@@ -179,7 +180,7 @@ struct LocalMemoryRelations {
         !LocalMemorySignals.matches(inquiry, in: text.trimmingCharacters(in: .whitespacesAndNewlines)).isEmpty
     }
 
-    private static func readTransfers(_ text: String) -> [Transfer] {
+    private static func readTransfers(_ text: String, checkingRule: Bool) -> [Transfer] {
         Transfer.Action.allCases.compactMap { action in
             guard let verb = LocalMemorySignals.matches(transferVerbs[action.rawValue], in: text).first,
                   let range = Range(verb.range, in: text) else { return nil }
@@ -218,7 +219,14 @@ struct LocalMemoryRelations {
                 recipient = ""
             }
             let destination = recipient.trimmingCharacters(in: CharacterSet(charactersIn: "吗么呢?？").union(.whitespaces))
-            return Transfer(action: action, object: context(object[...]), recipient: context(destination[...]), prohibited: banned)
+            let intent: Transfer.Intent = banned ? .prohibit : (checkingRule ? .checkRule : .execute)
+            return Transfer(action: action, object: context(object[...]), recipient: context(destination[...]), intent: intent)
+        }
+    }
+
+    func checksTransferRule(in candidate: Self) -> Bool {
+        transfers.contains { request in
+            request.intent == .checkRule && candidate.transfers.contains { request.covers($0) }
         }
     }
 
@@ -229,9 +237,10 @@ struct LocalMemoryRelations {
         }
         // A matching subject can rank a prohibition highly, but only an
         // aligned negative instruction or a rule request makes it applicable.
-        let prohibitions = candidate.transfers.filter(\.prohibited)
+        let prohibitions = candidate.transfers.filter { $0.intent == .prohibit }
         return prohibitions.allSatisfy { banned in
-            transfers.contains { request in request.covers(banned) && (request.prohibited || consultsTransferRule) }
+            let relevant = transfers.filter { $0.covers(banned) }
+            return relevant.contains { $0.intent != .execute } && !relevant.contains { $0.intent == .execute }
         }
     }
 
@@ -487,9 +496,12 @@ struct LocalMemoryRelations {
     func conflicts(with candidate: @autoclosure () -> Self) -> Bool {
         guard !bindings.isEmpty || !order.isEmpty || !opening.isEmpty || !transfers.isEmpty else { return false }
         let other = candidate()
-        if !consultsTransferRule && transfers.contains(where: { current in
-            other.transfers.contains { earlier in current.prohibited != earlier.prohibited &&
-                (current.covers(earlier) || earlier.covers(current)) }
+        if transfers.contains(where: { current in
+            other.transfers.contains { earlier in
+                let conflicting = (current.intent == .execute && earlier.intent == .prohibit) ||
+                    (current.intent == .prohibit && earlier.intent == .execute)
+                return conflicting && (current.covers(earlier) || earlier.covers(current))
+            }
         }) { return true }
         for binding in bindings {
             guard !binding.scope.isEmpty else { continue }

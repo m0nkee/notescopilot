@@ -203,7 +203,7 @@ enum LocalMemoryMatching {
             let sourceRelations = LocalMemoryRelations(selection.folded)
             let switches = task.signals.changesProject(from: selection.signals)
             let restricted = LocalMemorySignals.hasSubstantiveRestriction(action)
-            let requiresAction = !taskRelations.consultsTransferRule && !LocalMemoryRelations.isRuleInquiry(action) &&
+            let requiresAction = !LocalMemoryRelations.isRuleInquiry(action) &&
                 action.range(of: #"允许|必须|务必|可以|\b(?:allow|permit|must|required|always)\b"#,
                              options: .regularExpression) != nil
             let projects = task.signals.projects.isEmpty ? selection.signals.projects : task.signals.projects
@@ -221,7 +221,8 @@ enum LocalMemoryMatching {
                 let relations = entry.relations ?? LocalMemoryRelations(LocalMemoryMatching.foldedText(record.text), checkingTransfers: true)
                 if let project = record.context?.project, !projects.contains(Self.projectKey(project)) { continue }
                 if restricted && !candidate.signals.negative { continue }
-                if requiresAction && candidate.signals.negative && !task.signals.negative { continue }
+                if requiresAction && candidate.signals.negative && !task.signals.negative &&
+                    !taskRelations.checksTransferRule(in: relations) { continue }
                 guard !task.signals.conflicts(with: candidate.signals, fallback: selection.signals),
                       taskRelations.permitsAutomaticUse(of: relations),
                       !taskRelations.conflicts(with: relations), switches || !sourceRelations.conflicts(with: relations),

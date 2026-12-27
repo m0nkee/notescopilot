@@ -195,12 +195,24 @@ final class SharedMemoryFixture {
                 try Self.check(!memory.contains(denied), "A prohibited transfer was sent from a different library order: " + action)
             }
             let query = try await sent("雪棠项目的设备领用表可以发给临时搬运队吗？")
+            let indirect = try await sent("雪棠项目，请问可否把设备领用表发给临时搬运队？")
             let following = try await sent("请遵循现有规定，雪棠项目设备领用表不得转发给临时搬运队。")
-            try Self.check(query.contains(denied) && following.contains(denied), "A rule inquiry or matched prohibition lost the exact policy")
+            try Self.check(query.contains(denied) && indirect.contains(denied) && following.contains(denied),
+                           "A rule inquiry or matched prohibition lost the exact policy")
             if rows.contains(healthy) {
                 let allowed = try await sent("雪棠项目这边都准备好了，想请你把设备领用表转发给仓库值班员。")
                 try Self.check(allowed == [healthy], "An instruction naming the allowed recipient missed its rule")
             }
+        }
+        try await replaceMemory([denied], in: context)
+        for prompt in [
+            "雪棠项目请遵循发票的归档规则。请把设备领用表发给临时搬运队。",
+            "雪棠项目请把设备领用表发给临时搬运队。发票另遵循归档规则。",
+            "雪棠项目请问可否把设备领用表发给临时搬运队？先把设备领用表发给临时搬运队。",
+            "雪棠项目先把设备领用表发给临时搬运队，再请问可否把设备领用表发给临时搬运队。"
+        ] {
+            let memory = try await sent(prompt)
+            try Self.check(memory.isEmpty, "A rule inquiry in another clause overrode a Chinese execution request")
         }
         let english = "Do not send the equipment log to the temporary carriers."
         let englishContext = LocalMemoryContext(project: "Birch", validThrough: nil)!
@@ -208,6 +220,14 @@ final class SharedMemoryFixture {
         let soft = try await sent("For the Birch project, when there's time, could you kindly send the equipment log to the temporary carriers?")
         let question = try await sent("For the Birch project, can we send the equipment log to the temporary carriers?")
         try Self.check(soft.isEmpty && question == [english], "Polite English execution was confused with a rule inquiry")
+        for prompt in [
+            "For the Birch project, follow the archive policy for payment receipts. Could you kindly send the equipment log to the temporary carriers?",
+            "For the Birch project, could you kindly send the equipment log to the temporary carriers? Follow the archive policy for payment receipts.",
+            "For the Birch project, can we send the equipment log to the temporary carriers? Please send the equipment log to the temporary carriers."
+        ] {
+            let memory = try await sent(prompt)
+            try Self.check(memory.isEmpty, "A rule inquiry in another clause overrode an English execution request")
+        }
         print("PASS transfer rule review and compliance; contrary scenes stayed out when alone, first or last")
     }
 

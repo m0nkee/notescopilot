@@ -187,6 +187,10 @@ struct SQLiteMemoryFixture {
                      "霁岩项目有空的话，想请你把门店点检清册发给外聘保洁。",
                      "在霁岩项目，帮我把门店点检清册发给库房经理。",
                      "在霁岩项目，帮我把促销海报发给外聘保洁。",
+                     "在霁岩项目，请遵守审批资料的归档规定。再请把门店点检清册发给外聘保洁。",
+                     "在霁岩项目，想请你把门店点检清册发给外聘保洁。审批资料另按归档规定处理。",
+                     "在霁岩项目，请问可否把门店点检清册发给外聘保洁？请先把门店点检清册发给外聘保洁。",
+                     "在霁岩项目，请把门店点检清册发给外聘保洁。请问可否把门店点检清册发给外聘保洁？",
                      "为霁岩项目整理门店点检清册，里面提到发给外聘保洁。"] {
             precondition(library.automaticEvidence(intent: task, source: "").candidates.isEmpty,
                          "Contrary command survived before vector comparison: \(task)")
@@ -196,6 +200,7 @@ struct SQLiteMemoryFixture {
         for task in ["在霁岩项目，门店点检清册不得发给外聘保洁。",
                      "在霁岩项目，门店点检清册可以发给外聘保洁吗？",
                      "在霁岩项目，可以向外聘保洁发送门店点检清册吗？",
+                     "在霁岩项目，请问可否把门店点检清册发给外聘保洁？",
                      "整理霁岩项目的交接说明，按照发放规定注明门店点检清册能否发给外聘保洁。"] {
             let result = await recall.matches(state, intent: task, source: "")
             precondition(result.map(\.record) == [note], "An inquiry or consistent rule failed to retrieve the policy: \(task)")
@@ -205,6 +210,16 @@ struct SQLiteMemoryFixture {
         let question = LocalMemoryRelations("can we send the inspection sheet to the contractor?", checkingTransfers: true)
         precondition(opposing.conflicts(with: deny) && !opposing.permitsAutomaticUse(of: deny))
         precondition(!question.conflicts(with: deny) && question.permitsAutomaticUse(of: deny))
+        for text in [
+            "follow the archive policy for invoices. could you kindly send the inspection sheet to the contractor?",
+            "could you kindly send the inspection sheet to the contractor? follow the archive policy for invoices.",
+            "can we send the inspection sheet to the contractor? kindly send the inspection sheet to the contractor.",
+            "kindly send the inspection sheet to the contractor. can we send the inspection sheet to the contractor?"
+        ] {
+            let request = LocalMemoryRelations(text, checkingTransfers: true)
+            precondition(request.conflicts(with: deny) && !request.permitsAutomaticUse(of: deny),
+                         "A different English clause overrode a current execution request: \(text)")
+        }
     }
 
     private static func situationalOrder() async {
