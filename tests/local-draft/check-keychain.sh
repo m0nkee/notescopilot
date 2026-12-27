@@ -34,7 +34,7 @@ NEW="$WORK/Current/NotesCopilot.app"
 MOVED="$WORK/Moved/NotesCopilot.app"
 OTHER="$WORK/Other/NotesCopilot.app"
 PROBE="$NEW/Contents/MacOS/NotesCopilot"
-make_bundle "$NEW" local.notescopilot.app -D NC_LOCAL_MEMORY_TEST src/LocalMemory*.swift
+make_bundle "$NEW" local.notescopilot.app -D NC_LOCAL_MEMORY_TEST src/LocalMemory{Database,Store,Matching,Signals,Relations}.swift
 mkdir -p "$WORK/fresh"
 "$PROBE" "$WORK/fresh" create
 "$PROBE" "$WORK/fresh" read >/dev/null
@@ -70,7 +70,7 @@ mkdir -p "$(dirname "$MOVED")"
 ditto "$NEW" "$MOVED"
 "$MOVED/Contents/MacOS/NotesCopilot" "$WORK/v2.20.0" read >/dev/null
 "$MOVED/Contents/MacOS/NotesCopilot" "$WORK/v2.20.0" lock
-make_bundle "$OTHER" local.notescopilot.local-draft-alternate src/LocalMemory*.swift
+make_bundle "$OTHER" local.notescopilot.local-draft-alternate src/LocalMemory{Database,Store,Matching,Signals,Relations}.swift
 "$OTHER/Contents/MacOS/NotesCopilot" "$WORK/v2.20.0" denied
 if [ "${NC_TEST_LOCAL_DRAFT_FULL_DISK:-0}" = 1 ]; then
   mkdir "$WORK/fresh/mounted"

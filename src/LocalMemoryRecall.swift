@@ -2,7 +2,7 @@ import Foundation
 import NaturalLanguage
 
 actor LocalMemoryRecall {
-    enum Reason: Sendable {
+    enum Reason: Equatable, Sendable {
         case global, keywords, semantic, mixed
 
         var title: String {
@@ -75,20 +75,27 @@ actor LocalMemoryRecall {
         }
         guard let library else { return [] }
         let compatible = records.filter { library.compatible($0, intent: intent, selection: source) }
-        let lexical = library.suggest(selection: source, intent: intent, skill: nil)
+        let lexical = library.suggest(selection: source, intent: intent, skill: nil).filter { suggestion in
+            library.hasTopic(suggestion.source == .selection ? source : intent)
+        }
         let lexicalIDs = Set(lexical.map(\.id))
-        let queries = [intent, source].compactMap { text in vector(text).map { (text, $0) } }
+        let queryTexts = library.switchesProject(intent: intent, source: source) ? [intent] : [intent, source]
+        let queries = queryTexts.compactMap { text in vector(text).map { (text, $0) } }
         var candidates: [(match: Match, score: Double)] = []
         for record in compatible where record.scope == .situational {
             guard !Task.isCancelled else { return [] }
             let keyword = lexicalIDs.contains(record.id)
             let grounded = queries.filter { library.semanticGrounding(record, query: $0.0) }
             if !grounded.isEmpty, evaluated.insert(record.revision).inserted { vectors[record.revision] = vector(record.text) }
-            let similarity = vectors[record.revision].map { candidate in
+            let candidate = vectors[record.revision]
+            let similarity = candidate.map { candidate in
                 grounded.map { candidate.similarity(to: $0.1) }.max() ?? 0
             } ?? 0
-            guard keyword || similarity >= 0.78 else { continue }
-            let reason: Reason = keyword ? (similarity >= 0.62 ? .mixed : .keywords) : .semantic
+            let chinese = candidate?.language == .simplifiedChinese
+            // Apple's Chinese sentence scores cluster near one, even for some
+            // unrelated questions about the same subject.
+            guard keyword || similarity >= (chinese ? 0.975 : 0.78) else { continue }
+            let reason: Reason = keyword ? (similarity >= (chinese ? 0.93 : 0.62) ? .mixed : .keywords) : .semantic
             candidates.append((Match(record: record, reason: reason), (keyword ? 1 : 0) + similarity))
         }
         candidates.sort { ($0.score, $0.match.record.updatedAt) > ($1.score, $1.match.record.updatedAt) }

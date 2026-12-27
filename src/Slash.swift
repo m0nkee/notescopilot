@@ -1285,7 +1285,7 @@ private static func runGlobalNotesAI(_ command: SlashCommand, instruction: Writi
         (try? config.get()) == (try? AIRequestConfiguration.current()) &&
         notes.readNotesSnapshot().map(target.matches) == true
     }
-    let execute: (CopilotMemoryPermit?) -> Void = { permit in
+    let execute: (CopilotMemoryPermit?, Bool) -> Void = { permit, automatic in
         Task { @MainActor in
             do {
                 _ = try config.get()
@@ -1309,7 +1309,7 @@ private static func runGlobalNotesAI(_ command: SlashCommand, instruction: Writi
                         }
                         delegate.revealNotesCommandResults()
                         engine.runNotesCommand(instruction, target: current, resultTarget: writeTarget,
-                                               memory: permit, commandContext: context,
+                                               memory: permit, allowAutomaticMemory: automatic, commandContext: context,
                                                isSourceCurrent: { notes.readNotesSnapshot().map(current.matches) == true })
                     }
                 }
@@ -1321,10 +1321,12 @@ private static func runGlobalNotesAI(_ command: SlashCommand, instruction: Writi
         }
     }
     let destination = AIRequestConfiguration.destination(for: Config.activeProfile)
+    let automatic = (try? config.get()).map(LocalMemoryAutomation.shared.isAuthorized) == true
     let decision = CopilotMemoryPanel.directAction(title: command.displayName,
-        details: L10n.format("Sends the Notes cursor context and command to %@.", destination))
+        details: L10n.format("Sends the Notes cursor context and command to %@.", destination), automaticMemory: automatic)
     switch decision {
-    case .alertFirstButtonReturn: execute(nil)
+    case .alertFirstButtonReturn: execute(nil, automatic)
+    case CopilotMemoryPanel.pauseAutomatic: execute(nil, false)
     case .alertSecondButtonReturn:
         guard let destination = try? config.get(), valid() else {
             release()
@@ -1337,8 +1339,8 @@ private static func runGlobalNotesAI(_ command: SlashCommand, instruction: Writi
             _ = picker
             switch decision {
             case .cancelled: cancel()
-            case .withoutMemory: execute(nil)
-            case .withMemory(let permit): execute(permit)
+            case .withoutMemory: execute(nil, false)
+            case .withMemory(let permit): execute(permit, false)
             }
         }
     default: cancel()

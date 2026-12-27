@@ -25,13 +25,14 @@ final class LocalDraftSession: ObservableObject {
         let record: LocalMemoryRecord?
         let expected: UUID?
         var text: String
+        var scope: LocalMemoryScope
         var rebased = false
     }
 
     static let featureKey = "nc.localDraft.enabled"
     static let openModelSettings = Notification.Name("nc.openLocalDraftModelSettings")
     static let featureDisabled = Notification.Name("nc.localDraft.featureDisabled")
-    private static let memoryChanged = Notification.Name("nc.localMemoryCommitted")
+    private static let memoryChanged = LocalMemoryAutomation.memoryChanged
 
     let isManager: Bool
     let isCopilotPicker: Bool
@@ -41,6 +42,7 @@ final class LocalDraftSession: ObservableObject {
     private let generate: (LocalDraftPlan) async throws -> String
     private var subscriptions: Set<AnyCancellable> = []
     private var request: Task<Void, Never>?
+    private let learningOwner = UUID()
     private var pendingID: UUID?
     private var lifetime = UUID()
     private var memoryLoadID = UUID()
@@ -70,6 +72,8 @@ final class LocalDraftSession: ObservableObject {
     @Published private(set) var isReviewing = false
     @Published private(set) var hiddenForPrivacy = false
     @Published private(set) var status: String?
+    @Published private(set) var memoryUsage: String?
+    @Published var skipAutomaticMemory = false
     @Published var query = ""
     @Published var review: Review = .preview
     @Published private(set) var editor: Editor?
@@ -210,7 +214,8 @@ final class LocalDraftSession: ObservableObject {
 
     func beginEdit(_ record: LocalMemoryRecord? = nil, startingWith text: String? = nil) {
         guard !memoryBusy, let snapshot else { return }
-        editor = Editor(record: record, expected: snapshot.revision, text: text ?? record?.text ?? original ?? "")
+        editor = Editor(record: record, expected: snapshot.revision, text: text ?? record?.text ?? original ?? "",
+                        scope: record?.scope ?? .privateOnly)
         duplicate = nil
         confirmation = nil
     }
@@ -218,6 +223,12 @@ final class LocalDraftSession: ObservableObject {
     func updateEditorText(_ text: String) {
         guard !memoryBusy, editor?.text != text else { return }
         editor?.text = text
+        duplicate = nil
+    }
+
+    func updateEditorScope(_ scope: LocalMemoryScope) {
+        guard !memoryBusy else { return }
+        editor?.scope = scope
         duplicate = nil
     }
 
@@ -258,7 +269,8 @@ final class LocalDraftSession: ObservableObject {
     }
 
     private func persistEditor(_ editor: Editor) {
-        let change = editor.record.map { LocalMemoryChange.edit($0.id, editor.text) } ?? .add(editor.text)
+        let change = editor.record.map { LocalMemoryChange.edit($0.id, editor.text, scope: editor.scope) }
+            ?? .add(editor.text, scope: editor.scope)
         commit(change, expected: editor.expected, affected: Set([editor.record?.id].compactMap { $0 }))
     }
 
@@ -310,13 +322,14 @@ final class LocalDraftSession: ObservableObject {
             memoryError = L10n.text("This snippet was deleted. Copy your changes or start a new snippet.")
             return
         }
-        self.editor = Editor(record: latest, expected: snapshot.revision, text: editor.text, rebased: true)
+        self.editor = Editor(record: latest, expected: snapshot.revision, text: editor.text, scope: editor.scope, rebased: true)
         duplicate = nil
         memoryError = nil
     }
 
     private func commit(_ change: LocalMemoryChange, expected: UUID?, affected: Set<UUID>) {
         guard !memoryBusy, !hiddenForPrivacy else { return }
+        LocalMemoryAutomation.shared.cancelLearning()
         memoryBusy = true
         memoryLoadID = UUID()
         let lifetime = lifetime
@@ -456,6 +469,10 @@ final class LocalDraftSession: ObservableObject {
         running = true
         longWait = false
         status = nil
+        memoryUsage = nil
+        let allowAutomatic = !skipAutomaticMemory
+        let owner = learningOwner
+        skipAutomaticMemory = false
         request = Task { [weak self, store, generate] in
             let waiting = Task { [weak self] in
                 try await Task.sleep(for: .seconds(10))
@@ -463,16 +480,27 @@ final class LocalDraftSession: ObservableObject {
             }
             defer { waiting.cancel() }
             do {
-                guard try await Self.recordsAreCurrent(plan, in: store) else { throw LocalDraftError.staleMaterials }
+                let automation = LocalMemoryAutomation.shared
+                let ticket = await automation.beginLearning(allowAutomatic ? plan.materials.instruction : nil, owner: owner, store: store)
+                let matches = allowAutomatic && plan.records.isEmpty ? await automation.automatic(
+                    intent: plan.materials.instruction ?? plan.materials.skill ?? "", source: plan.materials.selection,
+                    configuration: nil, offlineDraft: true, store: store) : []
+                let actual = matches.isEmpty ? plan : try LocalDraftPlan(selection: plan.materials.selection,
+                    skill: self?.skill, instruction: plan.materials.instruction ?? "", records: matches.map(\.record), target: plan.target)
+                guard try await Self.recordsAreCurrent(actual, in: store) else { throw LocalDraftError.staleMaterials }
                 guard let self, self.pendingID == id, !Task.isCancelled,
                       self.validateOptions(currentSkills: self.skillsSource(), currentTargets: self.targetsSource()) else { return }
-                let generated = try await generate(plan)
+                if !matches.isEmpty && !automation.referenceEnabled { throw LocalDraftError.staleMaterials }
+                self.frozenPlan = actual
+                self.memoryUsage = automation.recordUsage(matches, manual: plan.records.count)
+                let generated = try await generate(actual)
                 guard self.pendingID == id, !Task.isCancelled else { return }
-                guard try await Self.recordsAreCurrent(plan, in: store) else { throw LocalDraftError.staleMaterials }
+                guard try await Self.recordsAreCurrent(actual, in: store) else { throw LocalDraftError.staleMaterials }
                 guard self.pendingID == id, !Task.isCancelled,
                       self.validateOptions(currentSkills: self.skillsSource(), currentTargets: self.targetsSource()) else { return }
                 self.stop()
-                self.reviewPlan = plan
+                automation.learnAfterSuccess(ticket)
+                self.reviewPlan = actual
                 self.draft = generated
                 self.dirty = false
                 self.isReviewing = true
@@ -489,10 +517,11 @@ final class LocalDraftSession: ObservableObject {
     private static func recordsAreCurrent(_ plan: LocalDraftPlan, in store: LocalMemoryStore) async throws -> Bool {
         guard !plan.records.isEmpty else { return true }
         let snapshot = try await store.snapshot()
-        return snapshot.items.filter { item in plan.records.contains(where: { $0.id == item.id }) } == plan.records
+        return plan.records.allSatisfy(snapshot.items.contains)
     }
 
     func stop() {
+        LocalMemoryAutomation.shared.cancelLearning(owner: learningOwner)
         pendingID = nil
         running = false
         longWait = false

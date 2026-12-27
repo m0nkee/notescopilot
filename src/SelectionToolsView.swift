@@ -279,6 +279,7 @@ final class SelectionLauncherButton: NSButton {
 
 struct SelectionToolsView: View {
     @ObservedObject private var localization = L10n.shared
+    @ObservedObject private var memoryAutomation = LocalMemoryAutomation.shared
     @ObservedObject var model: SelectionAIPanel
     var idealWidth: CGFloat
     var measuring = false
@@ -370,6 +371,10 @@ struct SelectionToolsView: View {
                 .background(.background.opacity(0.7), in: RoundedRectangle(cornerRadius: 5))
             HStack {
                 reviewFeedback(maxLines: 1)
+                if let usage = model.memoryUsage {
+                    Text(usage).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                        .accessibilityIdentifier("copilotMemory.used")
+                }
                 Spacer(minLength: 0)
                 ConversationLatestButton(scroll: model.conversationScroll)
             }
@@ -445,6 +450,7 @@ struct SelectionToolsView: View {
             if model.localDraft == nil && (model.phase == .review || model.isComposingFollowUp) {
                 Menu {
                     memoryToggle
+                    pauseMemoryToggle
                     manageMemoryButton
                 } label: {
                     Image(systemName: model.reviewMemoryOnNextAction ? "bookmark.fill" : "bookmark")
@@ -547,11 +553,21 @@ struct SelectionToolsView: View {
     }
 
     private var memoryControls: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack { memoryToggle; Spacer(minLength: 4); manageMemoryButton }
-            VStack(alignment: .leading, spacing: 4) { memoryToggle; manageMemoryButton }
+        VStack(alignment: .leading, spacing: 4) {
+            ViewThatFits(in: .horizontal) {
+                HStack { memoryToggle; Spacer(minLength: 4); manageMemoryButton }
+                VStack(alignment: .leading, spacing: 4) { memoryToggle; manageMemoryButton }
+            }
+            pauseMemoryToggle
         }
         .controlSize(.small)
+    }
+
+    @ViewBuilder private var pauseMemoryToggle: some View {
+        if memoryAutomation.referenceEnabled || memoryAutomation.learningEnabled {
+            Toggle(L10n.text("Pause Automatic Memory for This Action"), isOn: $model.skipAutomaticMemory)
+                .accessibilityIdentifier("copilotMemory.pause")
+        }
     }
 
     private var memoryToggle: some View {

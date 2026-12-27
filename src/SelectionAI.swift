@@ -355,6 +355,7 @@ final class SelectionAIRequest {
     private var answeredConfiguration: AIRequestConfiguration?
     private(set) var resultMayContainMemory = false
     private(set) var lastRunWasPrivate = false
+    private(set) var memoryUsage: String?
     private(set) var regenerationDraft: String?
     var regenerationInstruction: String? { submittedPrompt?.instruction }
     var regenerationHistory: [ChatMessageRecord] {
@@ -362,6 +363,7 @@ final class SelectionAIRequest {
             ? (submittedPrompt?.history ?? []) : []
     }
     private var requestID: UUID?
+    private let learningOwner = UUID()
     private var writeOperationID: UUID?
     private(set) var selection: WritingSelection?
     var snapshot: NotesBridge.SelectionSnapshot? { selection?.notesSnapshot }
@@ -398,6 +400,7 @@ final class SelectionAIRequest {
         answeredConfiguration = nil
         resultMayContainMemory = false
         lastRunWasPrivate = false
+        memoryUsage = nil
         regenerationDraft = nil
         earlierTurns = []
         answeredTurn = nil
@@ -412,6 +415,7 @@ final class SelectionAIRequest {
     }
 
     func stopGeneration() {
+        LocalMemoryAutomation.shared.cancelLearning(owner: learningOwner)
         requestID = nil
         task?.cancel()
         task = nil
@@ -427,14 +431,17 @@ final class SelectionAIRequest {
     }
 
     func run(instruction: String, followUp: Bool = false, memory: CopilotMemoryPermit? = nil,
-             isCurrent: @escaping () -> Bool = { true }, reference: @escaping () throws -> ExplainReference = { .init() }) {
+             allowAutomaticMemory: Bool = true, authored: Bool = false,
+             isCurrent: @escaping () -> Bool = { true }, automaticSourceIsCurrent: @escaping () -> Bool = { true },
+             reference: @escaping () throws -> ExplainReference = { .init() }) {
         var history: [ChatMessageRecord] = []
         if followUp { history = historyForFollowUp() }
         let wrapsContext = !followUp || history.isEmpty
         let user = AIService.selectionUserMessage(instruction: instruction,
                                                   context: wrapsContext ? (selection?.text ?? "") : "")
         submit(Prompt(instruction: instruction, history: history, user: user, wrapsContext: wrapsContext),
-               display: followUp ? .followUp : .newTool, memory: memory, isCurrent: isCurrent, reference: reference)
+               display: followUp ? .followUp : .newTool, memory: memory, allowAutomaticMemory: allowAutomaticMemory,
+               authored: authored, isCurrent: isCurrent, automaticSourceIsCurrent: automaticSourceIsCurrent, reference: reference)
     }
 
     func restoreAnsweredSubmission() {
@@ -451,14 +458,17 @@ final class SelectionAIRequest {
                        user: AIService.selectionUserMessage(instruction: submittedPrompt.instruction, context: selection?.text ?? ""),
                        wrapsContext: true)
             submit(prompt, display: answeredPrompt == nil ? .newTool : .regeneration,
-                   memory: memory, isCurrent: isCurrent, reference: reference)
+                   memory: memory, allowAutomaticMemory: false, authored: false, isCurrent: isCurrent, reference: reference)
         }
     }
 
     private func submit(_ prompt: Prompt, display: DisplaySubmission, memory: CopilotMemoryPermit?,
-                        isCurrent: @escaping () -> Bool, reference: @escaping () throws -> ExplainReference) {
+                        allowAutomaticMemory: Bool, authored: Bool,
+                        isCurrent: @escaping () -> Bool, automaticSourceIsCurrent: @escaping () -> Bool = { true },
+                        reference: @escaping () throws -> ExplainReference) {
         guard let selection else { return }
         lastRunWasPrivate = memory != nil
+        memoryUsage = nil
         submittedPrompt = prompt
         pendingQuestion = display == .followUp ? prompt.instruction : nil
         writeOperationID = nil
@@ -484,11 +494,19 @@ final class SelectionAIRequest {
         task = Task { @MainActor [weak self] in
             do {
                 guard let self, !Task.isCancelled, self.requestID == id else { return }
+                let automation = LocalMemoryAutomation.shared
+                let ticket = await automation.beginLearning(
+                    authored && allowAutomaticMemory && self.complete == nil ? prompt.instruction : nil, owner: self.learningOwner)
+                let matches = memory == nil && allowAutomaticMemory ? await automation.automatic(
+                    intent: prompt.instruction, source: selection.text, configuration: configuration) : []
                 let snippets = try await memory?.prepare(for: configuration) {
                     self.requestID == id && isCurrent()
-                } ?? []
+                } ?? matches.map(\.record.text)
                 guard self.requestID == id, !Task.isCancelled else { return }
                 guard isCurrent() else { throw CopilotMemoryError.changed }
+                if !matches.isEmpty && (!automaticSourceIsCurrent() || configuration.map(automation.isAuthorized) != true) {
+                    throw CopilotMemoryError.changed
+                }
                 let context = prompt.wrapsContext ? selection.text : ""
                 let fields = try reference()
                 var history = prompt.history
@@ -499,6 +517,8 @@ final class SelectionAIRequest {
                 if let complete = self.complete {
                     text = try await complete(prompt.instruction, context, history, fields)
                 } else {
+                    self.lastRunWasPrivate = memory != nil || !snippets.isEmpty
+                    self.memoryUsage = automation.recordUsage(matches, manual: memory?.records.count ?? 0)
                     text = try await AIService.complete(instruction: prompt.instruction, context: context,
                         contextKind: .selection, configuration: configuration, history: history,
                         reference: fields, memory: snippets, protectPrivateDraft: memory != nil)
@@ -507,6 +527,7 @@ final class SelectionAIRequest {
                 guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     throw APIError(status: -2, message: L10n.text("The model returned no text. Try again."))
                 }
+                automation.learnAfterSuccess(ticket)
                 switch display {
                 case .newTool:
                     self.earlierTurns = []
@@ -524,7 +545,7 @@ final class SelectionAIRequest {
                 self.pendingQuestion = nil
                 self.answeredPrompt = prompt
                 self.answeredConfiguration = configuration
-                self.resultMayContainMemory = memory != nil
+                self.resultMayContainMemory = self.lastRunWasPrivate
                 self.regenerationDraft = memory?.previousDraft
                 self.sentReference = fields
                 self.resultText = text
@@ -593,6 +614,8 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     private var panel: SelectionKeyPanel?
     private let copilotMemory = CopilotMemoryPanel()
     @Published var reviewMemoryOnNextAction = false
+    @Published var skipAutomaticMemory = false
+    var memoryUsage: String? { request.memoryUsage }
     private var reviewingCopilotMemory = false
     @Published private(set) var localDraft: LocalDraftSession?
     private var closeWritingToolsWithLocalDraft = false
@@ -1018,6 +1041,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
     private func resetSession() {
         copilotMemory.cancel()
         reviewMemoryOnNextAction = false
+        skipAutomaticMemory = false
         isDetachedBrowserReview = false
         confirmingDetachedDiscard = false
         let detachedReviewClosed = self.detachedReviewClosed
@@ -1461,24 +1485,28 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         }
     }
 
-    private func submit(_ action: SelectionQuickAction, instruction: String, followUp: Bool) {
+    private func submit(_ action: SelectionQuickAction, instruction: String, followUp: Bool, authored: Bool = false) {
         let shouldReview = reviewMemoryOnNextAction || (followUp && request.resultMayContainMemory)
         reviewMemoryOnNextAction = false
+        let allowAutomatic = !skipAutomaticMemory
+        skipAutomaticMemory = false
         if shouldReview {
             let reference = action.titleKey == "Explain" && !isStandaloneSession ? explainPreview : .init()
             chooseMemory(instruction: instruction, reference: reference,
                          previousDraft: followUp && request.resultMayContainMemory ? result : nil,
                          history: followUp ? request.historyForFollowUp() : []) {
                 [weak self] permit, valid in
-                self?.send(action, instruction: instruction, followUp: followUp, memory: permit, isCurrent: valid)
+                self?.send(action, instruction: instruction, followUp: followUp, memory: permit,
+                           allowAutomaticMemory: allowAutomatic && permit != nil, authored: authored, isCurrent: valid)
             }
         } else {
-            send(action, instruction: instruction, followUp: followUp)
+            send(action, instruction: instruction, followUp: followUp, allowAutomaticMemory: allowAutomatic, authored: authored)
         }
     }
 
     private func send(_ action: SelectionQuickAction, instruction: String, followUp: Bool,
-                      memory: CopilotMemoryPermit? = nil, isCurrent: @escaping () -> Bool = { true }) {
+                      memory: CopilotMemoryPermit? = nil, allowAutomaticMemory: Bool, authored: Bool,
+                      isCurrent: @escaping () -> Bool = { true }) {
         if phase == .review { captureDraftView() }
         returnedFromLocalDraft = false
         returnedFromFollowUp = false
@@ -1496,8 +1524,13 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         status = ""
         explainExpanded = false
         present(.working)
-        request.run(instruction: instruction, followUp: followUp, memory: memory, isCurrent: isCurrent) { [weak self] in
-            self?.validatedReference(reference) ?? .init()
+        let session = sessionID
+        request.run(instruction: instruction, followUp: followUp, memory: memory, allowAutomaticMemory: allowAutomaticMemory,
+                    authored: authored, isCurrent: isCurrent, automaticSourceIsCurrent: { [weak self] in
+                        self?.sessionID == session && self?.memorySourceIsCurrent() == true
+                    }) { [weak self] in
+            guard let self, self.sessionID == session else { throw CopilotMemoryError.changed }
+            return self.validatedReference(reference)
         }
     }
 
@@ -1521,9 +1554,10 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
               panel?.hasMarkedText != true else { return }
         guard isSourceAllowed else { hide(); return }
         if isComposingFollowUp, let reviewedAction {
-            submit(reviewedAction, instruction: instruction, followUp: true)
+            submit(reviewedAction, instruction: instruction, followUp: true, authored: true)
         } else {
-            run(.init(name: "自定义", titleKey: "Custom Prompt", group: .edit, shortcut: nil, instruction: .text(instruction)))
+            submit(.init(name: "自定义", titleKey: "Custom Prompt", group: .edit, shortcut: nil, instruction: .text(instruction)),
+                   instruction: instruction, followUp: false, authored: true)
         }
     }
 
@@ -1712,6 +1746,7 @@ final class SelectionAIPanel: NSObject, ObservableObject, NSWindowDelegate {
         let previous = request.regenerationDraft
         let shouldReview = reviewMemoryOnNextAction || request.lastRunWasPrivate || request.resultMayContainMemory
         reviewMemoryOnNextAction = false
+        skipAutomaticMemory = false
         if shouldReview {
             chooseMemory(instruction: request.regenerationInstruction ?? generation.action.instruction.prompt(for: original),
                          reference: reference, previousDraft: previous, history: request.regenerationHistory) {

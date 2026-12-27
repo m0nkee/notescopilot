@@ -18,10 +18,25 @@ struct SQLiteMemoryFixture {
         if mode == "--model", CommandLine.arguments.count == 5 {
             let port = Int(CommandLine.arguments[3])!
             let model = LocalMemoryOllama(port: port, model: CommandLine.arguments[4])!
-            let global = try await model.classify("I prefer concise bullet points.")
-            let situational = try await model.classify("在松湾项目，我习惯用表格记录交付节点。")
-            precondition(global == .global && situational == .situational, "Unexpected classifications: \(String(describing: global)), \(String(describing: situational))")
-            print("Installed Ollama model classified synthetic English and Chinese preferences")
+            let store = makeStore(root.appendingPathComponent("ModelLoop"))
+            var snapshot = LocalMemorySnapshot.empty
+            let cases: [(String, LocalMemoryScope)] = [
+                ("I prefer concise bullet points.", .global),
+                ("以后英文邮件都先说结论", .global),
+                ("给远海项目写周报时，固定先列风险", .situational)
+            ]
+            for (statement, expected) in cases {
+                let actual = try await model.classify(statement)
+                guard actual == expected else {
+                    FileHandle.standardError.write(Data("Unexpected classification for synthetic case: \(statement) → \(String(describing: actual))\n".utf8))
+                    throw LocalMemoryError.conflict
+                }
+                snapshot = try await store.commit(.learn(statement, scope: expected), expected: snapshot.revision)
+            }
+            let recall = LocalMemoryRecall()
+            let recalled = await recall.matches(snapshot, intent: "给远海项目写周报，先梳理风险", source: "")
+            precondition(recalled.map(\.record.scope) == [.global, .situational])
+            print("Installed Ollama classified three synthetic English and Chinese preferences; encrypted rows recalled for the next task")
             return
         }
         if let mode {
@@ -97,6 +112,15 @@ struct SQLiteMemoryFixture {
         }
         precondition(LocalMemoryExtraction.statement("我通常偏好简短段落。") != nil)
         let languages = await recall.supportedLanguages()
+        if languages.contains("zh-Hans") {
+            let note = LocalMemoryRecord(text: "远海项目周报固定先列交付风险。", scope: .situational)
+            let state = LocalMemorySnapshot(revision: UUID(), items: [note])
+            let paraphrased = await recall.matches(state, intent: "为远海项目汇报进度，先分析交运隐患。", source: "")
+            let irrelevant = await recall.matches(state, intent: "远海项目会议室在哪里？", source: "")
+            precondition(paraphrased.first?.reason == .semantic || paraphrased.first?.reason == .mixed,
+                         "Chinese paraphrase was not matched using an actual vector")
+            precondition(irrelevant.isEmpty, "A shared Chinese project pulled in an unrelated writing preference")
+        }
         print("Adaptive rows: private default, typed recall, stale extraction/clear fencing; system vectors \(languages)")
     }
 

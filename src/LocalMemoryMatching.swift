@@ -177,6 +177,14 @@ enum LocalMemoryMatching {
             let relations = LocalMemoryRelations(candidate.folded)
             guard !task.signals.conflicts(with: candidate.signals, fallback: context.signals),
                   !LocalMemoryRelations(task.folded).conflicts(with: relations) else { return false }
+            // The current request can prohibit an action in wording that the
+            // relation parser cannot attach to a named subject. A positive
+            // saved rule must not weaken that explicit restriction.
+            if task.signals.negative && !candidate.signals.negative { return false }
+            if candidate.signals.negative && !task.signals.negative,
+               task.folded.range(of: #"允许|必须|务必|可以|\b(?:allow|permit|must|required|always)\b"#, options: .regularExpression) != nil {
+                return false
+            }
             return task.signals.changesProject(from: context.signals) ||
                 !LocalMemoryRelations(context.folded).conflicts(with: relations)
         }
@@ -192,6 +200,18 @@ enum LocalMemoryMatching {
             guard candidate.signals.projects.isEmpty, candidate.signals.identifiers.isEmpty else { return false }
             let shared = task.terms.intersection(candidate.terms)
             return task.signals.negative == candidate.signals.negative && shared.contains { $0.text.count >= ($0.han ? 3 : 4) }
+        }
+
+        func switchesProject(intent: String, source: String) -> Bool {
+            queryProfile(intent).signals.changesProject(from: queryProfile(source).signals)
+        }
+
+        func hasTopic(_ query: String) -> Bool {
+            let profile = queryProfile(query)
+            let anchors = profile.signals.projects.union(profile.signals.identifiers)
+            return profile.terms.contains { term in
+                !anchors.contains { $0.contains(term.text) } && term.text.count >= (term.han ? 3 : 4)
+            }
         }
 
         private func evidence(in snippet: Profile, for query: Profile, relations: LocalMemoryRelations,

@@ -40,6 +40,9 @@ def run(output, fixture, shared_memory=False):
                 secondary = self.server is not primary
                 with (alternate if secondary else capture).open("a") as log:
                     log.write(json.dumps(entry) + "\n")
+                if shared_memory and not secondary and self.path.startswith("/api/"):
+                    self.handle_extraction(body)
+                    return
                 response = "success" if secondary or not mode.exists() else mode.read_text()
                 status = 200
                 headers = {}
@@ -99,6 +102,29 @@ def run(output, fixture, shared_memory=False):
                 except (BrokenPipeError, ConnectionResetError):
                     pass
                 self.close_connection = True
+
+            def handle_extraction(self, body):
+                if self.path == "/api/tags":
+                    response = {"models": [{"name": "fixture:latest", "size": 33554432, "digest": "synthetic"}]}
+                elif self.path == "/api/show":
+                    response = {"capabilities": ["completion"]}
+                else:
+                    statement = json.loads(json.loads(body)["prompt"])
+                    if statement == "I prefer plain paragraphs for routine updates.":
+                        (work / "extraction-started").touch()
+                        wait.wait(1)
+                    classification = {"scope": "global", "quote": statement}
+                    response = {"response": json.dumps(classification), "done": True}
+                payload = json.dumps(response).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                try:
+                    self.wfile.write(payload)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
 
             do_GET = handle_request
             do_HEAD = handle_request

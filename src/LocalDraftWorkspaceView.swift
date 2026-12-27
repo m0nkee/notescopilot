@@ -7,6 +7,7 @@ struct LocalMemorySettingsButton: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Toggle(L10n.text("Show Skills & Memory in Writing Tools"), isOn: $draftEnabled)
+            LocalMemoryAutomationSettings()
             Button(L10n.text("Manage Local Memory…")) { showing = true }
                 .accessibilityIdentifier("localMemory.manage")
         }
@@ -49,6 +50,7 @@ struct LocalDraftWorkspaceView: View {
     @State private var details = false
     @State private var reviewDetails = false
     @FocusState private var memorySearchFocused: Bool
+    @ObservedObject private var automation = LocalMemoryAutomation.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -78,6 +80,10 @@ struct LocalDraftWorkspaceView: View {
                 if let status = session.status {
                     Text(status).font(.caption).foregroundStyle(.secondary)
                         .accessibilityIdentifier("localDraft.status")
+                }
+                if let usage = session.memoryUsage {
+                    Text(usage).font(.caption).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("copilotMemory.used")
                 }
                 if !session.isManager, !session.isCopilotPicker, session.confirmation == nil { actions }
             }
@@ -137,6 +143,10 @@ struct LocalDraftWorkspaceView: View {
                     Toggle(L10n.text("I confirmed this service and model run offline"),
                            isOn: Binding(get: { session.offlineConfirmed }, set: session.confirmOffline))
                         .accessibilityIdentifier("localDraft.offline")
+                    if automation.referenceEnabled || automation.learningEnabled {
+                        Toggle(L10n.text("Pause Automatic Memory for This Action"), isOn: $session.skipAutomaticMemory)
+                            .accessibilityIdentifier("copilotMemory.pause")
+                    }
                 }
             }
             DisclosureGroup(L10n.format("Materials · %lld of 2 snippets", Int64(session.pickedRecords.count)),
@@ -252,15 +262,10 @@ struct LocalDraftWorkspaceView: View {
     private func recordRow(_ record: LocalMemoryRecord, reason: String? = nil) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
             if session.isManager {
-                Text(verbatim: record.text).frame(maxWidth: .infinity, alignment: .leading)
+                recordLabel(record, reason: reason)
             } else {
                 Toggle(isOn: Binding(get: { session.checked.contains(record.id) }, set: { _ in session.toggle(record.id) })) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(verbatim: record.text).frame(maxWidth: .infinity, alignment: .leading)
-                        if let reason {
-                            Text(reason).font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
+                    recordLabel(record, reason: reason)
                 }
                 .toggleStyle(.checkbox)
                 .disabled(session.checked.count == 2 && !session.checked.contains(record.id))
@@ -284,6 +289,15 @@ struct LocalDraftWorkspaceView: View {
         .background(.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
     }
 
+    private func recordLabel(_ record: LocalMemoryRecord, reason: String?) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(verbatim: record.text).frame(maxWidth: .infinity, alignment: .leading)
+            let origin = L10n.text(record.wasLearned ? "Learned from My Request" : "Saved Manually")
+            Text([record.scope.title, origin, reason].compactMap { $0 }.joined(separator: " · "))
+                .font(.caption2).foregroundStyle(.secondary)
+        }
+    }
+
     private func memoryEditor(_ editor: LocalDraftSession.Editor) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             if let duplicate = session.duplicate, session.editorIsCurrent {
@@ -298,6 +312,12 @@ struct LocalDraftWorkspaceView: View {
                     .accessibilityLabel(L10n.text("Memory Snippet"))
                     .disabled(session.memoryBusy)
                 count(editor.text, characters: 160, bytes: 768)
+                Picker(L10n.text("Memory Category"), selection: Binding(get: { editor.scope }, set: session.updateEditorScope)) {
+                    ForEach(LocalMemoryScope.allCases, id: \.self) { Text($0.title).tag($0) }
+                }.accessibilityIdentifier("localMemory.scope")
+                Text(L10n.text(editor.scope == .privateOnly ? "Private snippets require confirmation every time." :
+                                "This category can be used automatically at an approved destination."))
+                    .font(.caption).foregroundStyle(.secondary)
                 Text(L10n.text(editor.record == nil
                                ? "Save one short phrase. Saving leaves it unchecked."
                                : "Saving clears this snippet’s selection in open drafts."))

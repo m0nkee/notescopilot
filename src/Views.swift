@@ -356,6 +356,8 @@ struct PanelView: View {
     @FocusState private var resultEditorFocused: Bool
     @State private var copilotMemoryPanel: CopilotMemoryPanel?
     @State private var reviewMemoryOnNextAction = false
+    @State private var skipAutomaticMemory = false
+    @ObservedObject private var memoryAutomation = LocalMemoryAutomation.shared
     @StateObject private var conversationScroll = ConversationScrollState()
 
     var body: some View {
@@ -389,7 +391,10 @@ struct PanelView: View {
             if engine.storesConversation { refreshNotesAccess() }
             destination = AIRequestConfiguration.destination(for: Config.activeProfile)
         }
-        .onDisappear { copilotMemoryPanel?.cancel() }
+        .onDisappear {
+            copilotMemoryPanel?.cancel()
+            engine.pauseMemoryLearning()
+        }
         .onChange(of: engine.operationGeneration) { _ in resultEdit = nil }
         .onReceive(NotificationCenter.default.publisher(for: ProfileStore.changedNotification).receive(on: DispatchQueue.main)) { _ in
             destination = AIRequestConfiguration.destination(for: Config.activeProfile)
@@ -464,13 +469,19 @@ struct PanelView: View {
     }
 
     private var memoryActions: some View {
-        HStack {
-            Toggle(L10n.text("Use Memory on Next Action"), isOn: $reviewMemoryOnNextAction)
-                .keyboardShortcut("m", modifiers: [.command, .shift])
-                .accessibilityIdentifier("copilotMemory.arm")
-            Spacer(minLength: 4)
-            Button(L10n.text("Save or Manage Memory…")) { openMemoryManager() }
-                .accessibilityIdentifier("copilotMemory.manage")
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Toggle(L10n.text("Use Memory on Next Action"), isOn: $reviewMemoryOnNextAction)
+                    .keyboardShortcut("m", modifiers: [.command, .shift])
+                    .accessibilityIdentifier("copilotMemory.arm")
+                Spacer(minLength: 4)
+                Button(L10n.text("Save or Manage Memory…")) { openMemoryManager() }
+                    .accessibilityIdentifier("copilotMemory.manage")
+            }
+            if memoryAutomation.referenceEnabled || memoryAutomation.learningEnabled {
+                Toggle(L10n.text("Pause Automatic Memory for This Action"), isOn: $skipAutomaticMemory)
+                    .accessibilityIdentifier("copilotMemory.pause")
+            }
         }.controlSize(.small)
     }
 
@@ -483,11 +494,16 @@ struct PanelView: View {
                    manage: true) { _ in copilotMemoryPanel = nil }
     }
 
-    private func submitPrompt(_ submitted: String) {
+    private func submitPrompt(_ submitted: String, authored: Bool = true) {
         let previous = engine.previousMemoryDraft
         let shouldReview = reviewMemoryOnNextAction || previous != nil
         reviewMemoryOnNextAction = false
-        guard shouldReview else { engine.run(prompt: submitted); return }
+        let allowAutomatic = !skipAutomaticMemory
+        skipAutomaticMemory = false
+        guard shouldReview else {
+            engine.run(prompt: submitted, allowAutomaticMemory: allowAutomatic, authored: authored)
+            return
+        }
         guard let configuration = try? AIRequestConfiguration.current() else {
             engine.lastError = L10n.text("No model configured")
             return
@@ -520,8 +536,9 @@ struct PanelView: View {
                 return
             }
             switch decision {
-            case .withMemory(let permit): engine.run(prompt: submitted, memory: permit)
-            case .withoutMemory: engine.run(prompt: submitted)
+            case .withMemory(let permit):
+                engine.run(prompt: submitted, memory: permit, allowAutomaticMemory: allowAutomatic, authored: authored)
+            case .withoutMemory: engine.run(prompt: submitted, allowAutomaticMemory: false, authored: authored)
             case .cancelled: break
             }
         }
@@ -532,6 +549,7 @@ struct PanelView: View {
         let isPrivateContinuation = continuing && engine.outputMayContainMemory
         let shouldReview = reviewMemoryOnNextAction || engine.outputMayContainMemory
         reviewMemoryOnNextAction = false
+        skipAutomaticMemory = false
         guard shouldReview else {
             if continuing { engine.continueLastResponse() } else { engine.retryLastRequest() }
             return
@@ -933,6 +951,10 @@ struct PanelView: View {
                     .accessibilityIdentifier("panel.result.edit")
                 }
             }
+            if let usage = engine.memoryUsage {
+                Text(usage).font(.caption2).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("copilotMemory.used")
+            }
             if let edit = resultEdit {
                 TextEditor(text: Binding(get: { resultEdit?.draft ?? "" }, set: { resultEdit?.draft = $0 }))
                     .focused($resultEditorFocused)
@@ -1040,7 +1062,7 @@ struct PanelView: View {
     // MARK: 斜杠命令执行
 
     private func run(_ instruction: WritingInstruction) {
-        submitPrompt(instruction.prompt(for: engine.noteContext))
+        submitPrompt(instruction.prompt(for: engine.noteContext), authored: false)
     }
 
     private func commandDetail(_ cmd: SlashCommand) -> String {

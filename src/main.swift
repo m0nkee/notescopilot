@@ -140,6 +140,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        LocalMemoryAutomation.shared.cancelLearning()
         safariFieldBridge?.stop()
         if startBackgroundServices { SelectionWatcher.shared.stop() }
     }

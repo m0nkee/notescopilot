@@ -539,6 +539,7 @@ enum ChatSessionStore {
 
 @MainActor
 final class ChatEngine: ObservableObject {
+    private var learningOwner = UUID()
     nonisolated static let historyMessageLimit = 12
     let storesConversation: Bool
 
@@ -551,6 +552,7 @@ final class ChatEngine: ObservableObject {
     @Published private(set) var submittedPrompt = ""
     @Published var output = ""
     @Published private(set) var outputMayContainMemory = false
+    @Published private(set) var memoryUsage: String?
     @Published private(set) var completedDisplayTurns: [ConversationTurn] = []
     @Published private(set) var displayQuestion: String?
     @Published private(set) var displaySession = UUID()
@@ -730,6 +732,7 @@ final class ChatEngine: ObservableObject {
     }
 
     func stop() {
+        pauseMemoryLearning()
         operationGeneration = UUID()
         if storesConversation { TemplateRunner.cancelPanelRuns() }
         let wasBusy = busy
@@ -747,6 +750,11 @@ final class ChatEngine: ObservableObject {
         // Preserve an interrupted response for the next launch, just as
         // completed responses are preserved.
         persistSession()
+    }
+
+    func pauseMemoryLearning() {
+        LocalMemoryAutomation.shared.cancelLearning(owner: learningOwner)
+        learningOwner = UUID()
     }
 
     func stopNotesCommand(in target: NotesBridge.SelectionSnapshot) {
@@ -898,6 +906,7 @@ final class ChatEngine: ObservableObject {
         clearDisplayConversation()
         output = ""
         outputMayContainMemory = false
+        memoryUsage = nil
         lastError = nil
         lastRequest = nil
         canRetry = false
@@ -1026,26 +1035,30 @@ final class ChatEngine: ObservableObject {
     }
 
     func run(prompt raw: String, writebackTarget: NotesBridge.SelectionSnapshot? = nil,
-             resultTarget: InstructionInsertionTarget? = nil, memory: CopilotMemoryPermit? = nil) {
+             resultTarget: InstructionInsertionTarget? = nil, memory: CopilotMemoryPermit? = nil,
+             allowAutomaticMemory: Bool = true, authored: Bool = true) {
         start(prompt: raw, writebackTarget: writebackTarget,
-              resultTarget: resultTarget ?? nextWriteTarget, continuationPrefix: "", memory: memory)
+              resultTarget: resultTarget ?? nextWriteTarget, continuationPrefix: "", memory: memory,
+              allowAutomaticMemory: allowAutomaticMemory, authored: authored)
     }
 
     /// A command typed in Notes uses the verified note snapshot. Unsent panel
     /// input, attachments and conversation history belong to the panel's next turn.
     func runNotesCommand(_ instruction: WritingInstruction, target: NotesBridge.SelectionSnapshot,
                          resultTarget: InstructionInsertionTarget? = nil, memory: CopilotMemoryPermit? = nil,
+                         allowAutomaticMemory: Bool = true,
                          commandContext: String? = nil, isSourceCurrent: (() -> Bool)? = nil) {
         let context = commandContext ?? NotesBridge.context(in: target)?.text ?? ""
         start(prompt: instruction.prompt(for: context), writebackTarget: target,
               resultTarget: resultTarget, continuationPrefix: "", notesCommandContext: context,
-              memory: memory, isSourceCurrent: isSourceCurrent)
+              memory: memory, allowAutomaticMemory: allowAutomaticMemory, isSourceCurrent: isSourceCurrent)
     }
 
     private func start(prompt raw: String, writebackTarget: NotesBridge.SelectionSnapshot?,
                        resultTarget: InstructionInsertionTarget?, continuationPrefix: String,
                        attachedImages: [ImageAttachment]? = nil, notesCommandContext: String? = nil,
                        updateTaskField: Bool = true, memory: CopilotMemoryPermit? = nil,
+                       allowAutomaticMemory: Bool = false, authored: Bool = false,
                        isSourceCurrent: (() -> Bool)? = nil) {
         let prompt = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return }
@@ -1082,12 +1095,15 @@ final class ChatEngine: ObservableObject {
         let originalSource = contextSource
         let originalContinuous = continuous
         let originalImageIDs = images.map(\.id)
+        let automation = LocalMemoryAutomation.shared
+        let learningOwner = learningOwner
         notesCommandContextCount = isNotesCommand ? context.count : nil
         completedTurnIsCurrent = false
         displayQuestion = !isNotesCommand && continuous ? prompt : nil
         let displaySession = self.displaySession
         output = continuationPrefix
         outputMayContainMemory = memory != nil
+        memoryUsage = nil
         lastError = nil
         busy = true
         responseState = continuationPrefix.isEmpty ? .generating : .continuing
@@ -1116,16 +1132,26 @@ final class ChatEngine: ObservableObject {
             var result = StreamResult(output: continuationPrefix)
             var completed = false
             var promptEstimate = 0
+            var protected = memory != nil
+            let ticket = await automation.beginLearning(authored && allowAutomaticMemory ? prompt : nil, owner: learningOwner)
             do {
-                let snippets = try await memory?.prepare(for: configuration) {
+                let current = {
                     self.currentRequestID == requestID && isSourceCurrent?() != false &&
                     (isNotesCommand || (self.noteContext == originalContext && self.contextSource == originalSource &&
                                         self.continuous == originalContinuous && self.images.map(\.id) == originalImageIDs))
-                } ?? []
+                }
+                let matches = memory == nil && allowAutomaticMemory ? await automation.automatic(
+                    intent: prompt, source: context, configuration: configuration) : []
+                let snippets = try await memory?.prepare(for: configuration, while: current) ?? matches.map(\.record.text)
+                guard self.currentRequestID == requestID, !Task.isCancelled else { return }
+                if !matches.isEmpty && (!current() || !automation.isAuthorized(configuration)) { throw CopilotMemoryError.changed }
+                protected = memory != nil || !snippets.isEmpty
+                self.outputMayContainMemory = protected
+                self.memoryUsage = automation.recordUsage(matches, manual: memory?.records.count ?? 0)
                 guard isSourceCurrent?() != false else {
                     throw APIError(status: -1, message: L10n.text("The original note changed. Return to it or run the command again."))
                 }
-                if memory != nil && !isNotesCommand {
+                if protected && !isNotesCommand {
                     self.history = []
                     if self.storesConversation { ChatSessionStore.clear() }
                 }
@@ -1145,7 +1171,7 @@ final class ChatEngine: ObservableObject {
                                  ["role": "user", "content": "请从上面回答的中断处继续完成原任务，只输出续写部分，不要重复已有内容。"]]
                 }
                 promptEstimate = TokenMath.estimate(messages.compactMap { $0["content"] as? String }.joined(separator: " "))
-                if memory != nil {
+                if protected {
                     try await self.stream(configuration: configuration, messages: messages, includeUsage: false,
                                           requestID: requestID, result: &result, privateRequest: true)
                 } else {
@@ -1160,7 +1186,7 @@ final class ChatEngine: ObservableObject {
             } catch {
                 guard self.currentRequestID == requestID, !Task.isCancelled else { return }
                 if !(error is CancellationError) {
-                    let failure = memory == nil || error is CopilotMemoryError ? error : CopilotMemoryError.requestFailed
+                    let failure = !protected || error is CopilotMemoryError ? error : CopilotMemoryError.requestFailed
                     self.lastError = L10n.format("Request failed: %@", failure.localizedDescription)
                 }
             }
@@ -1183,11 +1209,12 @@ final class ChatEngine: ObservableObject {
             }
             // 不完整结果保留附件供重试，不能进入正式历史或写回 review。
             if completed {
+                if self.learningOwner == learningOwner { automation.learnAfterSuccess(ticket) }
                 self.outputWriteTarget = resultTarget
                 let sentImageIDs = Set(images.map(\.id))
                 self.images.removeAll { sentImageIDs.contains($0.id) }
                 if requestContinuous && self.continuous {
-                    if memory == nil {
+                    if !protected {
                         self.history = requestHistory + [["role": "user", "content": userForHistory],
                                                          ["role": "assistant", "content": result.output]]
                     }

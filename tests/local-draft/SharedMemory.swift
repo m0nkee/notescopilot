@@ -1,5 +1,6 @@
 import AppKit
 import CryptoKit
+import SwiftUI
 
 @MainActor
 @main
@@ -144,7 +145,83 @@ final class SharedMemoryFixture {
         try await chat()
         try await notesCommandsAndTemplates()
         try await nativeFields()
+        try await adaptive(other: other)
         print("PASS shared memory wire, revisions, history, cancellation, Services, Notes commands, templates and browser field handoffs")
+    }
+
+    private func adaptive(other: LocalMemoryStore) async throws {
+        let automation = LocalMemoryAutomation.shared
+        LocalMemoryAutomation.testStore = store
+        defer {
+            automation.setLearning(nil)
+            automation.setReference(false)
+            LocalMemoryAutomation.testStore = nil
+        }
+        try Self.check(!automation.referenceEnabled && !automation.learningEnabled, "Upgrade enabled automatic memory")
+        try profile()
+        let config = try AIRequestConfiguration.current()
+        let model = LocalMemoryOllama(port: Int(port), model: "fixture")!
+        try await model.installed()
+        automation.setLearning(model)
+        automation.setReference(true)
+        let chat = ChatEngine()
+        chat.setContext(source + " I prefer writing quoted material.", source: "fixture")
+        let start = requests().count
+        chat.run(prompt: "I prefer concise bullet points.")
+        try await eventually("authored preference saved") {
+            !chat.busy && automation.learningStatus == L10n.text("Saved a preference from your submitted request.")
+        }
+        try Self.check(wireMemory(requests()[start]).isEmpty && requests().count == start + 1,
+                       "Unapproved initial request contained memory")
+        let learned = try await other.snapshot()
+        try Self.check(learned.items.filter(\.wasLearned).map(\.text) == ["I prefer concise bullet points."],
+                       "Context was learned or the authored phrase was rewritten")
+        let scene = "Quartz project · review the freight and delivery schedule."
+        _ = try await other.commit(.add(scene, scope: .situational), expected: learned.revision)
+        automation.authorize(config)
+        chat.run(prompt: "Draft the Quartz project freight and delivery schedule")
+        try await eventually("automatic panel turn") { !chat.busy }
+        let automatic = requests()[start + 1]
+        try Self.check(Set(wireMemory(automatic)) == [scene, "I prefer concise bullet points."] && chat.memoryUsage != nil,
+                       "Automatic panel request omitted a match or sent a private record")
+        chat.run(prompt: "Same Quartz project freight and delivery schedule", allowAutomaticMemory: false)
+        try await eventually("paused panel turn") { !chat.busy }
+        try Self.check(wireMemory(requests()[start + 2]).isEmpty && !text(requests()[start + 2]).contains("prior-draft marker"),
+                       "Pause sent memory or replayed a protected answer")
+
+        let selection = SelectionAIRequest()
+        selection.select(.service(source))
+        selection.run(instruction: "Outline the Quartz project freight and delivery schedule")
+        await selection.task?.value
+        try Self.check(Set(wireMemory(requests()[start + 3])) == [scene, "I prefer concise bullet points."],
+                       "Automatic selection missed approved memory")
+        selection.run(instruction: "Use a fresh voice without memory")
+        await selection.task?.value
+        try Self.check(wireMemory(requests()[start + 4]).isEmpty, "An explicit skip was ignored")
+
+        let settings = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 470, height: 480),
+                                styleMask: [.titled], backing: .buffered, defer: false)
+        settings.isReleasedWhenClosed = false
+        settings.contentView = NSHostingView(rootView: LocalMemoryAutomationSettings(expanded: true).padding(18))
+        try screenshot("05-学习与引用授权", window: settings, width: 480)
+        settings.close()
+
+        try profile(model: "changed-model")
+        chat.run(prompt: "Draft the Quartz project freight and delivery schedule")
+        try await eventually("destination change") { !chat.busy }
+        try Self.check(wireMemory(requests()[start + 5]).isEmpty, "Changing destinations carried the old approval")
+        chat.run(prompt: "I prefer plain paragraphs for routine updates.")
+        try await eventually("late extraction started") {
+            FileManager.default.fileExists(atPath: work.appendingPathComponent("extraction-started").path)
+        }
+        let beforeClear = try await store.snapshot()
+        let cleared = try await other.commit(.clear, expected: beforeClear.revision)
+        try await eventually("late extraction discarded") {
+            automation.learningStatus == L10n.text("Memory changed or already has this preference.")
+        }
+        let latest = try await store.snapshot()
+        try Self.check(latest == cleared && latest.items.isEmpty, "Late extraction resurrected cleared memory")
+        print("PASS successful authored learning, approved recall, private exclusion, one-shot pause, destination switch, and clear racing extraction")
     }
 
     private func showService(_ model: SelectionAIPanel, text: String) {

@@ -412,6 +412,7 @@ enum TemplateRunner {
                               resolveMissing: ResolveMissing?,
                               reviewMemory: MemoryReview? = nil,
                               reviewMemoryInitially: Bool = true,
+                              autoReference: Bool = false,
                               origin: Origin = .panel,
                               validateDraft: @escaping () -> Bool = { true },
                               isOperationValid: @escaping () -> Bool,
@@ -438,6 +439,7 @@ enum TemplateRunner {
                     var ais: [Int: String] = [:]
                     var memory: CopilotMemoryPermit?
                     var reviewNextAttempt = reviewMemoryInitially
+                    var allowAutomatic = autoReference
                     while true {
                         guard valid(), validateDraft() else { return }
                         let pendingInstructions = plan.ais.keys.sorted().filter { ais[$0] == nil }.compactMap { plan.ais[$0] }
@@ -448,8 +450,23 @@ enum TemplateRunner {
                             complete = { instruction, context in
                                 let destination = try configuration.get()
                                 let snippets = try await permit.prepare(for: destination) { valid() && validateDraft() }
+                                LocalMemoryAutomation.shared.recordUsage([], manual: snippets.count)
                                 return try await AIService.complete(instruction: instruction, context: context,
-                                                                    configuration: destination, memory: snippets)
+                                                                    configuration: destination, memory: snippets, protectPrivateDraft: true)
+                            }
+                        } else if allowAutomatic, !reviewNextAttempt, let configuration {
+                            complete = { instruction, context in
+                                let destination = try configuration.get()
+                                let automation = LocalMemoryAutomation.shared
+                                let matches = await automation.automatic(intent: instruction, source: context,
+                                                                         configuration: destination)
+                                guard valid(), validateDraft(), (try? AIRequestConfiguration.current()) == destination else {
+                                    throw CopilotMemoryError.changed
+                                }
+                                if !matches.isEmpty && !automation.isAuthorized(destination) { throw CopilotMemoryError.changed }
+                                automation.recordUsage(matches)
+                                return try await AIService.complete(instruction: instruction, context: context,
+                                                                    configuration: destination, memory: matches.map(\.record.text))
                             }
                         } else {
                             complete = standardCompletion
@@ -464,6 +481,7 @@ enum TemplateRunner {
                         switch decision {
                         case .retry where ais.count < plan.ais.count:
                             reviewNextAttempt = true
+                            allowAutomatic = false
                             continue
                         case .keepPlaceholders:
                             if let error { onError(error) }
@@ -638,6 +656,7 @@ enum TemplateRunner {
         let production = isApplicationBridge && ask == nil && complete == nil && clipboard == nil
         var review: MemoryReview?
         var reviewInitially = false
+        var autoReference = false
         #if NC_APP
         if production {
             let kinds = Set(TemplateEngine.specs(in: template.content).map(\.kind))
@@ -651,14 +670,17 @@ enum TemplateRunner {
             } else {
                 details.append(L10n.text("Memory snippets can be appended as plain text."))
             }
+            let canReference = confirmedModel.map(LocalMemoryAutomation.shared.isAuthorized) == true
             let decision = CopilotMemoryPanel.directAction(title: L10n.format("Run template /%@?", template.commandName),
-                                                          details: details.joined(separator: "\n"))
+                details: details.joined(separator: "\n"), automaticMemory: canReference)
             if capturesModel, confirmedModel != (try? AIRequestConfiguration.current()) {
                 report(CopilotMemoryError.changed.localizedDescription)
                 return nil
             }
-            guard decision == .alertFirstButtonReturn || decision == .alertSecondButtonReturn else { return nil }
+            guard decision == .alertFirstButtonReturn || decision == .alertSecondButtonReturn ||
+                  decision == CopilotMemoryPanel.pauseAutomatic else { return nil }
             reviewInitially = decision == .alertSecondButtonReturn
+            autoReference = canReference && decision == .alertFirstButtonReturn
             if capturesModel || reviewInitially {
                 review = { instructions, configuration in
                     let destination = try configuration?.get()
@@ -694,7 +716,7 @@ enum TemplateRunner {
         #endif
         return start(template, selection: selection, clipboard: clipboard, ask: ask, complete: complete,
                      resolveMissing: resolveMissing ?? (production ? reviewMissing : nil),
-                     reviewMemory: review, reviewMemoryInitially: reviewInitially,
+                     reviewMemory: review, reviewMemoryInitially: reviewInitially, autoReference: autoReference,
                      origin: fromNotesCommand ? .notesCommand(target) : .panel,
                      validateDraft: {
                          isSelectionCurrent() && (!production || bridge.readNotesSnapshot().map(target.matches) == true)
