@@ -199,7 +199,8 @@ final class SharedMemoryFixture {
         try await eventually("recall request") { !engine.busy && requests().count == index + 1 }
         let wire = requests()[index]
         let user = source.isEmpty ? prompt : "【笔记上下文】\n\(source)\n\n【任务】\n\(prompt)"
-        try Self.check(wire.last?["content"] as? String == user, "The task or context body was rewritten")
+        try Self.check(wire.last?["content"] as? String == user && !engine.output.isEmpty,
+                       "The task or context was rewritten, or writing did not complete")
         return wireMemory(wire)
     }
 
@@ -661,7 +662,7 @@ final class SharedMemoryFixture {
         let durable = try await other.snapshot()
         try Self.check(durable == saved && durable.items.map(\.text) == [standing] && durable.items.first?.wasLearned == true,
                        "The explicit ongoing preference was not saved and reopened: \(automation.learningStatus ?? "")")
-        let databasePath = work.appendingPathComponent("SyntheticMemory/memory.sqlite3")
+        let databasePath = work.appendingPathComponent("SyntheticMemory/memory.sqlite3").resolvingSymlinksInPath()
         let encrypted = try Data(contentsOf: databasePath)
         try Self.check(encrypted.range(of: Data(standing.utf8)) == nil, "Learned text appeared in clear SQLite storage")
         LocalMemoryAutomation.testStore = other
@@ -672,7 +673,7 @@ final class SharedMemoryFixture {
         var connection: OpaquePointer?
         let open = sqlite3_open_v2(databasePath.path, &connection, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, nil)
         defer { sqlite3_close(connection) }
-        try Self.check(open == SQLITE_OK, "Cannot open the synthetic database for contention")
+        try Self.check(open == SQLITE_OK, "Cannot open the synthetic database for contention: \(open)")
         try Self.check(sqlite3_exec(connection, "BEGIN EXCLUSIVE", nil, nil, nil) == SQLITE_OK, "Cannot acquire the read contention fixture")
         do {
             defer { sqlite3_exec(connection, "ROLLBACK", nil, nil, nil) }
