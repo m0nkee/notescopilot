@@ -662,7 +662,7 @@ final class SharedMemoryFixture {
         let durable = try await other.snapshot()
         try Self.check(durable == saved && durable.items.map(\.text) == [standing] && durable.items.first?.wasLearned == true,
                        "The explicit ongoing preference was not saved and reopened: \(automation.learningStatus ?? "")")
-        let databasePath = work.appendingPathComponent("SyntheticMemory/memory.sqlite3").resolvingSymlinksInPath()
+        let databasePath = work.appendingPathComponent("SyntheticMemory/memory.sqlite3")
         let encrypted = try Data(contentsOf: databasePath)
         try Self.check(encrypted.range(of: Data(standing.utf8)) == nil, "Learned text appeared in clear SQLite storage")
         LocalMemoryAutomation.testStore = other
@@ -671,7 +671,11 @@ final class SharedMemoryFixture {
         try Self.check(positive == ["今后写检修简报先写维修经过。"], "Scoped ongoing preference missed its next writing task")
 
         var connection: OpaquePointer?
-        let open = sqlite3_open_v2(databasePath.path, &connection, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, nil)
+        guard let resolved = databasePath.path.withCString({ realpath($0, nil) }) else {
+            throw Failure("Cannot resolve the synthetic database path for contention")
+        }
+        defer { free(resolved) }
+        let open = sqlite3_open_v2(resolved, &connection, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, nil)
         defer { sqlite3_close(connection) }
         try Self.check(open == SQLITE_OK, "Cannot open the synthetic database for contention: \(open)")
         try Self.check(sqlite3_exec(connection, "BEGIN EXCLUSIVE", nil, nil, nil) == SQLITE_OK, "Cannot acquire the read contention fixture")
