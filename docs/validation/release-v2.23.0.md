@@ -53,3 +53,9 @@ App 和 DMG 使用 Apple Development 签名，与 v2.22.0 原发行 App 的签�
 早期研究测试保留原口径。已有两次抽取计分各 14/30；原召回集的最终直接请求为 17/34、显式项目请求为 22/34。有一项混合任务附了已批准的同项目普通场景，因原预标要求留空仍记为未通过。广义同义合并为 0/8，差异保护为 16/16，既有旧库验证为 24/24。旧研究还包含自动覆盖、自动删除、自动保存私密内容和宽泛合并，本版未开放这些动作。这里保留原始分母，未将旧结果并入上面的正式候选重测计数。
 
 [正式发行](https://github.com/m0nkee/notescopilot/releases/tag/v2.23.0) · [使用方式及各入口](https://github.com/m0nkee/notescopilot/blob/v2.23.0/docs/USAGE.md#copilot-共用本机记忆) · [旧封存迁移说明](https://github.com/m0nkee/notescopilot/blob/v2.23.0/docs/validation/local-memory-sqlite.md)
+
+## 正式使用说明与架构图
+
+正式说明与本页所列发行源码对应，涵盖设置入口、当次停用、各入口的发送范围及回退备份。 [使用说明与架构图](https://github.com/m0nkee/notescopilot/blob/7c7fc40f42197e0d40ee6036ad4d57afaef9fa90/docs/architecture/v2.23.0/README.md)
+
+解压后打开 `notescopilot-v2.23.0.html` 即可离线查看架构。图中的源码链接需要联网。 [下载离线交互图（ZIP）](https://github.com/m0nkee/notescopilot/blob/7c7fc40f42197e0d40ee6036ad4d57afaef9fa90/docs/architecture/v2.23.0/notescopilot-v2.23.0-offline.zip?raw=true)
