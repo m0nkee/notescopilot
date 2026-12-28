@@ -10,6 +10,20 @@ A native writing tool for Apple Notes and other Mac apps. Connect your own cloud
 
 </div>
 
+## v2.23.0 automatic memory by category
+
+1. Select a writing model under **Settings → Model Profiles**. Open **General & Diagnostics → Local Memory → Automatic Memory Settings**. Learning and automatic reference start off. Learning needs a verified, installed Ollama model. Automatic reference for regular writing needs approval for the current model and address, whether local or remote.
+2. Use **Manage Local Memory…** to find, add, and edit snippets. Set a global preference, or add a situational snippet with a project, a specific task, any conditions, and an optional expiry. A shared project name or layout alone is insufficient for automatic recall. A recognized reversal in the requested order of actions also excludes a snippet. State the lasting preference separately, for example, “When drafting maintenance notices, use short headings.” Asking for that structure in a single draft does not establish a preference. After a successful request, check the manager to see what was learned. Automatic recall can attach up to one global and one situational snippet. Set a snippet to **Private** to require confirmation on each use.
+3. Use **Pause Automatic Memory for This Action** to skip new automatic snippets and learning. Ordinary history can still be used under the same approval. A recognized **skip memory** request also excludes manually selected snippets and history derived from automatic memory. A recognized **use only the current text** request excludes earlier conversation too. Wording recognition has limits. Saved snippets remain usable without an Ollama learning model. Writing still needs a working generation model.
+
+Automatic recall of a learned, project-scoped entry attaches only its writing instruction. Manually entered snippets are attached as saved. The project field is used for local matching. Material supplied in the current request is still sent as usual.
+
+For approved writing tasks, some short requests can use a global preference for the requested document type. For example, select progress notes and enter “周报一份” (one weekly report). Learning and reworded requests can miss. For an important snippet, select it manually and review what will be sent.
+
+[![NotesCopilot v2.23.0 architecture in Simplified Chinese, showing learning, category-based recall, destination approval, and draft history](docs/architecture/v2.23.0/notescopilot-v2.23.0.png)](docs/architecture/v2.23.0/notescopilot-v2.23.0.png)
+
+[Setup, scope, and privacy details (Simplified Chinese)](docs/architecture/v2.23.0/README.md#开启与当次停用) · [SVG](docs/architecture/v2.23.0/notescopilot-v2.23.0.svg?raw=true) · [Offline interactive diagram (ZIP)](docs/architecture/v2.23.0/notescopilot-v2.23.0-offline.zip?raw=true) · [v2.22.0 architecture](docs/architecture/v2.22.0/README.md)
+
 ## v2.22.0 shared memory (stable release)
 
 The AI panel, Notes Library, Writing Tools, macOS text services, supported browser fields, Notes AI commands, templates, and the **+** local drafting workspace share one local snippet library. Each action starts with zero snippets selected. Pick up to two and review the request materials and the local or remote model address before sending. In Writing Tools results and `F` follow-ups, use the bookmark menu in the title bar. Templates without AI slots can append selected snippets as plain text in Notes.
