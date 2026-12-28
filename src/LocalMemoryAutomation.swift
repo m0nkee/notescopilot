@@ -147,8 +147,7 @@ final class LocalMemoryAutomation: ObservableObject {
         guard !writing.missingMaterial else { return [] }
         let store = Self.resolveStore(store)
         guard let snapshot = try? await store.snapshot() else { return [] }
-        let matches = await recall.matches(snapshot, intent: intent, source: source,
-                                          globals: writing.applies ? .writing : .skip)
+        let matches = await recall.matches(snapshot, intent: intent, source: source, globals: writing.globals)
         guard referenceEnabled, !locked, !Task.isCancelled,
               offlineDraft || configuration.map(isAuthorized) == true, !matches.isEmpty,
               let current = try? await store.snapshot(), current.revision == snapshot.revision else { return [] }
@@ -161,7 +160,7 @@ final class LocalMemoryAutomation: ObservableObject {
     }
 
     private static func writingTask(_ intent: String, source: String, hasPreviousDraft: Bool,
-                                    configured: Bool) -> (applies: Bool, missingMaterial: Bool) {
+                                    configured: Bool) -> (globals: LocalMemoryRecall.GlobalUse, missingMaterial: Bool) {
         let options: String.CompareOptions = [.regularExpression, .caseInsensitive]
         let inline = LocalMemoryMatching.separateInlineMaterial(in: intent)
         let task = inline.task.replacingOccurrences(
@@ -177,22 +176,33 @@ final class LocalMemoryAutomation: ObservableObject {
         let scoped = LocalMemoryMatching.writingBody(task)
         let shortAction = #"^(?:/[^\s]{1,24}|润色|翻译|解释|改写|校对|续写|精简|总结|扩写|要点|标题|修拼写|格式检查|变短|变长|polish|translate|explain|rewrite|proofread|summarize|shorten)[！!？?]?$"#
         if !material, !hasPreviousDraft, scoped.text.range(of: shortAction, options: options) != nil {
-            return (applies: false, missingMaterial: true)
+            return (.skip, true)
         }
         if !material, scoped.hasProjectLabel || selectedBody.hasProjectLabel || inlineBody.hasProjectLabel,
            LocalMemoryWriting.isBareArtifact(scoped.text) {
-            return (applies: false, missingMaterial: true)
+            return (.skip, true)
         }
+        // A revision heading can precede the task. Leave the original intent
+        // and identifiers intact for matching and permission checks.
+        let bareOutput = inline.task.replacingOccurrences(
+            of: #"^\s*[A-Z]{1,12}[0-9]+(?:-[A-Z0-9]+)+(?:\s+v[0-9]+)?\s*[,，:：]\s*"#,
+            with: "", options: .regularExpression)
+        let output = LocalMemoryWriting.outputRequest(
+            bareOutput == inline.task ? scoped.text : LocalMemoryMatching.writingBody(bareOutput).text)
+        if output?.requiresMaterial == true && !material { return (.skip, true) }
         let edits = task.range(of: transform, options: options) != nil
         if edits && !material {
             let artifact = #"(?:起草|拟写|草拟|撰写|编写|写).{0,12}(?:邮件|报告|简报|周报|通知|公告|预警|纪要|文案)|\b(?:draft|compose|write|prepare)\s+.{0,30}\b(?:email|report|notice|announcement|memo|note|brief|update)\b"#
             let drafting = task.range(of: artifact, options: options) != nil
-            return (applies: drafting, missingMaterial: !drafting)
+            return (drafting ? .writing(output: output?.genres, scopedWording: true) : .skip, !drafting)
         }
         let lookup = #"^\s*(?:请问|什么是|\b(?:what is|where is|how many|when is|who is)\b)|(?:在哪里|几横|几画|如何拼写)[?？。.]?$"#
-        let applies = task.range(of: lookup, options: options) == nil &&
-            (LocalMemoryWriting.isDrafting(task) || (material && (configured || edits)))
-        return (applies: applies, missingMaterial: false)
+        guard task.range(of: lookup, options: options) == nil else { return (.skip, false) }
+        let legacyWriting = LocalMemoryWriting.isDrafting(task) || (material && (configured || edits))
+        // New phrasing can qualify for global style without changing the
+        // evidence required to send a situational rule.
+        let applies = legacyWriting || (output != nil && material)
+        return (applies ? .writing(output: output?.genres, scopedWording: legacyWriting) : .skip, false)
     }
 
     static func allowsMemory(_ intent: String) -> Bool {

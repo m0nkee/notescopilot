@@ -107,6 +107,7 @@ struct SQLiteMemoryFixture {
         try await migrationErrors(root)
         try await adaptive(root)
         authoredWriting()
+        requestedWritingOutputs()
         try await situationalTopics(root)
         await situationalOrder()
         await situationalPermission()
@@ -240,6 +241,23 @@ struct SQLiteMemoryFixture {
         precondition(LocalMemoryOllama.validatedScope(attemptedWidening, statement: "I prefer short headings.") == nil)
         let old = LocalMemoryRelations("松灯项目以后写维护通知时，先写受影响的使用者，再说恢复安排。")
         precondition(LocalMemoryRelations("这次维护通知把恢复安排放在第一句。").conflicts(with: old))
+    }
+
+    private static func requestedWritingOutputs() {
+        for (task, genre) in [
+            ("阶段汇报一份。", "报告"),
+            ("One short notice, please.", "notice"),
+            ("Turn the notes into a staff bulletin.", "notice"),
+            ("把讨论整理成一份会议记录。", "会议纪要")
+        ] {
+            let request = LocalMemoryWriting.outputRequest(task)
+            precondition(request?.requiresMaterial == true && request?.genres == LocalMemoryWriting.genres(genre), task)
+        }
+        let recap = LocalMemoryWriting.outputRequest("Draft a weekly status recap.")
+        precondition(recap?.requiresMaterial == false && recap?.genres == LocalMemoryWriting.genres("report"))
+        for task in ["阶段汇报一份，今天已交。", "One weekly report arrived.", "Turn this into a reply."] {
+            precondition(LocalMemoryWriting.outputRequest(task) == nil, task)
+        }
     }
 
     private static func situationalPermission() async {

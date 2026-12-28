@@ -3,6 +3,68 @@ import NaturalLanguage
 
 enum LocalMemoryWriting {
     private static let artifact = #"周报|月报|日报|报告|汇报|简报|邮件|回信|公告|预警|通知|提醒|纪要|文案|提纲|briefing|brief|report|notice|announcement|heads[ -]up|bulletin|email|letter|memo|note|update|outline|minutes"#
+    private static let outputArtifact = artifact + #"|会议记录|通告|概述|摘要|小结|summary|overview|rundown|recap"#
+    private static let transformLead = try! NSRegularExpression(pattern:
+        #"\A(?:(?:请)?(?:(?:把|将)(?:这|那|上述|所选|选中)?[\p{Han}]{0,9}(?:记录|笔记|情况|材料|讨论|内容|要点|选区)(?:整理|归纳|梳理|改写|浓缩|压缩)(?:成|为)|(?:根据(?:下面|以下|所选)?的?(?:记录|材料|选区)[，,]?\s*)?(?:提炼|概括|归纳)(?:出|成|为)?)|(?:please\s+)?(?:(?:turn|shape|convert|condense)\s+(?:this|it|(?:this|these|the)\s+(?:notes?|points?|text|records?|selection|material|discussion))\s+into|boil\s+(?:this|it|the\s+(?:text|selection))\s+down\s+to)\s+)"#,
+        options: .caseInsensitive)
+    private static let draftLead = try! NSRegularExpression(pattern:
+        #"\A(?:(?:请)?(?:帮我)?(?:起草|草拟|拟写|撰写|编写|写|拟|出)|(?:please\s+)?(?:draft|compose|write|prepare|put together|pull together|draw up)\s+)"#,
+        options: .caseInsensitive)
+    private static let nominalLead = try! NSRegularExpression(pattern:
+        #"\A(?:一(?:份|篇|封|则|个)|(?:a|an|one)\s+)"#, options: .caseInsensitive)
+    private static let trailingMeasure = try! NSRegularExpression(pattern:
+        #"\A((?:简短|简要|简洁|本周|阶段|例行|进度)?(?:"# + outputArtifact + #"))\s*一[份篇封则个]\z"#)
+    private static let politenessTail = try! NSRegularExpression(pattern:
+        #"(?:,\s*|\s+)please\z"#, options: .caseInsensitive)
+    private static let outputHead = try! NSRegularExpression(pattern:
+        #"\A\s*(?:(?:一(?:份|篇|封|则|个))?[\p{Han}]{0,18}?(?:"# + outputArtifact +
+        #")(?=\z|[，,：:]|(?:用于|询问|说明|告知|提醒|介绍|列出))|(?:(?:a|an|the)\s+)?(?:[a-z][a-z-]*\s+){0,4}?(?:"# +
+        outputArtifact + #")s?\b(?=\z|\s+(?:on|about|for|from|to|asking|explaining|describing|summarizing)\b|[,：:]))"#,
+        options: .caseInsensitive)
+
+    struct OutputRequest {
+        let genres: Set<Int>
+        let requiresMaterial: Bool
+    }
+
+    /// Recognize a requested deliverable in the task field, independently of
+    /// the genre of any document the user is working from.
+    static func outputRequest(_ task: String) -> OutputRequest? {
+        guard task.utf8.count <= 512 else { return nil }
+        let trimmed = task.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ".。!！")))
+        let task = LocalMemorySignals.replacing(politenessTail, in: trimmed, with: "")
+        if let match = LocalMemorySignals.matches(trailingMeasure, in: task).first,
+           let name = Range(match.range(at: 1), in: task) {
+            return OutputRequest(genres: outputGenres(String(task[name])), requiresMaterial: true)
+        }
+        let transform = LocalMemorySignals.matches(transformLead, in: task).first
+        let action = transform ?? LocalMemorySignals.matches(draftLead, in: task).first
+        let nominal = action == nil
+        guard let lead = action ?? LocalMemorySignals.matches(nominalLead, in: task).first,
+              let leadRange = Range(lead.range, in: task) else { return nil }
+        let output = String(task[leadRange.upperBound...])
+        guard let match = LocalMemorySignals.matches(outputHead, in: output).first,
+              let range = Range(match.range, in: output) else { return nil }
+        let remaining = output[range.upperBound...].trimmingCharacters(in: .whitespaces)
+        guard !nominal || remaining.isEmpty else { return nil }
+        let usesSource = remaining.range(of: #"^from\s+(?:the|this|these|those|my)\s+(?:notes?|points?|records?|text|selection|materials?|discussion)\b"#,
+                                         options: [.regularExpression, .caseInsensitive]) != nil
+        return OutputRequest(genres: outputGenres(String(output[range])),
+                             requiresMaterial: transform != nil || nominal || usesSource)
+    }
+
+    private static func outputGenres(_ name: String) -> Set<Int> {
+        let known = genres(name)
+        if !known.isEmpty { return known }
+        let aliases = [
+            (#"(?:进展|进度|阶段)小结|\b(?:status|progress)\s+(?:rundowns?|recaps?|summaries?)\b"#, "报告"),
+            ("提醒", "通知"), (#"\bminutes\b"#, "会议纪要")
+        ]
+        return Set(aliases.compactMap { alias, genre in
+            name.range(of: alias, options: [.regularExpression, .caseInsensitive]) == nil ? nil : genres(genre).first
+        })
+    }
+
     private static let drafting = try! NSRegularExpression(pattern:
         #"(?:起草|草拟|拟写|撰写|编写|写明|写一(?:封|份|篇|则))|(?:写|拟|出|做|整理|生成).{0,12}(?:"# + artifact +
         #")|\b(?:draft|compose|write|outline)\s+\S|\b(?:prepare|put together|draw up|produce)\s+.{0,40}\b(?:"# + artifact + #")\b"#,
@@ -34,7 +96,15 @@ enum LocalMemoryWriting {
 
 actor LocalMemoryRecall {
     enum GlobalUse: Equatable, Sendable {
-        case unrestricted, writing, skip
+        case unrestricted, writing(output: Set<Int>?, scopedWording: Bool), skip
+
+        var allowsScopedWording: Bool {
+            switch self {
+            case .unrestricted: return true
+            case .writing(_, let supported): return supported
+            case .skip: return false
+            }
+        }
     }
 
     enum Reason: Equatable, Sendable {
@@ -420,7 +490,7 @@ actor LocalMemoryRecall {
             let groundedFact = descriptor.fact != nil && sameLanguage &&
                 !taskWriting.genres.isDisjoint(with: descriptor.writing.genres) &&
                 topics[0].concepts.intersection(descriptor.topic.concepts).count >= 2
-            let wording = globals != .skip && LocalMemoryWriting.isDrafting(taskBody) && conditionSatisfied &&
+            let wording = globals.allowsScopedWording && LocalMemoryWriting.isDrafting(taskBody) && conditionSatisfied &&
                 candidateEvidence.sharedSubjects.contains(0) &&
                 (groundedFact || taskWriting.aligns(with: descriptor.writing, sameLanguage: sameLanguage))
             let keyword = bilingual || applicable.contains { index in
@@ -453,7 +523,12 @@ actor LocalMemoryRecall {
         candidates.sort { ($0.score, $0.match.record.updatedAt) > ($1.score, $1.match.record.updatedAt) }
         // Keep one slot for a relevant situation, and prefer a single global
         // preference when several may contradict one another.
-        let genres = taskWriting.genres.isEmpty ? LocalMemoryWriting.genres(source) : taskWriting.genres
+        let genres: Set<Int>
+        if case .writing(let output?, _) = globals {
+            genres = output
+        } else {
+            genres = taskWriting.genres.isEmpty ? LocalMemoryWriting.genres(source) : taskWriting.genres
+        }
         let global = evidence.candidates.first {
             guard $0.record.scope == .global, globals != .skip else { return false }
             guard !taskWriting.contradicts(WritingEvidence($0.text)) else { return false }
