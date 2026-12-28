@@ -37,7 +37,7 @@ struct LocalMemoryAutomationSettings: View {
     private var learning: some View {
         VStack(alignment: .leading, spacing: 5) {
             Text(L10n.text("Local Learning")).font(.subheadline.bold())
-            Text(L10n.text("After a successful request, Ollama checks your submitted words for durable writing preferences. Selected text, notes, attachments and replies are excluded."))
+            Text(L10n.text("After a successful request, the app checks your own instruction for a lasting writing preference. Only eligible text reaches Ollama. Selected text, notes, attachments and replies are excluded."))
                 .font(.caption).foregroundStyle(.secondary)
             HStack {
                 TextField(L10n.text("Installed Ollama Model"), text: $model)

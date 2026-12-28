@@ -108,12 +108,17 @@ def run(output, fixture, shared_memory=False, ollama=None, recall_wording=False)
                     response = {"models": [{"name": "fixture:latest", "size": 33554432, "digest": "synthetic"}]}
                 elif self.path == "/api/show":
                     response = {"capabilities": ["completion"]}
+                elif (work / "no-schema-support").exists():
+                    self.send_error(400, "Structured output format is unsupported")
+                    return
                 else:
-                    statement = json.loads(json.loads(body)["prompt"])
+                    request = json.loads(body)
+                    statement = json.loads(request["prompt"])
                     if statement == "I prefer plain paragraphs for routine updates.":
                         (work / "extraction-started").touch()
                         wait.wait(1)
-                    classification = {"scope": "global", "quote": statement}
+                    scope = request["format"]["properties"]["scope"]["enum"][0]
+                    classification = {"scope": scope, "quote": statement}
                     if statement == "I prefer formal headings for weekly reports.":
                         classification["action"] = "forget"
                     response = {"response": json.dumps(classification), "done": True}

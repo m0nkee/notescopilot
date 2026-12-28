@@ -1001,7 +1001,7 @@
 "This category can be used automatically at an approved destination." = "获准的目的地可自动引用此类记忆。";
 "Automatic Memory Settings" = "自动记忆设置";
 "Local Learning" = "本机学习";
-"After a successful request, Ollama checks your submitted words for durable writing preferences. Selected text, notes, attachments and replies are excluded." = "请求成功后，Ollama 会从你主动提交的指令中寻找长期写作偏好。选区、笔记、附件和回复均不参与。";
+"After a successful request, the app checks your own instruction for a lasting writing preference. Only eligible text reaches Ollama. Selected text, notes, attachments and replies are excluded." = "请求成功后，应用先检查你主动提交的指令是否包含长期写作偏好。只有合格的文字才交给 Ollama。选区、笔记、附件和回复均不参与。";
 "Installed Ollama Model" = "已安装的 Ollama 模型";
 "Port" = "端口";
 "Learning address: 127.0.0.1:%@" = "学习地址 127.0.0.1:%@";

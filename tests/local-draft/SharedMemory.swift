@@ -538,8 +538,14 @@ final class SharedMemoryFixture {
             let index = requests().count
             reopened.run(prompt: verification)
             try await eventually("learned preference used after reopening") { !reopened.busy && requests().count == index + 1 }
-            try Self.check(wireMemory(requests()[index]) == [LocalMemoryMatching.automaticBody(of: saved.items[0])],
-                           "The reopened session did not reference its learned rule")
+            let snippets = wireMemory(requests()[index])
+            if let project = saved.items[0].context?.project {
+                try Self.check(snippets == [LocalMemoryExtraction.automaticText(saved.items[0])] &&
+                               !snippets.contains(where: { $0.contains(project) || $0.contains("MX") }),
+                               "The reopened session did not use only the approved writing text")
+            } else {
+                try Self.check(snippets == [preference], "The reopened session did not reference its learned rule")
+            }
         }
         automation.setLearning(nil)
         let snapshot = try await store.snapshot()
@@ -934,19 +940,52 @@ final class SharedMemoryFixture {
         let mixed = "我偏好简短的审阅报告，家人姓名是合成葵木，住在合成滩涂东巷。"
         let invalid = LocalMemoryRecord(text: mixed, scope: .global, learned: true)
         let projected = LocalMemoryRecord(text: "I prefer concise reports on my bipolar status.", scope: .global, learned: true)
-        try LegacyMemoryFixture.write(.init(revision: UUID(), items: [projected, invalid] + current.items), to: priorCandidate, key: candidateKey)
+        let unpunctuated = "I prefer brief monthly reports my nephew takes a synthetic medicine"
+        let tail = LocalMemoryRecord(text: unpunctuated, scope: .global, learned: true)
+        let chineseTail = "我希望今后月报简短我表弟每天喝一支补液"
+        let chineseMixed = LocalMemoryRecord(text: chineseTail, scope: .global, learned: true)
+        let workTail = "以后写服务通告用分点四张桌子已移到东侧展区"
+        let workMixed = LocalMemoryRecord(text: workTail, scope: .global, learned: true)
+        try LegacyMemoryFixture.write(.init(revision: UUID(), items: [projected, invalid, tail, chineseMixed, workMixed] + current.items), to: priorCandidate, key: candidateKey)
         LocalMemoryAutomation.testStore = LocalMemoryStore(directory: priorCandidate, key: { _ in candidateKey })
         let reopenedStore = LocalMemoryAutomation.testStore!
         let managerSession = LocalDraftSession(store: reopenedStore)
         defer { managerSession.dispose() }
         try await eventually("old invalid row loaded for management") { managerSession.snapshot?.items.contains(invalid) == true }
+        func verifyTailExcluded(_ phase: String) async throws {
+            let restarted = ChatEngine(storesConversation: false)
+            let index = requests().count
+            restarted.run(prompt: "Prepare a brief monthly report about the warehouse team.")
+            try await eventually(phase) { !restarted.busy && requests().count == index + 1 }
+            try Self.check(wireMemory(requests()[index]) == ["I prefer concise bullet points."],
+                           "An unpunctuated assertion escaped as automatic memory after \(phase)")
+        }
+        try await verifyTailExcluded("reopen")
         let beforeUnchanged = managerSession.snapshot
-        managerSession.beginEdit(invalid)
-        managerSession.saveEditor()
+        for record in [invalid, tail, chineseMixed, workMixed] {
+            managerSession.beginEdit(record)
+            managerSession.saveEditor()
+        }
         let afterUnchanged = try await reopenedStore.snapshot()
         try Self.check(afterUnchanged == beforeUnchanged && afterUnchanged.items.contains(invalid),
                        "An unchanged save rewrote the old learned record or cleared its origin")
         try Self.check(afterUnchanged.items.contains(projected), "The earlier projection row was absent from the management fixture")
+        try await verifyTailExcluded("unchanged management save")
+        let editedTexts = [
+            (tail, unpunctuated.replacingOccurrences(of: "brief", with: "short")),
+            (workMixed, workTail.replacingOccurrences(of: "东侧", with: "西侧"))
+        ]
+        for (record, revisedText) in editedTexts {
+            managerSession.beginEdit(record)
+            managerSession.updateEditorText(revisedText)
+            managerSession.saveEditor()
+            try await eventually("minor edit to contaminated record saved locally") {
+                managerSession.snapshot?.items.contains {
+                    $0.id == record.id && $0.text == revisedText && $0.wasLearned && $0.wasManuallyRevised
+                } == true
+            }
+        }
+        try await verifyTailExcluded("minor management edit")
         let revised: LocalMemorySnapshot
         do {
             let latestCandidate = try await reopenedStore.snapshot()
@@ -969,7 +1008,11 @@ final class SharedMemoryFixture {
                        "A revised contaminated record escaped after reopening")
         LocalMemoryAutomation.testStore = store
         let learningCalls = captures().filter { $0["path"] as? String == "/api/generate" }.count
-        for request in [mixed, "I prefer short paragraphs my sister is Coal", "本次不要学习，请按原文逐字处理。",
+        let beforeRejected = try await store.snapshot()
+        for request in [mixed, unpunctuated, chineseTail, workTail,
+                        "I prefer plain summaries our exchange student needs a refill.",
+                        "以后先盘点箱子再写简报。", "For future notices, assemble the spare parts, then write short incident reports.",
+                        "I prefer short paragraphs my sister is Coal", "本次不要学习，请按原文逐字处理。",
                         "I prefer concise reports on my bipolar status.",
                         "I prefer concise reports on our unannounced product release.",
                         "I prefer concise reports about our bankrupt client."] {
@@ -983,6 +1026,8 @@ final class SharedMemoryFixture {
         }
         try Self.check(captures().filter { $0["path"] as? String == "/api/generate" }.count == learningCalls,
                        "A non-writing assertion, exact request, or mixed input reached the extraction service")
+        let afterRejected = try await store.snapshot()
+        try Self.check(afterRejected == beforeRejected, "A rejected request still changed saved memory")
         let beforeInvalidReply = try await store.snapshot()
         chat.run(prompt: "I prefer formal headings for weekly reports.")
         try await eventually("faulty model reply ignored") {
@@ -992,6 +1037,29 @@ final class SharedMemoryFixture {
         try Self.check(afterInvalidReply == beforeInvalidReply &&
                        captures().filter { $0["path"] as? String == "/api/generate" }.count == learningCalls + 1,
                        "The completed writing turn accepted the model's extra action field")
+
+        do {
+            let legacyFormat = work.appendingPathComponent("no-schema-support")
+            try Data().write(to: legacyFormat)
+            defer { try? FileManager.default.removeItem(at: legacyFormat) }
+            let unsupportedIndex = requests().count
+            let legacyChat = ChatEngine(storesConversation: false)
+            legacyChat.run(prompt: "I prefer short paragraphs in weekly reports.")
+            try await eventually("legacy Ollama rejects the format while writing completes") {
+                !legacyChat.busy && automation.learningStatus == L10n.text("Local learning was unavailable for the last request.")
+            }
+            let afterUnsupported = try await store.snapshot()
+            try Self.check(!legacyChat.output.isEmpty && requests().count == unsupportedIndex + 1 &&
+                           afterUnsupported == afterInvalidReply &&
+                           captures().filter { $0["path"] as? String == "/api/generate" }.count == learningCalls + 2,
+                           "An unsupported structured format stopped writing, changed the library, or retried without the constraint")
+            let manual = Array(afterUnsupported.items.prefix(2))
+            let permit = CopilotMemoryPermit(records: manual, configuration: config, store: store)
+            legacyChat.run(prompt: "Draft a note about the reading room.", memory: permit)
+            try await eventually("manual snippets still work with older Ollama") { !legacyChat.busy }
+            try Self.check(manual.count == 2 && wireMemory(requests()[unsupportedIndex + 1]) == manual.map(\.text),
+                           "An unavailable learning model interfered with two explicitly picked snippets")
+        }
 
         let beforeRevocation = chat.output
         automation.authorize(nil)

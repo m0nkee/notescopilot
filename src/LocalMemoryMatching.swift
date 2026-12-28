@@ -86,23 +86,31 @@ enum LocalMemoryMatching {
     /// Derived only from the currently open snapshot and shared by browsing and recall.
     struct Library {
         private let entries: [(record: LocalMemoryRecord, folded: String, profile: Profile,
-                               relations: LocalMemoryRelations?, facts: LocalMemorySignals.ExplicitFacts?)]
+                               automaticText: String?, relations: LocalMemoryRelations?, facts: LocalMemorySignals.ExplicitFacts?)]
         private let frequency: [Term: Int]
         private let projectLabels: [(String, NSRegularExpression)]
 
-        init(_ records: [LocalMemoryRecord], indexRelations: Bool = false) {
-            entries = records.map { record in
-                let body = indexRelations ? LocalMemoryMatching.automaticBody(of: record) : record.matchingText
+        init(_ records: [LocalMemoryRecord]) {
+            self.init(entries: records.map { ($0, nil) })
+        }
+
+        init(automatic: [(LocalMemoryRecord, String)]) {
+            self.init(entries: automatic.map { ($0.0, $0.1) })
+        }
+
+        private init(entries source: [(LocalMemoryRecord, String?)]) {
+            entries = source.map { record, automaticText in
+                let body = automaticText ?? record.matchingText
                 var profile = Profile(body)
-                if indexRelations, let project = record.context?.project {
+                if automaticText != nil, let project = record.context?.project {
                     profile.signals.includeProject(Self.projectKey(project))
                 }
-                return (record, LocalMemoryRecord.searchText(record.matchingText), profile,
-                        indexRelations ? LocalMemoryRelations(LocalMemoryMatching.foldedText(body), checkingTransfers: true) : nil,
-                        indexRelations ? LocalMemorySignals.ExplicitFacts(profile.folded) : nil)
+                return (record, LocalMemoryRecord.searchText(record.matchingText), profile, automaticText,
+                        automaticText.map { LocalMemoryRelations(LocalMemoryMatching.foldedText($0), checkingTransfers: true) },
+                        automaticText.map { _ in LocalMemorySignals.ExplicitFacts(profile.folded) })
             }
             let labels = Set(entries.flatMap { $0.profile.signals.projects })
-                .union(records.compactMap { $0.context?.project.map(Self.projectKey) })
+                .union(source.compactMap { $0.0.context?.project.map(Self.projectKey) })
             projectLabels = labels.compactMap { label in
                 let pattern = #"(?<![a-z0-9])"# + NSRegularExpression.escapedPattern(for: label) + #"(?![a-z0-9])"#
                 return (try? NSRegularExpression(pattern: pattern)).map { (label, $0) }
@@ -198,6 +206,7 @@ enum LocalMemoryMatching {
 
         struct AutomaticEvidence {
             let record: LocalMemoryRecord
+            let text: String
             var semanticQueries: Set<Int> = []
             var sharedSubjects: Set<Int> = []
             var keywordQueries: Set<Int> = []
@@ -225,9 +234,9 @@ enum LocalMemoryMatching {
             var candidates: [AutomaticEvidence] = []
             for entry in entries {
                 guard !Task.isCancelled else { return ([], []) }
+                guard let text = entry.automaticText, let relations = entry.relations, let facts = entry.facts else { continue }
                 let record = entry.record
                 let candidate = entry.profile
-                let relations = entry.relations ?? LocalMemoryRelations(LocalMemoryMatching.foldedText(record.text), checkingTransfers: true)
                 if let project = record.context?.project, !projects.contains(Self.projectKey(project)) { continue }
                 if restricted && !candidate.signals.negative && !taskRelations.checksTransferRule(in: relations) { continue }
                 if requiresAction && candidate.signals.negative && !task.signals.negative &&
@@ -237,8 +246,8 @@ enum LocalMemoryMatching {
                       !taskRelations.conflicts(with: relations), switches || !sourceRelations.conflicts(with: relations),
                       !LocalMemorySignals.explicitStyleConflict(action, candidate.folded) else { continue }
                 if record.scope == .situational,
-                   taskFacts.conflicts(with: entry.facts ?? LocalMemorySignals.ExplicitFacts(candidate.folded)) { continue }
-                var available = AutomaticEvidence(record: record)
+                   taskFacts.conflicts(with: facts) { continue }
+                var available = AutomaticEvidence(record: record, text: text)
                 if let index = lexical[record.id] { available.keywordQueries.insert(index) }
                 if record.scope == .situational {
                     for (index, query) in queryProfiles.enumerated() where query.signals.negative == candidate.signals.negative {
@@ -360,30 +369,6 @@ enum LocalMemoryMatching {
         let trim = CharacterSet(charactersIn: "，,。.;；：:·【】[]").union(.whitespacesAndNewlines)
         guard body != text else { return (body.trimmingCharacters(in: trim), false) }
         return (LocalMemorySignals.replacing(projectConnectors, in: body, with: "").trimmingCharacters(in: trim), true)
-    }
-
-    /// Remove only recognized scope syntax around an already validated learned
-    /// label. A handwritten snippet remains exactly as entered.
-    static func automaticBody(of record: LocalMemoryRecord) -> String {
-        guard record.wasLearned, let context = record.context else { return record.text }
-        var body = record.text
-        if context.validThrough != nil {
-            body = body.replacingOccurrences(
-                of: #"[,，：:\s]+(?:有效期至|有效至|截至|valid through|valid until|until)\s*\d{4}-\d{2}-\d{2}([。.])?$"#,
-                with: "$1", options: [.regularExpression, .caseInsensitive])
-        }
-        if let project = context.project {
-            let name = NSRegularExpression.escapedPattern(for: project)
-            let han = #"(?:(?:给|为|在|针对|对于)\s*)?"# + name + #"\s*项目"#
-            let english = #"\b(?:for|in|with)\s+(?:the\s+)?(?:project\s+"# + name + "|" + name + #"\s+project)\b"#
-            let suffix = #"[,，：:\s]+(?:(?:仅限|只限|仅用于|适用于)\s*"# + han +
-                #"|(?:(?:only|solely)\s+"# + english + "|" + english + #"\s+(?:only|exclusively)))([。.])?$"#
-            body = body.replacingOccurrences(of: suffix, with: "$1", options: [.regularExpression, .caseInsensitive])
-            body = body.replacingOccurrences(of: han + "|" + english,
-                                             with: "", options: [.regularExpression, .caseInsensitive])
-            body = body.replacingOccurrences(of: #"\s+([,，。])"#, with: "$1", options: .regularExpression)
-        }
-        return body.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ",，:：")))
     }
 
     private struct Profile {

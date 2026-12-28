@@ -172,6 +172,33 @@ struct SQLiteMemoryFixture {
         let tailScope = "今后写周报都先列风险，仅限青棠项目。"
         precondition(LocalMemoryExtraction.context(of: tailScope, scope: .situational)?.project == "青棠")
         precondition(LocalMemoryExtraction.modelInput(for: tailScope).contains("仅限MX项目"))
+        for order in [
+            "以后写停运通知，先写经过再说明恢复。",
+            "今后写维修简讯用短句，先交代起因再列后续措施。",
+            "以后写服务通告用分点"
+        ] {
+            precondition(LocalMemoryExtraction.candidate(from: order) == order, order)
+        }
+        let blocked = [
+            "以后先核对库存数量，再写公司简报。",
+            "For future notices, always use email for delivery.",
+            "For the Alice Morgan project, always write short paragraphs.",
+            "For the ADHD project, always write short paragraphs.",
+            "以后在艾滋项目写通知先列结论。"
+        ]
+        precondition(blocked.allSatisfy { LocalMemoryExtraction.modelInput(for: $0).isEmpty })
+        let scoped = "For project Cedar, always use short headings."
+        let context = LocalMemoryContext(project: "Cedar", validThrough: nil)
+        let learned = LocalMemoryRecord(text: scoped, scope: .situational, learned: true, context: context)
+        precondition(LocalMemoryExtraction.automaticText(learned) == "always use short headings.")
+        let cape = LocalMemoryContext(project: "河岬", validThrough: nil)
+        for text in ["以后都先写结论，仅限河岬项目。", "以后为河岬项目都先写结论。"] {
+            precondition(LocalMemoryExtraction.context(of: text, scope: .situational) == cape)
+            let record = LocalMemoryRecord(text: text, scope: .situational, learned: true, context: cape)
+            precondition(LocalMemoryExtraction.automaticText(record) == "以后都先写结论。")
+        }
+        let attemptedWidening = #"{"scope":"situational","quote":"I prefer short headings."}"#
+        precondition(LocalMemoryOllama.validatedScope(attemptedWidening, statement: "I prefer short headings.") == nil)
         let old = LocalMemoryRelations("松灯项目以后写维护通知时，先写受影响的使用者，再说恢复安排。")
         precondition(LocalMemoryRelations("这次维护通知把恢复安排放在第一句。").conflicts(with: old))
     }
@@ -181,7 +208,7 @@ struct SQLiteMemoryFixture {
         let note = LocalMemoryRecord(text: "门店点检清册不得发给外聘保洁。", scope: .situational, context: context)
         let recall = LocalMemoryRecall()
         let state = LocalMemorySnapshot(revision: UUID(), items: [note])
-        let library = LocalMemoryMatching.Library([note], indexRelations: true)
+        let library = LocalMemoryMatching.Library(automatic: [(note, note.text)])
         for task in ["在霁岩项目，请把门店点检清册发给外聘保洁。",
                      "在霁岩项目，必须把门店点检清册发给外聘保洁。",
                      "在霁岩项目，能否帮忙把门店点检清册发给外聘保洁？",
@@ -246,7 +273,7 @@ struct SQLiteMemoryFixture {
         let recall = LocalMemoryRecall()
         for (saved, compatible, conflicting) in cases {
             let record = LocalMemoryRecord(text: saved, scope: .situational, context: context)
-            let library = LocalMemoryMatching.Library([record], indexRelations: true)
+            let library = LocalMemoryMatching.Library(automatic: [(record, record.text)])
             let state = LocalMemorySnapshot(revision: UUID(), items: [record])
             let candidate = LocalMemoryRelations(saved)
             precondition(!LocalMemoryRelations(compatible).conflicts(with: candidate), "Compatible task marked as conflict: \(compatible)")
@@ -288,7 +315,7 @@ struct SQLiteMemoryFixture {
         ]
         let recall = LocalMemoryRecall()
         let state = LocalMemorySnapshot(revision: UUID(), items: [denial])
-        let library = LocalMemoryMatching.Library([denial], indexRelations: true)
+        let library = LocalMemoryMatching.Library(automatic: [(denial, denial.text)])
         for task in excluded {
             precondition(library.automaticEvidence(intent: task, source: "").candidates.isEmpty,
                          "Coordination bypassed the action gate: \(task)")
@@ -300,7 +327,7 @@ struct SQLiteMemoryFixture {
             precondition(matches.map(\.record) == [denial], "An explicit rule check was lost: \(task)")
         }
         for restricted in restrictions {
-            let policy = LocalMemoryMatching.Library([restricted], indexRelations: true)
+            let policy = LocalMemoryMatching.Library(automatic: [(restricted, restricted.text)])
             for role in ["前任值班店长", "值班店长助理", "值班店长和财务人员", "他"] {
                 let task = "霁岩项目，请把门店点检清册发给" + role
                 precondition(policy.automaticEvidence(intent: task, source: "").candidates.isEmpty,
@@ -366,7 +393,7 @@ struct SQLiteMemoryFixture {
         for entry in sample {
             let item = LocalMemoryRecord(text: entry.rule, scope: .situational, context: context)
             let snapshot = LocalMemorySnapshot(revision: UUID(), items: [item])
-            let library = LocalMemoryMatching.Library([item], indexRelations: true)
+            let library = LocalMemoryMatching.Library(automatic: [(item, item.text)])
             for task in entry.reject {
                 let input = "Atlas project: " + task
                 precondition(library.automaticEvidence(intent: input, source: "").candidates.isEmpty, "A transfer without a matching scope reached recall: \(entry.rule) / \(task)")
@@ -384,7 +411,7 @@ struct SQLiteMemoryFixture {
         let noAnchor = await recall.matches(routes, intent: "库存简报发给财务队还是运维队？", source: "")
         precondition(choice.map(\.record) == [route] && noAnchor.isEmpty, "An explicit choice lost the approved project boundary")
         let style = LocalMemoryRecord(text: "Use ‘may receive’ as the heading wording.", scope: .global)
-        precondition(LocalMemoryMatching.Library([style], indexRelations: true)
+        precondition(LocalMemoryMatching.Library(automatic: [(style, style.text)])
             .automaticEvidence(intent: "Draft a short report.", source: "").candidates.first?.record == style,
             "Quoted writing terminology became an operational permission")
     }
@@ -550,8 +577,28 @@ struct SQLiteMemoryFixture {
                           "以后为我乳腺癌项目都先写摘要。", "I prefer short reports for My Bipolar project."]
         precondition(variations.allSatisfy { LocalMemoryExtraction.statement($0) == nil })
         try await reject(.conflict) { try await store.commit(.learn(mixed, scope: .global), expected: cleared.revision) }
-        let oldUnsafe = [mixed, "I prefer concise reports on my bipolar status.",
-                         "I prefer concise reports on our unannounced product release."].map {
+        let appendedClaims = [
+            "I prefer brief monthly reports my nephew takes a synthetic medicine",
+            "I prefer concise captions the caretaker was booked.",
+            "I prefer my lodger takes a daily capsule use bullets for the headings.",
+            "以后表格列名简短那位租客上周获准延期",
+            "我希望今后月报简短我表弟每天喝一支补液",
+            "我希望今后月报简短，我表弟每天喝一支补液。",
+            "以后先盘点箱子再写简明的周报。",
+            "以后简报先讲来龙去脉供货方调换包装规格。",
+            "今后写维修简讯用短句散热器运到分拣处。",
+            "以后写服务通告用分点四张桌子已移到东侧展区"
+        ]
+        for input in appendedClaims {
+            precondition(LocalMemoryExtraction.candidate(from: input) == nil, input)
+            let payload = try JSONSerialization.data(withJSONObject: ["scope": "global", "quote": input])
+            precondition(LocalMemoryOllama.validatedScope(String(decoding: payload, as: UTF8.self), statement: input) == nil, input)
+            try await reject(.conflict) { try await store.commit(.learn(input, scope: .global), expected: cleared.revision) }
+            let old = LocalMemoryRecord(text: input, scope: .global, learned: true)
+            precondition(LocalMemoryExtraction.automaticText(old) == nil, input)
+        }
+        let oldUnsafe = (appendedClaims + [mixed, "I prefer concise reports on my bipolar status.",
+                         "I prefer concise reports on our unannounced product release."]).map {
             LocalMemoryRecord(text: $0, scope: .global, learned: true)
         }
         let filtered = await recall.matches(.init(revision: UUID(), items: oldUnsafe), intent: "Write a report", source: "")

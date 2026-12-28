@@ -53,7 +53,7 @@ actor LocalMemoryRecall {
     struct Match: Sendable {
         let record: LocalMemoryRecord
         let reason: Reason
-        var text: String { LocalMemoryMatching.automaticBody(of: record) }
+        let text: String
     }
 
     private struct Vector {
@@ -208,8 +208,8 @@ actor LocalMemoryRecall {
         let fact: FactTrigger?
         let writing: WritingEvidence
 
-        init(_ record: LocalMemoryRecord) {
-            let body = LocalMemoryMatching.withoutProjectMentions(LocalMemoryMatching.automaticBody(of: record))
+        init(_ text: String) {
+            let body = LocalMemoryMatching.withoutProjectMentions(text)
             language = LocalMemoryRecall.language(body)
             content = body
             topic = Topic(body)
@@ -359,15 +359,16 @@ actor LocalMemoryRecall {
         if revision != snapshot.revision || indexedDay != today || library == nil {
             clear()
             var seen: Set<LocalMemoryRecord.Identity> = []
-            let records = snapshot.items.filter {
-                LocalMemoryExtraction.permitsRecall($0) && $0.context?.isCurrent != false &&
-                    (!$0.wasLearned || seen.insert(LocalMemoryStore.learningKey($0)).inserted)
+            let records: [(LocalMemoryRecord, String)] = snapshot.items.compactMap { record in
+                guard let body = LocalMemoryExtraction.automaticText(record),
+                      !record.wasLearned || seen.insert(LocalMemoryStore.learningKey(record)).inserted else { return nil }
+                return (record, body)
             }
             revision = snapshot.revision
             indexedDay = today
-            library = LocalMemoryMatching.Library(records, indexRelations: true)
-            descriptors = Dictionary(uniqueKeysWithValues: records.filter { $0.scope == .situational }.map { record in
-                (record.id, Descriptor(record))
+            library = LocalMemoryMatching.Library(automatic: records)
+            descriptors = Dictionary(uniqueKeysWithValues: records.filter { $0.0.scope == .situational }.map { record, body in
+                (record.id, Descriptor(body))
             })
         }
         if let lastQuery, lastQuery.intent == intent, lastQuery.source == source, lastQuery.globals == globals { return lastQuery.matches }
@@ -447,7 +448,7 @@ actor LocalMemoryRecall {
             let reason: Reason
             if keyword { reason = similarity >= (chinese ? 0.93 : 0.62) ? .mixed : .keywords }
             else { reason = similarity >= threshold ? .semantic : .keywords }
-            candidates.append((Match(record: record, reason: reason), (keyword || wording ? 1 : 0) + similarity))
+            candidates.append((Match(record: record, reason: reason, text: candidateEvidence.text), (keyword || wording ? 1 : 0) + similarity))
         }
         candidates.sort { ($0.score, $0.match.record.updatedAt) > ($1.score, $1.match.record.updatedAt) }
         // Keep one slot for a relevant situation, and prefer a single global
@@ -455,15 +456,14 @@ actor LocalMemoryRecall {
         let genres = taskWriting.genres.isEmpty ? LocalMemoryWriting.genres(source) : taskWriting.genres
         let global = evidence.candidates.first {
             guard $0.record.scope == .global, globals != .skip else { return false }
-            guard !taskWriting.contradicts(WritingEvidence($0.record.text)) else { return false }
-            let preference = LocalMemoryWriting.genres($0.record.text)
+            guard !taskWriting.contradicts(WritingEvidence($0.text)) else { return false }
+            let preference = LocalMemoryWriting.genres($0.text)
             return globals == .unrestricted || preference.isEmpty || !preference.isDisjoint(with: genres)
-        }?.record
-        var selected = global.map { [Match(record: $0, reason: .global)] } ?? []
+        }
+        var selected = global.map { [Match(record: $0.record, reason: .global, text: $0.text)] } ?? []
         for candidate in candidates where selected.count < 2 {
-            let record = candidate.match.record
-            let relations = LocalMemoryRelations(LocalMemoryRecord.searchText(record.text))
-            guard selected.allSatisfy({ !relations.conflicts(with: LocalMemoryRelations(LocalMemoryRecord.searchText($0.record.text))) }) else { continue }
+            let relations = LocalMemoryRelations(LocalMemoryRecord.searchText(candidate.match.text))
+            guard selected.allSatisfy({ !relations.conflicts(with: LocalMemoryRelations(LocalMemoryRecord.searchText($0.text))) }) else { continue }
             selected.append(candidate.match)
             break
         }

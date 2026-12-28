@@ -524,7 +524,7 @@ final class LocalDraftSession: ObservableObject {
                     configuration: nil, offlineDraft: true, store: store, configuredWritingTask: plan.materials.skill != nil) : []
                 let actual = matches.isEmpty ? plan : try LocalDraftPlan(selection: plan.materials.selection,
                     skill: self?.skill, instruction: plan.materials.instruction ?? "", records: matches.map(\.record),
-                    target: plan.target, automaticMemory: true)
+                    target: plan.target, automaticSnippets: matches.map(\.text))
                 guard try await Self.recordsAreCurrent(actual, in: store) else { throw LocalDraftError.staleMaterials }
                 guard let self, self.pendingID == id, !Task.isCancelled,
                       self.validateOptions(currentSkills: self.skillsSource(), currentTargets: self.targetsSource()) else { return }
