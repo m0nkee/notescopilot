@@ -13,11 +13,14 @@ enum LocalMemoryExtraction {
     }
 
     private static let standingIntent = pattern(
-        #"以后|今后|往后|此后|从今|从现在|长期|后续|日后|此后一律|往常|平日|平时|一直|向来|一向|一贯|固定|一律|通常|每次|每当|总是|总会|惯例|默认|每份|每封|每篇|从下次起|以后都|通常会|每逢|凡是|统一|一概|\b(?:always|usually|generally|consistently|typically|normally|routinely|as a rule|by default|going forward|moving forward|from (?:now|here) on|from this point on|for all (?:subsequent|coming)|in all (?:future|subsequent)|in (?:the )?future|all future|for future|future (?:[a-z]+ ){0,2}(?:drafts|reports|emails|memos|guides|notices|recaps)|every (?:future|time)|whenever|every time (?:you|i)|for (?:each|every)|in general|as a standing rule|my (?:usual|default))\b"#)
+        #"以后|今后|往后|此后|从今|从现在|日后|往常|平日|平时|向来|一向|一贯|始终|每次|每当|总是|总会|惯例|每份|每封|每篇|从下次起|每逢|凡是|(?:长期|后续|固定|一律|通常|一直|默认|统一|一概)(?=\s*(?:(?:都|会)\s*)?(?:先|再|用|写|列|起草|编写|以|按|把|将|保留|省略|保持|采用))|\b(?:always|usually|generally|consistently|typically|normally|routinely)\s+(?=(?:use|write|draft|prefer|like|keep|start|begin|open|lead|put|place|include|omit|end|list|avoid|choose|add|give|follow|format|describe|explain)\b)|\b(?:as a rule|by default|going forward|moving forward|from (?:now|here) on|from this point on|for all (?:subsequent|coming)|in all (?:future|subsequent)|in (?:the )?future|all future|for future|future (?:[a-z]+ ){0,2}(?:drafts|reports|emails|memos|guides|notices|recaps)|every (?:future|time)|whenever|in general|as a standing rule|my (?:usual|default))\b"#)
     private static let authorPreference = pattern(
         #"我(?:(?:写作|行文|写东西|写邮件|写报告)时?)?(?:更|比较|通常|平时|一般|平常|一向|总是)?(?:喜欢|习惯|偏好|倾向于|宁可|宁愿|使用|避免|一贯)|\bi\s+(?:(?:normally|usually|generally|always|typically|often)\s+)?(?:prefer|like|avoid|tend to|make a point of|favor|favour)\b|\bi(?:\s+am|['’]m)\s+partial to\b|\bi['’]d (?:rather|like|prefer)\b|\bmy (?:usual |default |standing |writing |drafting )?(?:preference|practice|approach|habit|convention|rule|style|tone)\b|\bthe (?:usual |standing |default |writing )?(?:convention|practice|rule)\s+(?:for|in|is)\b"#)
+    // A genre can set standing scope when used generically or in an
+    // explicitly repeated frame. A drafting imperative followed by a
+    // document and its contents does not establish repeated use.
     private static let recurringGenre = pattern(
-        #"^(?:每(?:次|当)|(?:[\p{Han}]{0,10})(?:报告|周报|文章|简报|通知|公告|邮件|纪要|纪实|文案)(?:，|：|先|都|统一)|(?:撰?写|起草)[^，,:：]{1,24}(?:时|的时候)|for (?:all |each |routine |recurring )?(?:memos|reports|briefings|announcements|notices|emails|updates|summaries|guides|reviews|release notes)\b|for each (?:memo|report|briefing|announcement|notice|email|update)\b|when(?:ever)?\s+(?:(?:i|you|we)\s+)?(?:draft\w*|writ\w*|compos\w*)\b)"#)
+        #"^(?:(?:撰?写|起草|草拟|编写)(?!(?:这|那|本|该)(?:一)?(?:份|篇|封|则|个))[^，,:：。]{0,20}(?:报告|周报|月报|日报|文章|简报|通知|公告|邮件|纪要|纪实|文案|指南|备忘录)(?:时|的时候)|for (?:each|every)\s+(?:[a-z]+\s+){0,3}(?:memo|report|briefing|announcement|notice|email|update|guide|draft)\b|(?:for (?:all |routine |recurring )?|when\s+(?:(?:i|you|we)\s+)?(?:draft\w*|writ\w*|compos\w*)\s+)(?!(?:the|this|that|these|those|a|an|my|our|your|his|her|their)\s)(?:[a-z]+\s+){0,3}(?:memos|reports|briefings|announcements|notices|emails|updates|summaries|guides|reviews|drafts|release notes)\b)"#)
     private static let writingTopic = pattern(
         #"写|行文|撰文|文案|文风|稿子|草稿|定稿|文章|信件|简讯|公文|便笺|说明书|邮件|周报|月报|报告|纪要|纪实|纪事|简报|汇报|备忘录|公告|通知|提示|预警|说明|指南|日志|图表|图例|表格|图标|列表|版式|排版|格式|段落|清单|标点|标题|列名|结论|要点|文档|短句|长句|句子|分点|摘要|开头|口吻|语气|措辞|称呼|术语|拼写|语态|大白话|\b(?:writ\w*|compos\w*|prose|essays?|articles?|copy|briefs?|recaps?|digests?|handouts?|manuals?|tutorials?|newsletters?|letters?|handbooks?|emails?|memos?|notes?|reports?|reviews?|updates?|draft\w*|briefings?|announcements?|notices?|bulletins?|guides?|documents?|captions?|headings?|titles?|paragraphs?|sentences?|punctuation|wording|terminology|abbreviations?|acronyms?|spell\w*|preface|markdown|format\w*|bullets?|charts?|tables?|lists?|layouts?|summar\w*|tone|style|language|prose|voice|reader|salutations?|conclusions?)\b"#)
     // A genre and a recurring cue alone can describe a work habit. Require
@@ -491,8 +494,7 @@ enum LocalMemoryExtraction {
             projectMentions == 1 || (projectMentions == 0 && has(documentLabel, in: project))
         guard scopeIsExplicit, check.filter(\.isLetter).count >= 5,
               has(writingTopic, in: check), has(writingTreatment, in: check) || has(orderedContents, in: check),
-              duration != nil || has(standingIntent, in: check) || has(authorPreference, in: check) ||
-                  has(recurringGenre, in: check),
+              has(standingIntent, in: check) || has(authorPreference, in: check) || has(recurringGenre, in: check),
               writingContent(check) else { return nil }
         return Admitted(original: original, quote: quote, reference: reference, context: context)
     }

@@ -143,6 +143,32 @@ struct SQLiteMemoryFixture {
         for input in candidates {
             precondition(LocalMemoryExtraction.candidate(from: input) != nil, "Local filter rejected: \(input)")
         }
+        let durableIntent = [
+            "写周报时先说结论", "在雪棠项目今后写检修简报先写维修经过",
+            "When drafting maintenance notices, use short headings.",
+            "For project Quartz, always use short headings in notices."
+        ]
+        for input in durableIntent {
+            precondition(LocalMemoryExtraction.candidate(from: input) == input, input)
+        }
+        let ordinaryTasks = [
+            "为雪棠项目起草检修简报，先写维修经过。", "为青屿项目起草一份简报，第一段写摘要。",
+            "起草检修简报先写维修经过", "通知先交代来意", "改一下这份报告先写结论",
+            "起草报告先写后续措施", "写这份报告时先写结论",
+            "For the Cedar project, draft a maintenance report with short headings.",
+            "Draft a report with short headings for each section.",
+            "When drafting the report, use short headings.",
+            "Keep the opening paragraph short."
+        ]
+        for input in ordinaryTasks {
+            precondition(LocalMemoryExtraction.candidate(from: input) == nil, input)
+            precondition(LocalMemoryExtraction.modelInput(for: input).isEmpty, input)
+            let scope = input.contains("项目") ? LocalMemoryScope.situational : .global
+            let labels = ["雪棠", "青屿"].first { input.contains($0) } ?? ""
+            let record = LocalMemoryRecord(text: input, scope: scope, learned: true,
+                                           context: LocalMemoryContext(project: labels, validThrough: nil))
+            precondition(!LocalMemoryExtraction.permitsRecall(record) && LocalMemoryExtraction.automaticText(record) == nil, input)
+        }
         let repairWriting = "在雪棠项目，今后写检修简报先写维修经过。"
         precondition(LocalMemoryExtraction.context(of: repairWriting, scope: .situational)?.project == "雪棠")
         for input in [repairWriting, "今后写通知先交代来意。", "I prefer headings readers can scan.",

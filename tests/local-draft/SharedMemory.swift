@@ -1,5 +1,6 @@
 import AppKit
 import CryptoKit
+import SQLite3
 import SwiftUI
 
 @MainActor
@@ -157,7 +158,9 @@ final class SharedMemoryFixture {
         try await nativeFields()
         try await adaptive(other: other)
         try await sceneTopics()
-        try await everydayWriting(using: model ?? LocalMemoryOllama(port: Int(port), model: "fixture")!)
+        let learner = model ?? LocalMemoryOllama(port: Int(port), model: "fixture")!
+        try await everydayWriting(using: learner)
+        try await durableWritingIntent(using: learner, other: other)
         try await transferPolicies()
         try replayPolicy()
         print("PASS shared memory wire, revisions, history, cancellation, Services, Notes commands, templates and browser field handoffs")
@@ -597,6 +600,96 @@ final class SharedMemoryFixture {
             try Self.check(wireMemory(requests()[index]) == [expected], "An identifier or document type wrongly ruled out a preference")
         }
         print("PASS everyday authored preferences learned and recalled after reopen; unrelated writing, lookups and missing material stayed empty")
+    }
+
+    private func durableWritingIntent(using model: LocalMemoryOllama, other: LocalMemoryStore) async throws {
+        let automation = LocalMemoryAutomation.shared
+        LocalMemoryAutomation.testStore = store
+        defer {
+            automation.setLearning(nil)
+            automation.setReference(false)
+            LocalMemoryAutomation.testStore = nil
+        }
+        try profile()
+        let config = try AIRequestConfiguration.current()
+        automation.setLearning(model)
+        automation.setReference(true)
+        automation.authorize(config)
+
+        let original = "为雪棠项目起草检修简报，先写维修经过。"
+        let standing = "在雪棠项目，今后写检修简报先写维修经过。"
+        let followup = "为雪棠项目起草检修简报，本次正文先写维修经过。"
+        let before = try await store.snapshot()
+        let empty = try await store.commit(.clear, expected: before.revision)
+        let beforeOrdinary = captures().filter { $0["path"] as? String == "/api/generate" }.count
+        for plain in [original, followup, "起草检修简报先写维修经过", "For the Cedar project, draft a maintenance report with short headings.", "Keep the opening paragraph short."] {
+            let replies = try await recallWire(prompt: plain)
+            try Self.check(replies.isEmpty, "Ordinary writing recalled from an empty library")
+        }
+        let reopenedEmpty = try await other.snapshot()
+        let ordinaryClassifications = captures().filter { $0["path"] as? String == "/api/generate" }.count
+        try Self.check(reopenedEmpty == empty && automation.learningStatus == nil && ordinaryClassifications == beforeOrdinary,
+                       "An ordinary authored task initiated learning or modified the library")
+
+        // Simulate a row originally learned by the previous candidate. The
+        // encrypted row remains available for explicit selection but cannot
+        // qualify as automatic material under the same admission check.
+        let earlierKey = SymmetricKey(size: .bits256)
+        let earlierDir = work.appendingPathComponent("EarlierWritingIntent")
+        let earlier = LocalMemoryRecord(text: original, scope: .situational, learned: true,
+                                        context: LocalMemoryContext(project: "雪棠", validThrough: nil))
+        try LegacyMemoryFixture.write(.init(revision: UUID(), items: [earlier]), to: earlierDir, key: earlierKey)
+        let earlierStore = LocalMemoryStore(directory: earlierDir, key: { _ in earlierKey })
+        LocalMemoryAutomation.testStore = earlierStore
+        let earlierSnapshot = try await earlierStore.snapshot()
+        let oldAutomatic = try await recallWire(prompt: followup)
+        try Self.check(earlierSnapshot.items == [earlier] && oldAutomatic.isEmpty,
+                       "Reopening dropped the old row or made it eligible for automatic use")
+        let manual = ChatEngine(storesConversation: false)
+        let manualIndex = requests().count
+        manual.run(prompt: followup, memory: CopilotMemoryPermit(records: [earlier], configuration: config, store: earlierStore))
+        try await eventually("older snippet explicitly selected") { !manual.busy && requests().count == manualIndex + 1 }
+        try Self.check(wireMemory(requests()[manualIndex]) == [original], "Manual selection of an older snippet was changed")
+
+        LocalMemoryAutomation.testStore = store
+        _ = try await recallWire(prompt: standing)
+        var saved = try await store.snapshot()
+        for _ in 0..<310 where saved.items.isEmpty {
+            try await Task.sleep(for: .milliseconds(100))
+            saved = try await store.snapshot()
+        }
+        let durable = try await other.snapshot()
+        try Self.check(durable == saved && durable.items.map(\.text) == [standing] && durable.items.first?.wasLearned == true,
+                       "The explicit ongoing preference was not saved and reopened: \(automation.learningStatus ?? "")")
+        let databasePath = work.appendingPathComponent("SyntheticMemory/memory.sqlite3")
+        let encrypted = try Data(contentsOf: databasePath)
+        try Self.check(encrypted.range(of: Data(standing.utf8)) == nil, "Learned text appeared in clear SQLite storage")
+        LocalMemoryAutomation.testStore = other
+        await automation.recall.clear()
+        let positive = try await recallWire(prompt: followup)
+        try Self.check(positive == ["今后写检修简报先写维修经过。"], "Scoped ongoing preference missed its next writing task")
+
+        var connection: OpaquePointer?
+        let open = sqlite3_open_v2(databasePath.path, &connection, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, nil)
+        defer { sqlite3_close(connection) }
+        try Self.check(open == SQLITE_OK, "Cannot open the synthetic database for contention")
+        try Self.check(sqlite3_exec(connection, "BEGIN EXCLUSIVE", nil, nil, nil) == SQLITE_OK, "Cannot acquire the read contention fixture")
+        do {
+            defer { sqlite3_exec(connection, "ROLLBACK", nil, nil, nil) }
+            do {
+                _ = try await other.snapshot()
+                throw Failure("Snapshot unexpectedly read through the exclusive lock")
+            } catch LocalMemoryError.conflict {}
+            let automatic = try await recallWire(prompt: followup)
+            try Self.check(automatic.isEmpty, "A busy snapshot caused a cached snippet to be sent")
+        }
+        let afterLock = try await other.snapshot()
+        try Self.check(afterLock == durable, "Read contention altered the SQLite revision")
+        automation.authorize(nil)
+        let afterRevocation = try await recallWire(prompt: followup)
+        try Self.check(afterRevocation.isEmpty, "A cached snippet was sent after approval was revoked")
+        print("PASS ordinary tasks did not learn; old learned text required manual selection; explicit standing intent wrote ciphertext and was recalled after reopen")
+        print("PASS genuine SQLite read conflict kept writing on the wire with no memory, no stale approval and no revision change")
     }
 
     private func sceneTopics() async throws {
