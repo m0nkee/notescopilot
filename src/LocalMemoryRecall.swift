@@ -3,9 +3,9 @@ import NaturalLanguage
 
 enum LocalMemoryWriting {
     private static let artifact = #"周报|月报|日报|报告|汇报|简报|邮件|回信|公告|预警|通知|提醒|纪要|文案|提纲|briefing|brief|report|notice|announcement|heads[ -]up|bulletin|email|letter|memo|note|update|outline|minutes"#
-    private static let outputArtifact = artifact + #"|会议记录|通告|概述|摘要|小结|summary|overview|rundown|recap"#
+    private static let outputArtifact = artifact + #"|会议记录|通告|概述|摘要|小结|summary|overview|rundown|recap|(?:status|progress)\s+snapshot"#
     private static let transformLead = try! NSRegularExpression(pattern:
-        #"\A(?:(?:请)?(?:(?:把|将)(?:这|那|上述|所选|选中)?[\p{Han}]{0,9}(?:记录|笔记|情况|材料|讨论|内容|要点|选区)(?:整理|归纳|梳理|改写|浓缩|压缩)(?:成|为)|(?:根据(?:下面|以下|所选)?的?(?:记录|材料|选区)[，,]?\s*)?(?:提炼|概括|归纳)(?:出|成|为)?)|(?:please\s+)?(?:(?:turn|shape|convert|condense)\s+(?:this|it|(?:this|these|the)\s+(?:notes?|points?|text|records?|selection|material|discussion))\s+into|boil\s+(?:this|it|the\s+(?:text|selection))\s+down\s+to)\s+)"#,
+        #"\A(?:(?:请)?(?:(?:把|将)(?:这|那|上述|所选|选中)?[\p{Han}]{0,9}(?:记录|笔记|情况|材料|讨论|内容|要点|选区)(?:整理|归纳|梳理|改写|浓缩|压缩)(?:成|为)|(?:根据(?:下面|以下|所选)?的?(?:记录|材料|选区)[，,]?\s*)?(?:提炼|概括|归纳)(?:出|成|为)?)|(?:please\s+)?(?:(?:turn|shape|convert|condense)\s+(?:this|it|the following|(?:this|these|the(?: following)?)\s+(?:notes?|points?|text|records?|selection|material|discussion))\s+into|boil\s+(?:this|it|the\s+(?:text|selection))\s+down\s+to)\s+)"#,
         options: .caseInsensitive)
     private static let draftLead = try! NSRegularExpression(pattern:
         #"\A(?:(?:请)?(?:帮我)?(?:起草|草拟|拟写|撰写|编写|写|拟|出)|(?:please\s+)?(?:draft|compose|write|prepare|put together|pull together|draw up)\s+)"#,
@@ -15,7 +15,12 @@ enum LocalMemoryWriting {
     private static let trailingMeasure = try! NSRegularExpression(pattern:
         #"\A((?:简短|简要|简洁|本周|阶段|例行|进度)?(?:"# + outputArtifact + #"))\s*一[份篇封则个]\z"#)
     private static let politenessTail = try! NSRegularExpression(pattern:
-        #"(?:,\s*|\s+)please\z"#, options: .caseInsensitive)
+        #"(?:,\s*|\s+)please\z|[，,]?\s*(?:多谢|谢谢(?:你|您)?|麻烦了)\z"#, options: .caseInsensitive)
+    private static let courteousQualifier = try! NSRegularExpression(pattern:
+        #"\A,?\s*please\s+(?:for|to|about|on)\s+([a-z][a-z '-]{0,65})\z"#, options: .caseInsensitive)
+    private static let lookupQuestion = try! NSRegularExpression(pattern:
+        #"\A(?:\b(?:what|which|where|when|who|why|how)\b[^?？]*|[^?？]*(?:几点|多少|哪里|哪儿|何时|什么|如何|怎么)[^?？]*)[?？]\z"#,
+        options: .caseInsensitive)
     private static let outputHead = try! NSRegularExpression(pattern:
         #"\A\s*(?:(?:一(?:份|篇|封|则|个))?[\p{Han}]{0,18}?(?:"# + outputArtifact +
         #")(?=\z|[，,：:]|(?:用于|询问|说明|告知|提醒|介绍|列出))|(?:(?:a|an|the)\s+)?(?:[a-z][a-z-]*\s+){0,4}?(?:"# +
@@ -25,6 +30,26 @@ enum LocalMemoryWriting {
     struct OutputRequest {
         let genres: Set<Int>
         let requiresMaterial: Bool
+        fileprivate let endsConversion: Bool
+    }
+
+    /// An unlabeled suffix is material only after a complete conversion request.
+    static func inlineConversion(_ input: String) -> (task: String, material: String, genres: Set<Int>)? {
+        guard let boundary = materialBoundary(in: input) else { return nil }
+        let task = String(input[..<boundary])
+        guard let output = outputRequest(task), output.endsConversion else { return nil }
+        return (task, String(input[input.index(after: boundary)...]), output.genres)
+    }
+
+    static func startsWithDelimitedLookup(_ input: String) -> Bool {
+        guard let boundary = materialBoundary(in: input) else { return false }
+        let question = input[..<boundary].trimmingCharacters(in: .whitespaces)
+        if LocalMemorySignals.matches(draftLead, in: question).first != nil && isDrafting(question) { return false }
+        return LocalMemorySignals.matches(lookupQuestion, in: question).first != nil
+    }
+
+    private static func materialBoundary(in input: String) -> String.Index? {
+        input.firstIndex { $0.isNewline || $0 == ":" || $0 == "：" }
     }
 
     /// Recognize a requested deliverable in the task field, independently of
@@ -35,7 +60,7 @@ enum LocalMemoryWriting {
         let task = LocalMemorySignals.replacing(politenessTail, in: trimmed, with: "")
         if let match = LocalMemorySignals.matches(trailingMeasure, in: task).first,
            let name = Range(match.range(at: 1), in: task) {
-            return OutputRequest(genres: outputGenres(String(task[name])), requiresMaterial: true)
+            return OutputRequest(genres: outputGenres(String(task[name])), requiresMaterial: true, endsConversion: false)
         }
         let transform = LocalMemorySignals.matches(transformLead, in: task).first
         let action = transform ?? LocalMemorySignals.matches(draftLead, in: task).first
@@ -46,18 +71,39 @@ enum LocalMemoryWriting {
         guard let match = LocalMemorySignals.matches(outputHead, in: output).first,
               let range = Range(match.range, in: output) else { return nil }
         let remaining = output[range.upperBound...].trimmingCharacters(in: .whitespaces)
-        guard !nominal || remaining.isEmpty else { return nil }
-        let usesSource = remaining.range(of: #"^from\s+(?:the|this|these|those|my)\s+(?:notes?|points?|records?|text|selection|materials?|discussion)\b"#,
+        guard !nominal || remaining.isEmpty || isCourteousQualifier(remaining) else { return nil }
+        // The source noun must end the argument. In "from the records desk",
+        // "records" modifies the sender rather than naming source material.
+        let usesSource = remaining.range(of: #"\Afrom\s+(?:the|this|these|those|my)\s+(?:notes?|points?|records?|text|selection|materials?|discussion)(?=\z|[,，;；:：]|\s+(?:above|below|for|to)\b)"#,
                                          options: [.regularExpression, .caseInsensitive]) != nil
         return OutputRequest(genres: outputGenres(String(output[range])),
-                             requiresMaterial: transform != nil || nominal || usesSource)
+                             requiresMaterial: transform != nil || nominal || usesSource,
+                             endsConversion: transform != nil && remaining.isEmpty)
+    }
+
+    private static func isCourteousQualifier(_ suffix: String) -> Bool {
+        guard let match = LocalMemorySignals.matches(courteousQualifier, in: suffix).first,
+              let range = Range(match.range(at: 1), in: suffix) else { return false }
+        let nounPhrase = String(suffix[range])
+        let tagger = NLTagger(tagSchemes: [.lexicalClass])
+        tagger.string = nounPhrase
+        let rangeOfPhrase = nounPhrase.startIndex..<nounPhrase.endIndex
+        tagger.setLanguage(.english, range: rangeOfPhrase)
+        var valid = true
+        var nouns = 0
+        tagger.enumerateTags(in: rangeOfPhrase, unit: .word, scheme: .lexicalClass, options: [.omitWhitespace]) { tag, _ in
+            if tag == .noun { nouns += 1 }
+            valid = tag == .noun || tag == .adjective || tag == .determiner
+            return valid
+        }
+        return valid && nouns > 0
     }
 
     private static func outputGenres(_ name: String) -> Set<Int> {
         let known = genres(name)
         if !known.isEmpty { return known }
         let aliases = [
-            (#"(?:进展|进度|阶段)小结|\b(?:status|progress)\s+(?:rundowns?|recaps?|summaries?)\b"#, "报告"),
+            (#"(?:进展|进度|阶段)的?小结|\b(?:status|progress)\s+(?:rundowns?|recaps?|summaries?|snapshots?)\b"#, "报告"),
             ("提醒", "通知"), (#"\bminutes\b"#, "会议纪要")
         ]
         return Set(aliases.compactMap { alias, genre in
@@ -96,13 +142,13 @@ enum LocalMemoryWriting {
 
 actor LocalMemoryRecall {
     enum GlobalUse: Equatable, Sendable {
-        case unrestricted, writing(output: Set<Int>?, scopedWording: Bool), skip
+        case unrestricted, writing(output: Set<Int>?, scopedWording: Bool), inlineWriting(output: Set<Int>), skip
 
         var allowsScopedWording: Bool {
             switch self {
             case .unrestricted: return true
             case .writing(_, let supported): return supported
-            case .skip: return false
+            case .inlineWriting, .skip: return false
             }
         }
     }
@@ -452,8 +498,13 @@ actor LocalMemoryRecall {
         let task = LocalMemoryMatching.separateInlineMaterial(in: intent).task
         let taskBody = LocalMemoryMatching.withoutProjectMentions(task)
         let taskWriting = WritingEvidence(taskBody)
+        // Unlabeled inline prose can establish that writing has something to
+        // work on; it is not evidence for selecting a situational rule.
+        let inlineOutput: Set<Int>?
+        if case .inlineWriting(let output) = globals { inlineOutput = output }
+        else { inlineOutput = nil }
         var candidates: [(match: Match, score: Double)] = []
-        let scenes = evidence.candidates.filter { $0.record.scope == .situational }.sorted {
+        let scenes = evidence.candidates.filter { inlineOutput == nil && $0.record.scope == .situational }.sorted {
             ($0.keywordQueries.isEmpty ? 0 : 1, $0.sharedSubjects.count, $0.record.updatedAt) >
                 ($1.keywordQueries.isEmpty ? 0 : 1, $1.sharedSubjects.count, $1.record.updatedAt)
         }
@@ -524,7 +575,9 @@ actor LocalMemoryRecall {
         // Keep one slot for a relevant situation, and prefer a single global
         // preference when several may contradict one another.
         let genres: Set<Int>
-        if case .writing(let output?, _) = globals {
+        if let inlineOutput {
+            genres = inlineOutput
+        } else if case .writing(let output?, _) = globals {
             genres = output
         } else {
             genres = taskWriting.genres.isEmpty ? LocalMemoryWriting.genres(source) : taskWriting.genres

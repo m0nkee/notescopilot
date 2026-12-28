@@ -246,18 +246,46 @@ struct SQLiteMemoryFixture {
     private static func requestedWritingOutputs() {
         for (task, genre) in [
             ("阶段汇报一份。", "报告"),
+            ("月报一份，多谢。", "报告"),
             ("One short notice, please.", "notice"),
+            ("One short notice, please for the stewards.", "notice"),
             ("Turn the notes into a staff bulletin.", "notice"),
             ("把讨论整理成一份会议记录。", "会议纪要")
         ] {
             let request = LocalMemoryWriting.outputRequest(task)
             precondition(request?.requiresMaterial == true && request?.genres == LocalMemoryWriting.genres(genre), task)
         }
-        let recap = LocalMemoryWriting.outputRequest("Draft a weekly status recap.")
-        precondition(recap?.requiresMaterial == false && recap?.genres == LocalMemoryWriting.genres("report"))
-        for task in ["阶段汇报一份，今天已交。", "One weekly report arrived.", "Turn this into a reply."] {
+        for task in ["Draft a weekly status recap.", "Draft a weekly progress snapshot.", "起草一份场馆进度的小结。"] {
+            let request = LocalMemoryWriting.outputRequest(task)
+            precondition(request?.requiresMaterial == false && request?.genres == LocalMemoryWriting.genres("report"), task)
+        }
+        for (task, requiresMaterial) in [
+            ("Compose an email from the records desk to the warehouse manager.", false),
+            ("Write an email from the notes team to site leads.", false),
+            ("Compose an email from the notes.", true),
+            ("Draft an email from the records to the warehouse manager.", true),
+            ("Turn these notes into an email.", true)
+        ] {
+            let request = LocalMemoryWriting.outputRequest(task)
+            precondition(request?.requiresMaterial == requiresMaterial && request?.genres == LocalMemoryWriting.genres("email"), task)
+        }
+        for task in ["阶段汇报一份，今天已交。", "One weekly report arrived.", "One short notice, please to close the depot.",
+                     "Turn this into a reply."] {
             precondition(LocalMemoryWriting.outputRequest(task) == nil, task)
         }
+        for (task, separator, material, genre) in [
+            ("请把以下材料整理成周报", "：", "仓储安排已确认，预算方案仍等主管批准。", "报告"),
+            ("Turn the following notes into an email", ":\n", "The source report says the gates opened.", "email"),
+            ("Turn these notes into an email", "\n", "The gates opened.", "email")
+        ] {
+            let conversion = LocalMemoryWriting.inlineConversion(task + separator + material)
+            precondition(conversion?.task == task && conversion?.genres == LocalMemoryWriting.genres(genre), task)
+            precondition(conversion?.material.trimmingCharacters(in: .whitespacesAndNewlines) == material, task)
+        }
+        precondition(LocalMemoryWriting.inlineConversion("When does the depot open?: Turn the notes into an email.") == nil)
+        precondition(LocalMemoryWriting.startsWithDelimitedLookup("When does the depot open?: Draft an email."))
+        precondition(LocalMemoryWriting.startsWithDelimitedLookup("设备几点到仓？\n请把材料整理成周报。"))
+        precondition(!LocalMemoryWriting.startsWithDelimitedLookup("帮我起草一封邮件，问访客几点到仓？\n设备明早运抵。"))
     }
 
     private static func situationalPermission() async {
