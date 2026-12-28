@@ -57,6 +57,11 @@ enum LocalMemoryMatching {
     private static let nearStop: Set<String> = ["after", "all", "also", "any", "and", "are", "both", "but", "for", "had",
         "has", "into", "just", "may", "must", "off", "onto", "out", "per", "than", "too", "upon", "via", "was", "were"]
     private static let codePunctuation = CharacterSet(charactersIn: "`[]{}<>=_*^&|\\")
+    private static let standaloneProjectLabel = try! NSRegularExpression(pattern:
+        #"(?m)^\h*(?:[【\[]?(?i:(?:current\s+)?project)[】\]]?\h*[:：]\h*[A-Za-z][\p{L}0-9_-]*(?:\h+[A-Za-z][\p{L}0-9_-]*){0,3}|(?:当前)?项目\h*[:：]\h*[「『“"]?[\p{Han}a-zA-Z0-9_-]{2,15}[」』”"]?)\h*(?=[。.!！?？;；\n]|$)"#)
+    private static let projectConnectors = try! NSRegularExpression(pattern:
+        #"^\s*(?:(?:为|给|替|在|向|对于|针对)\s+|(?:for|in|with)\s+(?:the\s+)?)|(?:\s+(?:for|in|with)(?:\s+the)?|[，,]\s*(?:为|给|替|在|向|对于|针对|仅限|只限|仅用于|适用于))\s*(?=[.。!！?？]*$)"#,
+        options: .caseInsensitive)
 
     // Preserve punctuation between digits. Changing it can change a value.
     private static let clausePunctuation = try! NSRegularExpression(pattern: #"\s*(?:(?<!\d)[,:;、]|[,:;、](?!\d))\s*"#)
@@ -347,6 +352,14 @@ enum LocalMemoryMatching {
         return content.replacingOccurrences(of: #"^\s*(?:for|in|with)\s+(?:the\s+)?(?=[,，:：.·]|$)"#,
                                             with: "", options: [.regularExpression, .caseInsensitive])
             .trimmingCharacters(in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: ",，:：·")))
+    }
+
+    static func writingBody(_ text: String) -> (text: String, hasProjectLabel: Bool) {
+        let withoutLabels = LocalMemorySignals.replacing(standaloneProjectLabel, in: text, with: "")
+        let body = withoutProjectMentions(withoutLabels)
+        let trim = CharacterSet(charactersIn: "，,。.;；：:·【】[]").union(.whitespacesAndNewlines)
+        guard body != text else { return (body.trimmingCharacters(in: trim), false) }
+        return (LocalMemorySignals.replacing(projectConnectors, in: body, with: "").trimmingCharacters(in: trim), true)
     }
 
     /// Remove only recognized scope syntax around an already validated learned

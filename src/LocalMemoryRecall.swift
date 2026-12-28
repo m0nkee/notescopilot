@@ -118,10 +118,22 @@ actor LocalMemoryRecall {
         #"风险|隐患|\b(?:risks?|hazards?)\b"#
     ].map { try! NSRegularExpression(pattern: $0, options: .caseInsensitive) }
     private static let clauses = CharacterSet(charactersIn: "，。！？；,.;!?\n")
+    private static let factSentences = try! NSRegularExpression(pattern:
+        #"(?:(?<=\d)\.(?=\d)|[^。.!！？?\n])+[。.!！？?]?"#)
     private static let possibleFact = try! NSRegularExpression(pattern: #"^\s*(?:如果|假如|假设|若|if\b)"#, options: .caseInsensitive)
     private static let delay = try! NSRegularExpression(pattern: #"延误|延期|延迟|晚点|\b(?:delay(?:ed|s)?|running late|behind schedule)\b"#, options: .caseInsensitive)
-    private static let deliveryDelay = try! NSRegularExpression(pattern:
-        #"^(?:(?:交付|交运|交货|发运|发货|配送|到货)(?:有|已|已经|发生)?(?:延误|延期|延迟|晚点)(?:了)?|(?:the )?(?:delivery|shipment|shipping)(?:\s+(?:is|was|has|been|already))*\s+(?:delay(?:ed)?|running late|behind schedule))$"#)
+    private static let deliveryStatus = try! NSRegularExpression(pattern:
+        #"^(?<object>.*?)(?:交付|交运|交货|发运|发货|配送|到货|\b(?:delivery|shipment|shipping)\b)\s*(?<state>(?:"#
+            + #"(?:并未|并无|已经|确已|已确认|尚未|没有|发生|出现|确认|可能|预计|是否|究竟|并|仍|已|曾|有|未|不|无|会|将)*+\s*(?:延误|延期|延迟|晚点|按期|按时|准时|如期)(?:了|吗|么)?"#
+            + #"|(?:(?:is|was|has|had|been|be|have|did|does|isn['’]t|wasn['’]t|hasn['’]t|not|never|no|any|already|confirmed|might|may|could|probably)\s+)*+(?:delay(?:ed|s)?|running late|behind schedule|on time|on schedule)))$"#)
+    private static let timelyOrDenied = try! NSRegularExpression(pattern:
+        #"未|不|无|没有|按期|按时|准时|如期|\b(?:not|no|never|on time|on schedule|isn['’]t|wasn['’]t|hasn['’]t)\b"#)
+    private static let factNegation = try! NSRegularExpression(pattern:
+        #"并未|尚未|并无|没有|未|不|\b(?:not|never)\s+"#)
+    private static let factObjectLead = try! NSRegularExpression(pattern:
+        #"^(?:(?:本轮|本次|今天|目前|现在|实际|据确认|确认)\s*|(?:the|today|currently|now|actually|confirmed|is|was|has)\s+)+"#)
+    private static let factVerdictLead = try! NSRegularExpression(pattern:
+        #"^(?:出现|发生|there (?:is|are)\s+(?:a\s+)?|(?:材料|正文|原文|(?:source\s+)?text|material)\s*[:：]\s*)|(?:的时候|时)$"#)
     private static let uncertain = try! NSRegularExpression(pattern:
         #"如果|若|假设|可能|预计|是否|疑似|未|不|无|没有|问|吗|担心|担忧|关注|风险|隐患|^\s*(?:is|are|was|were|can|do|has|have)\b|\b(?:if|may|might|could|whether|not|no|without|possible|potential|expected|risks?)\b"#,
         options: .caseInsensitive)
@@ -193,7 +205,7 @@ actor LocalMemoryRecall {
         let topic: Topic
         let condition: Topic?
         let conditionWriting: WritingEvidence?
-        let fact: String?
+        let fact: FactTrigger?
         let writing: WritingEvidence
 
         init(_ record: LocalMemoryRecord) {
@@ -204,7 +216,7 @@ actor LocalMemoryRecall {
             let premise = LocalMemorySignals.leadingCondition(in: body)?.premise
             let isFact = !LocalMemorySignals.matches(possibleFact, in: body).isEmpty ||
                 premise.map { !LocalMemorySignals.matches(delay, in: $0).isEmpty && Topic($0).actions.isEmpty } == true
-            fact = isFact ? (premise ?? "") : nil
+            fact = isFact ? FactTrigger(premise ?? "") : nil
             condition = isFact ? nil : premise.map(Topic.init)
             conditionWriting = !isFact ? premise.flatMap {
                 LocalMemorySignals.matches(writingPremise, in: $0).isEmpty ? nil : WritingEvidence($0)
@@ -213,19 +225,70 @@ actor LocalMemoryRecall {
         }
     }
 
-    private static func establishes(_ fact: String, in text: String) -> Bool {
-        let fact = fact.lowercased().replacingOccurrences(of: #"^(?:出现|发生|there (?:is|are)\s+(?:a\s+)?)|(?:的时候|时)$"#,
-                                                         with: "", options: .regularExpression)
-        guard !fact.isEmpty, LocalMemorySignals.matches(uncertain, in: fact).isEmpty else { return false }
-        return text.lowercased().components(separatedBy: clauses).contains { clause in
-            let observed = clause.replacingOccurrences(of: #"^\s*(?:(?:材料|正文|原文|(?:source\s+)?text|material)\s*[:：]\s*)?"#,
-                                                   with: "", options: .regularExpression)
-            guard LocalMemorySignals.matches(uncertain, in: observed).isEmpty else { return false }
-            let confirmed = !LocalMemorySignals.matches(confirmedFact, in: observed).isEmpty
-            if observed == fact || (observed.contains(fact) && confirmed) { return true }
-            return !LocalMemorySignals.matches(deliveryDelay, in: fact).isEmpty &&
-                !LocalMemorySignals.matches(shipping, in: observed).isEmpty &&
-                !LocalMemorySignals.matches(delay, in: observed).isEmpty && confirmed
+    private struct FactObservation {
+        enum Verdict { case affirmed, denied, unresolved }
+
+        let text: String
+        let deliveryObject: String?
+        let verdict: Verdict
+
+        init(_ raw: String, question: Bool) {
+            text = LocalMemorySignals.replacing(factVerdictLead, in: raw.lowercased().trimmingCharacters(in: .whitespaces),
+                                                with: "").trimmingCharacters(in: .whitespaces)
+            let match = LocalMemorySignals.matches(deliveryStatus, in: text).first
+            if let match, let object = Range(match.range(withName: "object"), in: text) {
+                deliveryObject = LocalMemorySignals.replacing(factObjectLead, in: String(text[object]), with: "")
+                    .trimmingCharacters(in: .whitespaces)
+            } else {
+                deliveryObject = nil
+            }
+            if question { verdict = .unresolved }
+            else if let match, let state = Range(match.range(withName: "state"), in: text),
+                    !LocalMemorySignals.matches(timelyOrDenied, in: String(text[state])).isEmpty { verdict = .denied }
+            else {
+                verdict = LocalMemorySignals.matches(uncertain, in: text).isEmpty ? .affirmed : .unresolved
+            }
+        }
+
+        static func read(_ text: String) -> [Self] {
+            LocalMemorySignals.fragments(factSentences, in: text).flatMap { sentence in
+                let question = sentence.hasSuffix("?") || sentence.hasSuffix("？")
+                return sentence.components(separatedBy: clauses).filter { !$0.isEmpty }.map { Self($0, question: question) }
+            }
+        }
+    }
+
+    private struct FactTrigger {
+        let premise: FactObservation
+
+        init(_ text: String) { premise = FactObservation(text, question: false) }
+
+        func verdict(in observations: [FactObservation]) -> FactObservation.Verdict? {
+            guard !premise.text.isEmpty, premise.verdict == .affirmed else { return .unresolved }
+            var affirmative = false
+            for observation in observations {
+                if let object = premise.deliveryObject {
+                    guard observation.deliveryObject == object else { continue }
+                } else {
+                    let confirmed = !LocalMemorySignals.matches(confirmedFact, in: observation.text).isEmpty
+                    let negated = observation.verdict != .affirmed &&
+                        LocalMemorySignals.replacing(factNegation, in: observation.text, with: "") == premise.text
+                    guard negated || observation.text == premise.text ||
+                        (confirmed && observation.text.contains(premise.text)) else { continue }
+                }
+                switch observation.verdict {
+                case .affirmed: affirmative = true
+                case .denied: return .denied
+                case .unresolved: return .unresolved
+                }
+            }
+            return affirmative ? .affirmed : nil
+        }
+
+        func isSatisfied(current: [FactObservation], selection: [FactObservation]) -> Bool {
+            // A current statement or question about this object settles which
+            // evidence is eligible. Older material can fill a missing fact.
+            (verdict(in: current) ?? verdict(in: selection)) == .affirmed
         }
     }
 
@@ -323,6 +386,9 @@ actor LocalMemoryRecall {
             ($0.keywordQueries.isEmpty ? 0 : 1, $0.sharedSubjects.count, $0.record.updatedAt) >
                 ($1.keywordQueries.isEmpty ? 0 : 1, $1.sharedSubjects.count, $1.record.updatedAt)
         }
+        let needsFacts = scenes.contains { descriptors[$0.record.id]?.fact != nil }
+        let currentFacts = needsFacts ? FactObservation.read(content[0]) : []
+        let selectedFacts = needsFacts && content.count > 1 ? FactObservation.read(content[1]) : []
         // Bound the first request's work for large, closely related libraries.
         // Other records continue to use lexical evidence until a later query.
         var newVectorBudget = 24
@@ -330,7 +396,7 @@ actor LocalMemoryRecall {
             guard !Task.isCancelled else { return [] }
             let record = candidateEvidence.record
             guard let descriptor = descriptors[record.id], !taskWriting.contradicts(descriptor.writing) else { continue }
-            if let fact = descriptor.fact, !content.contains(where: { Self.establishes(fact, in: $0) }) { continue }
+            if let fact = descriptor.fact, !fact.isSatisfied(current: currentFacts, selection: selectedFacts) { continue }
             let applicable = topics.indices.filter { index in
                 guard let condition = descriptor.condition else { return true }
                 // An explicit task topic takes precedence over a selected passage.

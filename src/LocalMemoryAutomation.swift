@@ -142,10 +142,6 @@ final class LocalMemoryAutomation: ObservableObject {
                    hasPreviousDraft: Bool = false, configuredWritingTask: Bool = false) async -> [LocalMemoryRecall.Match] {
         guard referenceEnabled, !locked, !Task.isCancelled, Self.allowsMemory(intent),
               !Self.isSensitiveLookup(intent), offlineDraft || configuration.map(isAuthorized) == true else { return [] }
-        if !hasPreviousDraft, source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           intent.trimmingCharacters(in: .whitespacesAndNewlines).range(
-            of: #"^(?:/[^\s]{1,24}|润色|翻译|解释|改写|校对|续写|精简|总结|扩写|要点|标题|修拼写|格式检查|变短|变长|polish|translate|explain|rewrite|proofread|summarize|shorten)[。.！!]?$"#,
-            options: [.regularExpression, .caseInsensitive]) != nil { return [] }
         let writing = Self.writingTask(intent, source: source, hasPreviousDraft: hasPreviousDraft,
                                        configured: configuredWritingTask)
         guard !writing.missingMaterial else { return [] }
@@ -173,13 +169,18 @@ final class LocalMemoryAutomation: ObservableObject {
         let replay = refersToEarlierDraft(task) || task.range(
             of: #"这(?:段|篇|稿|份|封)|续写|缩短|精简|继续写|接着写|\b(?:this|that|previous)\s+(?:draft|text|paragraph|message|answer)\b|\b(?:continue writing|shorten|summarize it|summarise it)\b"#,
             options: options) != nil
+        let selectedBody = LocalMemoryMatching.writingBody(source)
+        let inlineBody = LocalMemoryMatching.writingBody(inline.material)
         let material = (hasPreviousDraft && replay) ||
-            LocalMemoryMatching.withoutProjectMentions(source).filter(\.isLetter).count >= 4 ||
-            inline.material.filter(\.isLetter).count >= 4
+            selectedBody.text.filter(\.isLetter).count >= 4 || inlineBody.text.filter(\.isLetter).count >= 4
         let transform = #"摘要|总结|概括|润色|翻译|改写|校对|润饰|续写|精简|扩写|缩短|压缩|简化|\b(?:summarize|summarise|summary|polish|translate|rewrite|proofread|continue writing|shorten|condense|rephrase|edit|revise)\b"#
-        let unscoped = LocalMemoryMatching.withoutProjectMentions(task)
-        let scoped = unscoped.trimmingCharacters(in: CharacterSet(charactersIn: "，,。.;；：:·").union(.whitespaces))
-        if !material, unscoped != task, LocalMemoryWriting.isBareArtifact(scoped) {
+        let scoped = LocalMemoryMatching.writingBody(task)
+        let shortAction = #"^(?:/[^\s]{1,24}|润色|翻译|解释|改写|校对|续写|精简|总结|扩写|要点|标题|修拼写|格式检查|变短|变长|polish|translate|explain|rewrite|proofread|summarize|shorten)[！!？?]?$"#
+        if !material, !hasPreviousDraft, scoped.text.range(of: shortAction, options: options) != nil {
+            return (applies: false, missingMaterial: true)
+        }
+        if !material, scoped.hasProjectLabel || selectedBody.hasProjectLabel || inlineBody.hasProjectLabel,
+           LocalMemoryWriting.isBareArtifact(scoped.text) {
             return (applies: false, missingMaterial: true)
         }
         let edits = task.range(of: transform, options: options) != nil

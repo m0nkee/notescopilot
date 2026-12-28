@@ -180,10 +180,99 @@ final class SharedMemoryFixture {
         }
         let languages = await automation.recall.supportedLanguages()
         try await recallWordingCases()
+        try await recallGuardCases()
         print("PASS native recall wording with available Apple sentence vectors \(languages)")
         await automation.recall.useKeywordsForTesting()
         try await recallWordingCases()
+        try await recallGuardCases()
         print("PASS native recall wording with keywords only")
+    }
+
+    private func recallWire(prompt: String, source: String = "") async throws -> [String] {
+        let engine = ChatEngine(storesConversation: false)
+        if !source.isEmpty { engine.setContext(source, source: "fixture") }
+        let index = requests().count
+        engine.run(prompt: prompt)
+        try await eventually("recall request") { !engine.busy && requests().count == index + 1 }
+        let wire = requests()[index]
+        let user = source.isEmpty ? prompt : "【笔记上下文】\n\(source)\n\n【任务】\n\(prompt)"
+        try Self.check(wire.last?["content"] as? String == user, "The task or context body was rewritten")
+        return wireMemory(wire)
+    }
+
+    private func recallGuardCases() async throws {
+        struct Example {
+            let id: String
+            let task: String
+            var source = ""
+            var includesRule = false
+        }
+
+        func check(_ rule: String, project: String? = nil, _ examples: [Example]) async throws {
+            let before = try await store.snapshot()
+            let empty = try await store.commit(.clear, expected: before.revision)
+            let scope: LocalMemoryScope = project == nil ? .global : .situational
+            let context = project.flatMap { LocalMemoryContext(project: $0, validThrough: nil) }
+            let saved = try await store.commit(.add(rule, scope: scope, context: context), expected: empty.revision)
+            for example in examples {
+                let actual = try await recallWire(prompt: example.task, source: example.source)
+                try Self.check(actual == (example.includesRule ? [rule] : []), "Unexpected memory for \(example.id): \(actual)")
+            }
+            let after = try await store.snapshot()
+            try Self.check(after.revision == saved.revision, "A writing-only recall test modified the library")
+        }
+
+        try await check("社区公告优先用短句。", [
+            .init(id: "bare-zh-prefix", task: "项目：榆滩。起草公告。"),
+            .init(id: "bare-zh-inline", task: "为「榆滩」项目起草公告。"),
+            .init(id: "bare-zh-source", task: "起草公告。", source: "项目：榆滩。"),
+            .init(id: "bare-zh-source-body", task: "起草公告。", source: "项目：榆滩。周六暂停开放，周日恢复。", includesRule: true)
+        ])
+        try await check("In public notices, keep headings short.", [
+            .init(id: "bare-en-inline", task: "For the Alder project, draft a notice."),
+            .init(id: "bare-en-source", task: "Draft a notice.", source: "Project: Alder."),
+            .init(id: "bare-en-source-body", task: "Draft a notice.", source: "Project: Alder. The library reopens on Sunday.", includesRule: true)
+        ])
+        let condition = "如果出现交付延误，起草风险通报时先写影响范围。"
+        let negative = "在「榆滩」项目，交付没有延误，起草风险通报。"
+        try await check(condition, project: "榆滩", [
+            .init(id: "fact-current-negative", task: negative),
+            .init(id: "fact-current-negative-source-positive", task: negative, source: "在「榆滩」项目，交付已经延误。"),
+            .init(id: "zh-if-affirm", task: "为榆滩项目起草风险通报。交付已经延误。", includesRule: true),
+            .init(id: "zh-if-question-mark", task: "给榆滩项目写风险通报。交付延误？")
+        ])
+        try await check("当交付延误时，请在风险通报中先写影响范围。", project: "榆滩", [
+            .init(id: "zh-when-question-mark", task: "给榆滩项目写风险通报。交付延误？")
+        ])
+        let shipping = "If delivery is delayed, lead the shipping alert with the effect on customers."
+        try await check(shipping, project: "Ashbank", [
+            .init(id: "en-confirm", task: "For Ashbank project, draft a shipping alert. Delivery is delayed.", includesRule: true),
+            .init(id: "en-question-inverted", task: "For Ashbank project, draft a shipping alert. Is delivery delayed?"),
+            .init(id: "en-question-mark", task: "For Ashbank project, draft a shipping alert. Delivery is delayed?")
+        ])
+        print("PASS 15 public recall controls with unchanged task and context")
+
+        try await check("社区公告优先用短句。", [
+            .init(id: "bare-zh-trailing", task: "起草公告，为「榆滩」项目。")
+        ])
+        try await check("In public notices, keep headings short.", [
+            .init(id: "bare-en-trailing", task: "Draft a notice for the Alder project.")
+        ])
+        try await check("I prefer concise bullet points.", [
+            .init(id: "rewrite-label-only", task: "Rewrite this text.", source: "Project: Harbor Slate."),
+            .init(id: "summary-inline-label-only", task: "Summarize. Text: Project: Harbor Slate."),
+            .init(id: "rewrite-lowercase-label-only", task: "Rewrite this text.", source: "Project: harbor slate."),
+            .init(id: "rewrite-real-material", task: "Rewrite this text.", source: "Project: Harbor Slate. The reading room reopens on Tuesday.", includesRule: true),
+            .init(id: "draft-with-purpose", task: "For the Harbor Slate project, draft a notice about the reading room reopening.", includesRule: true)
+        ])
+        try await check(shipping, project: "Ashbank", [
+            .init(id: "en-current-on-time", task: "For Ashbank project, draft a shipping alert. Delivery is on schedule.", source: "Delivery is delayed."),
+            .init(id: "en-question-with-old-assertion", task: "For Ashbank project, draft a shipping alert. Delivery is delayed, right?", source: "Delivery is delayed."),
+            .init(id: "en-source-question", task: "For Ashbank project, draft a shipping alert.", source: "Delivery is delayed?"),
+            .init(id: "en-source-assertion", task: "For Ashbank project, draft a shipping alert.", source: "Delivery is delayed.", includesRule: true),
+            .init(id: "en-current-object-before-unrelated-negation", task: "For Ashbank project, draft a shipping alert. Delivery is delayed. The backup shipment is on time.", includesRule: true)
+        ])
+        print("PASS 12 additional recall controls for fact priority, scope and real writing material")
     }
 
     private func recallWordingCases() async throws {
@@ -201,13 +290,8 @@ final class SharedMemoryFixture {
             try Self.check(saved.items == reopened.items && reopened.items.first?.text == text, "Saved body changed")
             await LocalMemoryAutomation.shared.recall.clear()
             for (prompt, expected) in yes.map({ ($0, [outgoing ?? text]) }) + no.map({ ($0, [String]()) }) {
-                let engine = ChatEngine(storesConversation: false)
-                let index = requests().count
-                engine.run(prompt: prompt)
-                try await eventually("wording request") { !engine.busy && requests().count == index + 1 }
-                let wire = requests()[index]
-                try Self.check(wire.last?["content"] as? String == prompt, "The task body was rewritten")
-                try Self.check(wireMemory(wire) == expected, "Unexpected wording recall for \(text) / \(prompt) / \(wireMemory(wire))")
+                let actual = try await recallWire(prompt: prompt)
+                try Self.check(actual == expected, "Unexpected wording recall for \(text) / \(prompt) / \(actual)")
             }
         }
 
