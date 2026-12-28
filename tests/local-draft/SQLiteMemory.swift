@@ -143,6 +143,19 @@ struct SQLiteMemoryFixture {
         for input in candidates {
             precondition(LocalMemoryExtraction.candidate(from: input) != nil, "Local filter rejected: \(input)")
         }
+        let repairWriting = "在雪棠项目，今后写检修简报先写维修经过。"
+        precondition(LocalMemoryExtraction.context(of: repairWriting, scope: .situational)?.project == "雪棠")
+        for input in [repairWriting, "今后写通知先交代来意。", "I prefer headings readers can scan.",
+                      "I prefer headings that readers can scan at a glance."] {
+            precondition(LocalMemoryExtraction.candidate(from: input) == input, input)
+        }
+        for input in ["今后写检修简报，先写维修经过，再打包工具。",
+                      "以后写简报先写维修经过供货方换了包装。",
+                      "今后写通告先交代来意四张桌子已移到东侧展区。",
+                      "I prefer headings readers can scan the shutter failed.",
+                      "I prefer headings readers can scan but the shutter failed."] {
+            precondition(LocalMemoryExtraction.modelInput(for: input).isEmpty, input)
+        }
         let expiredFormat = "往后给晴榆项目写报告时，开头先写决定事项，有效期至 2098-02-31。"
         let rejects = [
             "这次维护通知把恢复安排放在第一句。",

@@ -168,9 +168,13 @@ enum LocalMemoryExtraction {
     // Content-order verbs may carry literal text. Limit their Chinese
     // operands to complete abstract fields or generic content questions.
     // Checking only a field at the start would also admit a detached fact.
-    private static let chineseContentField = #"结论|摘要|小结|大意|来龙去脉|背景|事由|起因|缘由|原因|事情(?:的)?经过|经过|过程|情况|进展|结果|恢复|影响|变化|变更|决定|证据|风险|行动项?|下一步|待办|要点|步骤|事项|时间|日期|数量|单位|金额|细节|表格|项目符号|图表|图例|示意图|标题|小标题|说明|提示|示例|例子|问题|范围|标点|读者|使用者|用户|收件人|负责人|责任|交付|采购|配件|验收|举措|措施|计划|建议|安排|需求|条件|顺序|目的|理由|主题|原则"#
-    private static let chineseFieldPhrase = #"(?:[一二两三四五六七八九几](?:条|个|项)?)?(?:(?:简(?:单|要|短)|概括性|清楚|相关|主要|关键|具体|预计|已知|受影响)(?:的)?)?(?:后续|故障|事故|停运|出错|事件)?(?:"# +
-        chineseContentField + #")(?:的?(?:安排|情况|现状|摘要|进度|内容|事项|细节|信息|要点|顺序|节点|步骤|计划|方案|时点|建议|措施|范围|说明|清单|问题|原因|责任人|读者|使用者))?"#
+    private static let chineseContentField = #"结论|摘要|小结|大意|来龙去脉|背景|事由|来意|起因|缘由|原因|事情(?:的)?经过|经过|过程|情况|进展|结果|恢复|影响|变化|变更|决定|证据|风险|行动项?|下一步|待办|要点|步骤|事项|时间|日期|数量|单位|金额|细节|表格|项目符号|图表|图例|示意图|标题|小标题|说明|提示|示例|例子|问题|范围|标点|读者|使用者|用户|收件人|负责人|责任|交付|采购|配件|验收|举措|措施|计划|建议|安排|需求|条件|顺序|目的|理由|主题|原则"#
+    // Activity nouns may qualify a process field. They cannot introduce a
+    // new action or absorb material after the completed field.
+    private static let chineseProcessField = #"(?:维修|检修|维护)的?(?:经过|过程|进展)"#
+    private static let chineseFieldPhrase = #"(?:[一二两三四五六七八九几](?:条|个|项)?)?(?:(?:简(?:单|要|短)|概括性|清楚|相关|主要|关键|具体|预计|已知|受影响)(?:的)?)?(?:"# +
+        chineseProcessField + #"|(?:后续|故障|事故|停运|出错|事件)?(?:"# + chineseContentField +
+        #"))(?:的?(?:安排|情况|现状|摘要|进度|内容|事项|细节|信息|要点|顺序|节点|步骤|计划|方案|时点|建议|措施|范围|说明|清单|问题|原因|责任人|读者|使用者))?"#
     private static let chineseContentQuestion =
         #"(?:(?:具体|首先|预计)?(?:发生了?|改变了?|变更了?|出了?|出现了?|要做|该做|需要做)?什么|(?:具体|预计)?(?:如何|怎么|怎样|何时)(?:恢复|处理|操作|使用|执行|推进|解决|调整|完成|变更|开始|结束|继续)|(?:谁|哪些人|哪类人)(?:受影响|负责|需要行动)|(?:读者|用户|收件人)(?:接下来|下一步)?(?:需要|应该|要|该)做什么)"#
     private static let chineseContentOperand = pattern(
@@ -239,6 +243,10 @@ enum LocalMemoryExtraction {
     private static let englishFactSubject = pattern(#"\A(?:he|she|they|we|you|i|someone|somebody|everyone|anyone|one|none)\z"#)
     private static let englishSubordination = pattern(
         #"\b(?:what|when(?:ever)?|which|who|why|how|where|if|rather)\b(?:\s+\p{L}+(?:['’]\p{L}+)?)?\s*\z"#)
+    // A restrictive clause can describe the readability of the text element
+    // governed by a writing verb. Recognize only the complete modifier.
+    private static let englishReadabilityRelative = pattern(
+        #"\b(?:prefer|like|favou?r|use|keep|write|include)\s+(?:[a-z]+\s+){0,3}(?:headings?|subheadings?|captions?|titles?|paragraphs?|sentences?)\s+((?:that\s+)?readers\s+can\s+(?:(?:easily|quickly)\s+)?(?:read|scan|skim|follow|understand)(?:\s+(?:easily|quickly|at a glance))?)\z"#)
 
     private static func englishClauseIsWriting(_ clause: String) -> Bool {
         let text = LocalMemorySignals.replacing(englishClauseLead, in: clause, with: "")
@@ -259,6 +267,8 @@ enum LocalMemoryExtraction {
             tokens.append((word, span, tag, lemma))
             return true
         }
+        let relative = LocalMemorySignals.matches(englishReadabilityRelative, in: text).first
+            .flatMap { Range($0.range(at: 1), in: text) }
 
         for index in tokens.indices where has(englishPossessive, in: tokens[index].word) {
             let tail = text[tokens[index].range.lowerBound...]
@@ -286,12 +296,15 @@ enum LocalMemoryExtraction {
                 // A bare noun followed by a predicate can start another clause.
                 // Generic author frames and embedded content have a governor.
                 if has(englishAuthorFrame, in: text) && verb.lemma == "be" && index < 7 { continue }
-                guard has(englishTextHead, in: verb.word) || has(englishSubordination, in: String(prefix)) else { return false }
+                let modifiesText = relative.map { $0.contains(subject.range.lowerBound) && $0.contains(verb.range.lowerBound) } ?? false
+                guard modifiesText || has(englishTextHead, in: verb.word) ||
+                        has(englishSubordination, in: String(prefix)) else { return false }
             }
         }
         for index in tokens.indices.dropFirst() where has(englishDefiniteSubject, in: tokens[index].word) {
             // A second definite noun phrase after a complete text noun needs
             // a connective. Taggers can label its predicate as a noun.
+            if tokens[index].word == "that", tokens[index].range.lowerBound == relative?.lowerBound { continue }
             guard !has(englishTextHead, in: tokens[index - 1].word) else { return false }
         }
 
