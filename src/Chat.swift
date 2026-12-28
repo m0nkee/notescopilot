@@ -1223,7 +1223,7 @@ final class ChatEngine: ObservableObject {
                     intent: memoryIntent, source: context, configuration: configuration,
                     hasPreviousDraft: !continuationPrefix.isEmpty || sentHistory.contains { $0.role == "assistant" },
                     configuredWritingTask: isNotesCommand || recallIntent != nil) : []
-                let snippets = try await memory?.prepare(for: configuration, while: current) ?? matches.map(\.record.text)
+                let snippets = try await memory?.prepare(for: configuration, while: current) ?? matches.map(\.text)
                 guard self.currentRequestID == requestID, !Task.isCancelled else { return }
                 let approval = automation.approval(for: configuration)
                 if !matches.isEmpty && (!current() || approval == nil) { throw CopilotMemoryError.changed }

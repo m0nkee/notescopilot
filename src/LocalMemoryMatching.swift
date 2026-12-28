@@ -87,9 +87,13 @@ enum LocalMemoryMatching {
 
         init(_ records: [LocalMemoryRecord], indexRelations: Bool = false) {
             entries = records.map { record in
-                let profile = Profile(record.matchingText)
+                let body = indexRelations ? LocalMemoryMatching.automaticBody(of: record) : record.matchingText
+                var profile = Profile(body)
+                if indexRelations, let project = record.context?.project {
+                    profile.signals.includeProject(Self.projectKey(project))
+                }
                 return (record, LocalMemoryRecord.searchText(record.matchingText), profile,
-                        indexRelations ? LocalMemoryRelations(LocalMemoryMatching.foldedText(record.text), checkingTransfers: true) : nil,
+                        indexRelations ? LocalMemoryRelations(LocalMemoryMatching.foldedText(body), checkingTransfers: true) : nil,
                         indexRelations ? LocalMemorySignals.ExplicitFacts(profile.folded) : nil)
             }
             let labels = Set(entries.flatMap { $0.profile.signals.projects })
@@ -339,8 +343,34 @@ enum LocalMemoryMatching {
     static func withoutProjectMentions(_ input: String) -> String {
         guard input.contains("项目") || input.range(of: "project", options: .caseInsensitive) != nil else { return input }
         let content = LocalMemorySignals.withoutProjectMentions(input, isGenericWord: genericWords.contains)
-        return content == input ? input : content.trimmingCharacters(in: CharacterSet.whitespaces.union(
-            CharacterSet(charactersIn: ",，:：·")))
+        guard content != input else { return input }
+        return content.replacingOccurrences(of: #"^\s*(?:for|in|with)\s+(?:the\s+)?(?=[,，:：.·]|$)"#,
+                                            with: "", options: [.regularExpression, .caseInsensitive])
+            .trimmingCharacters(in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: ",，:：·")))
+    }
+
+    /// Remove only recognized scope syntax around an already validated learned
+    /// label. A handwritten snippet remains exactly as entered.
+    static func automaticBody(of record: LocalMemoryRecord) -> String {
+        guard record.wasLearned, let context = record.context else { return record.text }
+        var body = record.text
+        if context.validThrough != nil {
+            body = body.replacingOccurrences(
+                of: #"[,，：:\s]+(?:有效期至|有效至|截至|valid through|valid until|until)\s*\d{4}-\d{2}-\d{2}([。.])?$"#,
+                with: "$1", options: [.regularExpression, .caseInsensitive])
+        }
+        if let project = context.project {
+            let name = NSRegularExpression.escapedPattern(for: project)
+            let han = #"(?:(?:给|为|在|针对|对于)\s*)?"# + name + #"\s*项目"#
+            let english = #"\b(?:for|in|with)\s+(?:the\s+)?(?:project\s+"# + name + "|" + name + #"\s+project)\b"#
+            let suffix = #"[,，：:\s]+(?:(?:仅限|只限|仅用于|适用于)\s*"# + han +
+                #"|(?:(?:only|solely)\s+"# + english + "|" + english + #"\s+(?:only|exclusively)))([。.])?$"#
+            body = body.replacingOccurrences(of: suffix, with: "$1", options: [.regularExpression, .caseInsensitive])
+            body = body.replacingOccurrences(of: han + "|" + english,
+                                             with: "", options: [.regularExpression, .caseInsensitive])
+            body = body.replacingOccurrences(of: #"\s+([,，。])"#, with: "$1", options: .regularExpression)
+        }
+        return body.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ",，:：")))
     }
 
     private struct Profile {

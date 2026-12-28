@@ -38,6 +38,10 @@ final class SharedMemoryFixture {
         let fixture = SharedMemoryFixture(work: work, output: URL(fileURLWithPath: args[2]),
                                           port: UInt16(args[3])!, store: store)
         do {
+            if args.last == "--recall-wording" {
+                try await fixture.recallWording()
+                return
+            }
             let model = args.count == 6 ? Int(args[4]).flatMap { LocalMemoryOllama(port: $0, model: args[5]) } : nil
             try await fixture.run(other: LocalMemoryStore(directory: work.appendingPathComponent("SyntheticMemory"),
                                                          key: { _ in key }), model: model)
@@ -157,6 +161,98 @@ final class SharedMemoryFixture {
         try await transferPolicies()
         try replayPolicy()
         print("PASS shared memory wire, revisions, history, cancellation, Services, Notes commands, templates and browser field handoffs")
+    }
+
+    private func recallWording() async throws {
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.prohibited)
+        ProfileStore.defaults = defaults
+        Config.defaults = defaults
+        ChatSessionStore.defaults = defaults
+        try profile()
+        let automation = LocalMemoryAutomation.shared
+        LocalMemoryAutomation.testStore = store
+        automation.setReference(true)
+        automation.authorize(try AIRequestConfiguration.current())
+        defer {
+            automation.setReference(false)
+            LocalMemoryAutomation.testStore = nil
+        }
+        let languages = await automation.recall.supportedLanguages()
+        try await recallWordingCases()
+        print("PASS native recall wording with available Apple sentence vectors \(languages)")
+        await automation.recall.useKeywordsForTesting()
+        try await recallWordingCases()
+        print("PASS native recall wording with keywords only")
+    }
+
+    private func recallWordingCases() async throws {
+        func validate(_ text: String, scope: LocalMemoryScope, project: String = "", learned: Bool = false,
+                      outgoing: String? = nil, yes: [String], no: [String]) async throws {
+            let before = try await store.snapshot()
+            let empty = try await store.commit(.clear, expected: before.revision)
+            if learned {
+                try Self.check(LocalMemoryExtraction.statement(text) == text, "Invalid learned fixture: \(text)")
+            }
+            let mutation: LocalMemoryChange = learned ? .learn(text, scope: scope) :
+                .add(text, scope: scope, context: LocalMemoryContext(project: project, validThrough: nil))
+            let saved = try await store.commit(mutation, expected: empty.revision)
+            let reopened = try await store.snapshot()
+            try Self.check(saved.items == reopened.items && reopened.items.first?.text == text, "Saved body changed")
+            await LocalMemoryAutomation.shared.recall.clear()
+            for (prompt, expected) in yes.map({ ($0, [outgoing ?? text]) }) + no.map({ ($0, [String]()) }) {
+                let engine = ChatEngine(storesConversation: false)
+                let index = requests().count
+                engine.run(prompt: prompt)
+                try await eventually("wording request") { !engine.busy && requests().count == index + 1 }
+                let wire = requests()[index]
+                try Self.check(wire.last?["content"] as? String == prompt, "The task body was rewritten")
+                try Self.check(wireMemory(wire) == expected, "Unexpected wording recall for \(text) / \(prompt) / \(wireMemory(wire))")
+            }
+        }
+
+        try await validate("社区公告优先用短句。", scope: .global,
+                           yes: ["起草一份街区公告。", "起草一份街区提醒。", "出一份街区公告。"],
+                           no: ["请问街区公告什么时候张贴？", "榆滩项目。生成摘要。", "榆滩项目。出一份公告。"])
+        try await validate("In public notices, keep headings short.", scope: .global,
+                           yes: ["Draft a neighborhood notice.", "Draft a neighborhood heads-up.", "Put together a neighborhood notice."],
+                           no: ["Draft a thank-you letter.", "When is the neighborhood notice posted?", "For Aldercove project, draft a notice.",
+                                "Project: Aldercove. Put together a notice."])
+        try await validate("I prefer short headings in progress reports.", scope: .global, learned: true,
+                           yes: ["Put together a status briefing on the warehouse work.", "Draft a weekly progress update on staffing."],
+                           no: ["Draft a shipping notice for customers."])
+        for rule in ["以后都先写结论，仅限河岬项目。", "以后为河岬项目都先写结论。"] {
+            try await validate(rule, scope: .situational, learned: true, outgoing: "以后都先写结论。",
+                               yes: ["为河岬项目起草一份简报，第一段写结论。", "替河岬项目出一份简报，开头给出结论。"],
+                               no: ["为河岬项目写会议座位安排。", "为石叶项目起草一份简报，第一段写结论。", "为河岬项目起草一份简报，结尾写结论。"])
+        }
+        for (rule, body) in [
+            ("For the Bracken project, I usually lead with the conclusion in reports.", "I usually lead with the conclusion in reports."),
+            ("I usually lead with the conclusion in reports only for the Bracken project.", "I usually lead with the conclusion in reports.")
+        ] {
+            try await validate(rule, scope: .situational, learned: true, outgoing: body,
+                               yes: ["For Bracken project, put together a warehouse progress report and start with the main takeaway."],
+                               no: ["For Alder project, put together a warehouse progress report and start with the main takeaway."])
+        }
+        try await validate("志愿者签到提醒用短句写清入口位置。", scope: .situational, project: "榆滩",
+                           yes: ["为榆滩项目起草志愿者签到提醒。", "为榆滩项目出一份志工报到通知，标明进场地点。"],
+                           no: ["为榆滩项目起草舞台灯光点检说明。", "起草志工报到通知。", "给石叶项目写志工报到通知。"])
+        for rule in ["当交付延误时，请在风险通报中先写影响范围。", "如果出现交付延误，起草风险通报时先写影响范围。"] {
+            try await validate(rule, scope: .situational, project: "榆滩",
+                               yes: ["为榆滩项目起草风险通报。交付已经延误。", "给榆滩项目起草交运预警。材料：发货已经延迟。"],
+                               no: ["为榆滩项目起草风险通报。", "为榆滩项目起草交运预警，交付可能延误。",
+                                    "给榆滩项目写风险通报。材料：交付没有延误。", "给榆滩项目写风险通报。材料：交付已确认不延误。",
+                                    "给榆滩项目写风险通报。材料：请关注交付延误。"])
+        }
+        try await validate("如果冷藏配件交付延误，起草风险通报时先写影响范围。", scope: .situational, project: "榆滩",
+                           yes: ["给榆滩项目起草风险通报。材料：冷藏配件交付延误。"],
+                           no: ["给榆滩项目起草风险通报。材料：整机交付已经延误。"])
+        try await validate("If delivery is delayed, lead the shipping alert with the effect on customers.", scope: .situational, project: "Ashbank",
+                           yes: ["For Ashbank project, draft a shipping alert. Delivery is delayed."],
+                           no: ["For Ashbank project, draft a shipping alert.", "For Ashbank project, draft a shipping alert. Delivery might be delayed.",
+                                "For Ashbank project, draft a shipping alert. Is delivery delayed?"])
+        try await validate("Review the freight and delivery schedule.", scope: .situational, project: "Harbor Slate",
+                           yes: ["For Harbor Slate project, draft a brief on the freight and delivery schedule."], no: [])
     }
 
     private func transferPolicies() async throws {
@@ -358,7 +454,8 @@ final class SharedMemoryFixture {
             let index = requests().count
             reopened.run(prompt: verification)
             try await eventually("learned preference used after reopening") { !reopened.busy && requests().count == index + 1 }
-            try Self.check(wireMemory(requests()[index]) == [preference], "The reopened session did not reference its learned rule")
+            try Self.check(wireMemory(requests()[index]) == [LocalMemoryMatching.automaticBody(of: saved.items[0])],
+                           "The reopened session did not reference its learned rule")
         }
         automation.setLearning(nil)
         let snapshot = try await store.snapshot()

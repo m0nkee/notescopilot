@@ -105,7 +105,7 @@ struct LocalDraftPlan: Sendable {
     let body: Data
 
     init(selection: String, skill: LocalDraftSkill?, instruction: String,
-         records: [LocalMemoryRecord], target: LocalDraftTarget) throws {
+         records: [LocalMemoryRecord], target: LocalDraftTarget, automaticMemory: Bool = false) throws {
         guard !selection.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw LocalDraftError.noSelection }
         guard selection.utf8.count <= 4096 else { throw LocalDraftError.selectionLimit }
         let instruction = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -118,8 +118,9 @@ struct LocalDraftPlan: Sendable {
         }
         self.records = records
         self.target = target
+        let memory = records.map { automaticMemory ? LocalMemoryMatching.automaticBody(of: $0) : $0.text }
         materials = Materials(skill: skill?.instruction, selection: selection, instruction: instruction.isEmpty ? nil : instruction,
-                              memory: records.isEmpty ? nil : records.map(\.text))
+                              memory: memory.isEmpty ? nil : memory)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         let content = String(decoding: try encoder.encode(materials), as: UTF8.self)

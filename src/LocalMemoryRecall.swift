@@ -1,6 +1,37 @@
 import Foundation
 import NaturalLanguage
 
+enum LocalMemoryWriting {
+    private static let artifact = #"周报|月报|日报|报告|汇报|简报|邮件|回信|公告|预警|通知|提醒|纪要|文案|提纲|briefing|brief|report|notice|announcement|heads[ -]up|bulletin|email|letter|memo|note|update|outline|minutes"#
+    private static let drafting = try! NSRegularExpression(pattern:
+        #"(?:起草|草拟|拟写|撰写|编写|写明|写一(?:封|份|篇|则))|(?:写|拟|出|做|整理|生成).{0,12}(?:"# + artifact +
+        #")|\b(?:draft|compose|write|outline)\s+\S|\b(?:prepare|put together|draw up|produce)\s+.{0,40}\b(?:"# + artifact + #")\b"#,
+        options: .caseInsensitive)
+    private static let bareArtifact = try! NSRegularExpression(pattern:
+        #"^(?:(?:请)?(?:起草|草拟|拟写|撰写|写|拟|出|做|生成)(?:一?[份篇封则个])?\s*(?:"# + artifact +
+        #")|(?:please\s+)?(?:draft|compose|write|prepare|put together|draw up|produce)\s+(?:(?:a|an|the)\s+)?(?:"# + artifact +
+        #"))[.。!！]?$"#, options: .caseInsensitive)
+    private static let writingGenres = [
+        #"邮件|电邮|回信|\b(?:e-?mails?|mails?|letters?)\b"#,
+        #"周报|月报|日报|报告|汇报|更新简报|进度简报|\b(?:weekly|monthly|daily|progress|status)\s+(?:reports?|updates?|briefs?|briefings?)\b|\breports?\b"#,
+        #"公告|通告|通知|通报|预警|提醒(?=稿|(?:使用|用).{0,6}(?:短句|列表|分点|语气|版式)|[。.!！？，,；;\n]|$)|\b(?:announcements?|notices?|bulletins?|notifications?|alerts?|heads[ -]up)\b"#,
+        #"会议纪要|会议记录|会议议程|\b(?:meeting minutes|meeting agendas?)\b"#,
+        #"备忘录|\bmemos?\b"#
+    ].map { try! NSRegularExpression(pattern: $0, options: .caseInsensitive) }
+
+    static func isDrafting(_ task: String) -> Bool {
+        !LocalMemorySignals.matches(drafting, in: task).isEmpty
+    }
+
+    static func isBareArtifact(_ task: String) -> Bool {
+        !LocalMemorySignals.matches(bareArtifact, in: task).isEmpty
+    }
+
+    static func genres(_ text: String) -> Set<Int> {
+        Set(writingGenres.indices.filter { !LocalMemorySignals.matches(writingGenres[$0], in: text).isEmpty })
+    }
+}
+
 actor LocalMemoryRecall {
     enum GlobalUse: Equatable, Sendable {
         case unrestricted, writing, skip
@@ -22,6 +53,7 @@ actor LocalMemoryRecall {
     struct Match: Sendable {
         let record: LocalMemoryRecord
         let reason: Reason
+        var text: String { LocalMemoryMatching.automaticBody(of: record) }
     }
 
     private struct Vector {
@@ -65,16 +97,70 @@ actor LocalMemoryRecall {
         #"\b(?:plan(?:ning)?|schedul(?:e|ing))\b|规划|排定|排期|制定计划"#,
         #"\b(?:notifying|notify|send(?:ing)? (?:a |the )?(?:notice|alert))\b|发出通知|发通知|告知|通报|预警"#
     ].map { try! NSRegularExpression(pattern: $0, options: .caseInsensitive) }
-    private static let writingGenres = [
-        #"邮件|电邮|回信|\b(?:emails?|mails?|letters?)\b"#,
-        #"周报|月报|日报|报告|汇报|更新简报|进度简报|\b(?:weekly|monthly|daily|progress|status)\s+(?:reports?|updates?|briefs?|briefings?)\b|\breports?\b"#,
-        #"公告|通告|通知|通报|预警|\b(?:announcements?|notices?|bulletins?|notifications?|alerts?)\b"#,
-        #"会议纪要|会议记录|会议议程|\b(?:meeting minutes|meeting agendas?)\b"#
+    private static let writingSubjects = [
+        #"志愿者|志工|\bvolunteers?\b"#,
+        #"签到|报到|登记到场|\b(?:check[ -]?in|sign[ -]?in|attendance)\b"#,
+        #"入口|进场地点|入场地点|\b(?:entrance|entry point|access point)\b"#,
+        #"维护|检修|\b(?:maintenance|servicing)\b"#,
+        #"中断|停机|故障|\b(?:downtime|outage|interruption)\b"#,
+        #"恢复|复原|\b(?:recovery|restoration|return to service)\b"#
     ].map { try! NSRegularExpression(pattern: $0, options: .caseInsensitive) }
 
-    private static func genres(_ text: String) -> Set<Int> {
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        return Set(writingGenres.indices.filter { writingGenres[$0].firstMatch(in: text, range: range) != nil })
+    private static let opening = try! NSRegularExpression(pattern:
+        #"先(?:写|说|列|交代|给出)|开头|开篇|首(?:句|段)|第[一1](?:句|段)|段首|\b(?:lead|start|open|begin)\s+with\b|\b(?:opening|first) (?:sentence|paragraph)\b|\bup[ -]?front\b"#,
+        options: .caseInsensitive)
+    private static let closing = try! NSRegularExpression(pattern:
+        #"最后(?:写|说|列|交代|给出)|放到最后|结尾|收尾|末(?:句|段)|\b(?:close|end|finish) with\b|\b(?:last|final|closing) (?:sentence|paragraph)\b|\bat the end\b"#,
+        options: .caseInsensitive)
+    private static let openingSubjects = [
+        #"结论|\b(?:conclusions?|takeaways?)\b"#,
+        #"下一步|后续行动|\b(?:next steps?|follow[ -]?up actions?)\b"#,
+        #"风险|隐患|\b(?:risks?|hazards?)\b"#
+    ].map { try! NSRegularExpression(pattern: $0, options: .caseInsensitive) }
+    private static let clauses = CharacterSet(charactersIn: "，。！？；,.;!?\n")
+    private static let possibleFact = try! NSRegularExpression(pattern: #"^\s*(?:如果|假如|假设|若|if\b)"#, options: .caseInsensitive)
+    private static let delay = try! NSRegularExpression(pattern: #"延误|延期|延迟|晚点|\b(?:delay(?:ed|s)?|running late|behind schedule)\b"#, options: .caseInsensitive)
+    private static let deliveryDelay = try! NSRegularExpression(pattern:
+        #"^(?:(?:交付|交运|交货|发运|发货|配送|到货)(?:有|已|已经|发生)?(?:延误|延期|延迟|晚点)(?:了)?|(?:the )?(?:delivery|shipment|shipping)(?:\s+(?:is|was|has|been|already))*\s+(?:delay(?:ed)?|running late|behind schedule))$"#)
+    private static let uncertain = try! NSRegularExpression(pattern:
+        #"如果|若|假设|可能|预计|是否|疑似|未|不|无|没有|问|吗|担心|担忧|关注|风险|隐患|^\s*(?:is|are|was|were|can|do|has|have)\b|\b(?:if|may|might|could|whether|not|no|without|possible|potential|expected|risks?)\b"#,
+        options: .caseInsensitive)
+    private static let confirmedFact = try! NSRegularExpression(pattern:
+        #"已经|已|确已|已然|实际|发生|出现|\b(?:has|have|is|are|was|were|already|confirmed)\b"#)
+    private static let writingPremise = try! NSRegularExpression(pattern:
+        #"写|起草|草拟|撰写|\b(?:draft(?:ing)?|writ(?:e|ing)|compos(?:e|ing)|prepar(?:e|ing))\b"#,
+        options: .caseInsensitive)
+
+    private struct WritingEvidence {
+        let genres: Set<Int>
+        let subjects: Set<Int>
+        let opening: Set<Int>
+        let closing: Set<Int>
+
+        init(_ text: String) {
+            genres = LocalMemoryWriting.genres(text)
+            subjects = Set(writingSubjects.indices.filter { !LocalMemorySignals.matches(writingSubjects[$0], in: text).isEmpty })
+            func at(_ position: NSRegularExpression, excluding other: NSRegularExpression) -> Set<Int> {
+                Set(text.components(separatedBy: clauses).flatMap { clause -> [Int] in
+                    guard !LocalMemorySignals.matches(position, in: clause).isEmpty,
+                          LocalMemorySignals.matches(other, in: clause).isEmpty else { return [] }
+                    return openingSubjects.indices.filter { !LocalMemorySignals.matches(openingSubjects[$0], in: clause).isEmpty }
+                })
+            }
+            opening = at(LocalMemoryRecall.opening, excluding: LocalMemoryRecall.closing)
+            closing = at(LocalMemoryRecall.closing, excluding: LocalMemoryRecall.opening)
+        }
+
+        func aligns(with other: Self, sameLanguage: Bool) -> Bool {
+            let genre = !genres.isDisjoint(with: other.genres)
+            let compatible = genre || other.genres.isEmpty
+            return (sameLanguage && genre && subjects.intersection(other.subjects).count >= 2) ||
+                (sameLanguage && compatible && !opening.isDisjoint(with: other.opening))
+        }
+
+        func contradicts(_ other: Self) -> Bool {
+            !opening.isDisjoint(with: other.closing) || !closing.isDisjoint(with: other.opening)
+        }
     }
 
     private struct Topic {
@@ -106,13 +192,40 @@ actor LocalMemoryRecall {
         let content: String
         let topic: Topic
         let condition: Topic?
+        let conditionWriting: WritingEvidence?
+        let fact: String?
+        let writing: WritingEvidence
 
-        init(_ text: String) {
-            let body = LocalMemoryMatching.withoutProjectMentions(text)
+        init(_ record: LocalMemoryRecord) {
+            let body = LocalMemoryMatching.withoutProjectMentions(LocalMemoryMatching.automaticBody(of: record))
             language = LocalMemoryRecall.language(body)
             content = body
             topic = Topic(body)
-            condition = LocalMemorySignals.leadingCondition(in: body).map { Topic($0.premise) }
+            let premise = LocalMemorySignals.leadingCondition(in: body)?.premise
+            let isFact = !LocalMemorySignals.matches(possibleFact, in: body).isEmpty ||
+                premise.map { !LocalMemorySignals.matches(delay, in: $0).isEmpty && Topic($0).actions.isEmpty } == true
+            fact = isFact ? (premise ?? "") : nil
+            condition = isFact ? nil : premise.map(Topic.init)
+            conditionWriting = !isFact ? premise.flatMap {
+                LocalMemorySignals.matches(writingPremise, in: $0).isEmpty ? nil : WritingEvidence($0)
+            } : nil
+            writing = WritingEvidence(body)
+        }
+    }
+
+    private static func establishes(_ fact: String, in text: String) -> Bool {
+        let fact = fact.lowercased().replacingOccurrences(of: #"^(?:出现|发生|there (?:is|are)\s+(?:a\s+)?)|(?:的时候|时)$"#,
+                                                         with: "", options: .regularExpression)
+        guard !fact.isEmpty, LocalMemorySignals.matches(uncertain, in: fact).isEmpty else { return false }
+        return text.lowercased().components(separatedBy: clauses).contains { clause in
+            let observed = clause.replacingOccurrences(of: #"^\s*(?:(?:材料|正文|原文|(?:source\s+)?text|material)\s*[:：]\s*)?"#,
+                                                   with: "", options: .regularExpression)
+            guard LocalMemorySignals.matches(uncertain, in: observed).isEmpty else { return false }
+            let confirmed = !LocalMemorySignals.matches(confirmedFact, in: observed).isEmpty
+            if observed == fact || (observed.contains(fact) && confirmed) { return true }
+            return !LocalMemorySignals.matches(deliveryDelay, in: fact).isEmpty &&
+                !LocalMemorySignals.matches(shipping, in: observed).isEmpty &&
+                !LocalMemorySignals.matches(delay, in: observed).isEmpty && confirmed
         }
     }
 
@@ -137,6 +250,13 @@ actor LocalMemoryRecall {
     }
 
     func supportedLanguages() -> [String] { models.keys.map(\.rawValue).sorted() }
+
+    #if NC_APP_TEST
+    func useKeywordsForTesting() {
+        models.removeAll()
+        clear()
+    }
+    #endif
 
     func clear() {
         vectors.removeAll()
@@ -184,7 +304,7 @@ actor LocalMemoryRecall {
             indexedDay = today
             library = LocalMemoryMatching.Library(records, indexRelations: true)
             descriptors = Dictionary(uniqueKeysWithValues: records.filter { $0.scope == .situational }.map { record in
-                (record.id, Descriptor(record.text))
+                (record.id, Descriptor(record))
             })
         }
         if let lastQuery, lastQuery.intent == intent, lastQuery.source == source, lastQuery.globals == globals { return lastQuery.matches }
@@ -195,6 +315,9 @@ actor LocalMemoryRecall {
         let content = evidence.queries.map(LocalMemoryMatching.withoutProjectMentions)
         let topics = content.map(Topic.init)
         let languages = content.map(Self.language)
+        let task = LocalMemoryMatching.separateInlineMaterial(in: intent).task
+        let taskBody = LocalMemoryMatching.withoutProjectMentions(task)
+        let taskWriting = WritingEvidence(taskBody)
         var candidates: [(match: Match, score: Double)] = []
         let scenes = evidence.candidates.filter { $0.record.scope == .situational }.sorted {
             ($0.keywordQueries.isEmpty ? 0 : 1, $0.sharedSubjects.count, $0.record.updatedAt) >
@@ -206,7 +329,8 @@ actor LocalMemoryRecall {
         for candidateEvidence in scenes {
             guard !Task.isCancelled else { return [] }
             let record = candidateEvidence.record
-            guard let descriptor = descriptors[record.id] else { continue }
+            guard let descriptor = descriptors[record.id], !taskWriting.contradicts(descriptor.writing) else { continue }
+            if let fact = descriptor.fact, !content.contains(where: { Self.establishes(fact, in: $0) }) { continue }
             let applicable = topics.indices.filter { index in
                 guard let condition = descriptor.condition else { return true }
                 // An explicit task topic takes precedence over a selected passage.
@@ -223,6 +347,15 @@ actor LocalMemoryRecall {
             }
             let bilingual = anchoredTopics.contains { languages[$0] != descriptor.language }
             let corroborated = anchoredTopics.contains { languages[$0] == descriptor.language }
+            let sameLanguage = languages[0] == descriptor.language
+            let conditionSatisfied = applicable.contains(0) ||
+                descriptor.conditionWriting.map { taskWriting.aligns(with: $0, sameLanguage: sameLanguage) } == true
+            let groundedFact = descriptor.fact != nil && sameLanguage &&
+                !taskWriting.genres.isDisjoint(with: descriptor.writing.genres) &&
+                topics[0].concepts.intersection(descriptor.topic.concepts).count >= 2
+            let wording = globals != .skip && LocalMemoryWriting.isDrafting(taskBody) && conditionSatisfied &&
+                candidateEvidence.sharedSubjects.contains(0) &&
+                (groundedFact || taskWriting.aligns(with: descriptor.writing, sameLanguage: sameLanguage))
             let keyword = bilingual || applicable.contains { index in
                 candidateEvidence.keywordQueries.contains(index) &&
                     (!(topics[index].hasPresentation || descriptor.topic.hasPresentation) || topical.contains(index))
@@ -244,18 +377,20 @@ actor LocalMemoryRecall {
             // Apple's Chinese sentence scores cluster near one, even for some
             // unrelated questions about the same subject.
             let threshold = chinese ? (corroborated ? 0.93 : 0.975) : (corroborated ? 0.69 : 0.78)
-            guard keyword || similarity >= threshold else { continue }
-            let reason: Reason = keyword ? (similarity >= (chinese ? 0.93 : 0.62) ? .mixed : .keywords) : .semantic
-            candidates.append((Match(record: record, reason: reason), (keyword ? 1 : 0) + similarity))
+            guard keyword || wording || similarity >= threshold else { continue }
+            let reason: Reason
+            if keyword { reason = similarity >= (chinese ? 0.93 : 0.62) ? .mixed : .keywords }
+            else { reason = similarity >= threshold ? .semantic : .keywords }
+            candidates.append((Match(record: record, reason: reason), (keyword || wording ? 1 : 0) + similarity))
         }
         candidates.sort { ($0.score, $0.match.record.updatedAt) > ($1.score, $1.match.record.updatedAt) }
         // Keep one slot for a relevant situation, and prefer a single global
         // preference when several may contradict one another.
-        let taskGenres = Self.genres(LocalMemoryMatching.separateInlineMaterial(in: intent).task)
-        let genres = taskGenres.isEmpty ? Self.genres(source) : taskGenres
+        let genres = taskWriting.genres.isEmpty ? LocalMemoryWriting.genres(source) : taskWriting.genres
         let global = evidence.candidates.first {
             guard $0.record.scope == .global, globals != .skip else { return false }
-            let preference = Self.genres($0.record.text)
+            guard !taskWriting.contradicts(WritingEvidence($0.record.text)) else { return false }
+            let preference = LocalMemoryWriting.genres($0.record.text)
             return globals == .unrestricted || preference.isEmpty || !preference.isDisjoint(with: genres)
         }?.record
         var selected = global.map { [Match(record: $0, reason: .global)] } ?? []

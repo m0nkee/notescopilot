@@ -14,7 +14,7 @@ import threading
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def run(output, fixture, shared_memory=False, ollama=None):
+def run(output, fixture, shared_memory=False, ollama=None, recall_wording=False):
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="local-draft-") as temporary:
         work = Path(temporary)
@@ -200,6 +200,7 @@ def run(output, fixture, shared_memory=False, ollama=None):
                 runtime_limit = 175 if ollama else 95 if shared_memory else 50
                 subprocess.run(["/usr/bin/sandbox-exec", "-f", str(sandbox), str(binary),
                                 str(work), str(output), str(primary.server_port), *acceptance,
+                                *(["--recall-wording"] if recall_wording else []),
                                 *([str(ollama[0]), ollama[1]] if ollama else [])],
                                env=env, check=True, timeout=runtime_limit)
             finally:
@@ -215,6 +216,7 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("fixture", type=Path, nargs="?")
     parser.add_argument("--shared-memory", action="store_true")
+    parser.add_argument("--recall-wording", action="store_true", help="run the separate native recall wording cases")
     parser.add_argument("--ollama", nargs=2, metavar=("PORT", "MODEL"))
     args = parser.parse_args()
     ollama = None
@@ -222,4 +224,5 @@ if __name__ == "__main__":
         if not args.shared_memory or not args.ollama[0].isdigit() or not 1 <= int(args.ollama[0]) <= 65535:
             parser.error("--ollama requires --shared-memory and a valid loopback port")
         ollama = (int(args.ollama[0]), args.ollama[1])
-    run(args.output.resolve(), args.fixture.resolve() if args.fixture else None, args.shared_memory, ollama)
+    run(args.output.resolve(), args.fixture.resolve() if args.fixture else None,
+        args.shared_memory or args.recall_wording, ollama, args.recall_wording)

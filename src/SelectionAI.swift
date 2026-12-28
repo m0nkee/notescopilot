@@ -539,7 +539,7 @@ final class SelectionAIRequest {
                     configuredWritingTask: prompt.recallIntent != nil) : []
                 let snippets = try await memory?.prepare(for: configuration) {
                     self.requestID == id && isCurrent()
-                } ?? matches.map(\.record.text)
+                } ?? matches.map(\.text)
                 guard self.requestID == id, !Task.isCancelled else { return }
                 guard isCurrent() else { throw CopilotMemoryError.changed }
                 let approval = configuration.flatMap(automation.approval)

@@ -472,7 +472,7 @@ enum TemplateRunner {
                                 if !matches.isEmpty && !automation.isAuthorized(destination) { throw CopilotMemoryError.changed }
                                 automation.recordUsage(matches)
                                 return try await AIService.complete(instruction: instruction, context: context,
-                                                                    configuration: destination, memory: matches.map(\.record.text))
+                                                                    configuration: destination, memory: matches.map(\.text))
                             }
                         } else {
                             complete = standardCompletion

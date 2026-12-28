@@ -177,7 +177,11 @@ final class LocalMemoryAutomation: ObservableObject {
             LocalMemoryMatching.withoutProjectMentions(source).filter(\.isLetter).count >= 4 ||
             inline.material.filter(\.isLetter).count >= 4
         let transform = #"摘要|总结|概括|润色|翻译|改写|校对|润饰|续写|精简|扩写|缩短|压缩|简化|\b(?:summarize|summarise|summary|polish|translate|rewrite|proofread|continue writing|shorten|condense|rephrase|edit|revise)\b"#
-        let draft = #"(?:起草|草拟|拟写|撰写|编写|写明|写一(?:封|份|篇|则)|写.{0,12}(?:周报|月报|简报|公告|预警|通知|邮件|报告|纪要|回信|文案|提纲))|(?:整理|做成|生成|写成).{0,10}(?:周报|月报|简报|公告|通知|邮件|报告|纪要|提纲)|\b(?:draft|compose|write|outline)\s+\S|\bprepare\s+.{0,30}\b(?:email|report|notice|announcement|memo|note|brief|update|outline)\b"#
+        let unscoped = LocalMemoryMatching.withoutProjectMentions(task)
+        let scoped = unscoped.trimmingCharacters(in: CharacterSet(charactersIn: "，,。.;；：:·").union(.whitespaces))
+        if !material, unscoped != task, LocalMemoryWriting.isBareArtifact(scoped) {
+            return (applies: false, missingMaterial: true)
+        }
         let edits = task.range(of: transform, options: options) != nil
         if edits && !material {
             let artifact = #"(?:起草|拟写|草拟|撰写|编写|写).{0,12}(?:邮件|报告|简报|周报|通知|公告|预警|纪要|文案)|\b(?:draft|compose|write|prepare)\s+.{0,30}\b(?:email|report|notice|announcement|memo|note|brief|update)\b"#
@@ -186,7 +190,7 @@ final class LocalMemoryAutomation: ObservableObject {
         }
         let lookup = #"^\s*(?:请问|什么是|\b(?:what is|where is|how many|when is|who is)\b)|(?:在哪里|几横|几画|如何拼写)[?？。.]?$"#
         let applies = task.range(of: lookup, options: options) == nil &&
-            (task.range(of: draft, options: options) != nil || (material && (configured || edits)))
+            (LocalMemoryWriting.isDrafting(task) || (material && (configured || edits)))
         return (applies: applies, missingMaterial: false)
     }
 

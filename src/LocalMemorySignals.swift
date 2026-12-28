@@ -14,7 +14,7 @@ struct LocalMemorySignals {
     private let orderedEnvironments: [String]
 
     private static let projectPattern = try! NSRegularExpression(pattern:
-        #"(?:项目|\bproject)\s*[：:]?\s*[「“"]([^」”"]{2,32})[」”"]|[「“"]([^」”"]{2,32})[」”"]\s*(?:项目|project\b)|项目\s*[：:]\s*([\p{Han}a-z0-9-]{2,12})|\b([a-z][a-z0-9-]{1,30})\s*项目|(?:切换到|切到|换到|改为|转到|针对|对于|给|为|在|向)?([\p{Han}]{2,8})\s*项目|\bproject\s+([a-z][a-z0-9-]+)|\b([a-z][a-z0-9-]+)\s+project\b"#,
+        #"(?:项目|\bproject)\s*[：:]?\s*[「“"]([^」”"]{2,32})[」”"]|[「“"]([^」”"]{2,32})[」”"]\s*(?:项目|project\b)|项目\s*[：:]\s*([\p{Han}a-z0-9-]{2,12})|\b([a-z][a-z0-9-]{1,30})\s*项目|(?:切换到|切到|换到|改为|转到|针对|对于|给|为|在|向|替)?([\p{Han}]{2,8})\s*项目|\bproject(?:\s+|\s*[：:]\s*)([a-z][a-z0-9-]+)|\b([a-z][a-z0-9-]+)\s+project\b"#,
         options: .caseInsensitive)
     private static let versionPattern = try! NSRegularExpression(pattern:
         #"(?:(?<![a-z0-9])v(?:er\.?)?|\b(?:version|release|build)|版本|构建号)\s*[:：#]?\s*[0-9]+(?:[.][0-9a-z]+)*(?:[-+][0-9a-z]+(?:[.-][0-9a-z]+)*)?(?![a-z0-9])|(?<![0-9.])[0-9]+(?:\.[0-9]+){2,3}(?:[-+][0-9a-z]+(?:[.-][0-9a-z]+)*)?(?![a-z0-9.])|(?<![0-9.])[0-9]+(?:\.[0-9]+)?(?=\s*版)"#)
@@ -34,12 +34,12 @@ struct LocalMemorySignals {
     }
 
     private static let conditional = try! NSRegularExpression(pattern:
-        #"^\s*(?:(?:当|如果|若)?([^，,。；;：:\n]{2,72}?)(?:的时候|时)(?=\s*(?:[,，:：]|应|须|要|请|先|固定|总是|用|列|说明|记录))|(?:when|while|if|whenever|for)\s+([^,;:\n]{3,100})(?=\s*[,;:]))"#,
+        #"^\s*(?:(?:如果|假如|假设|若)\s*([^，,。；;：:\n]{2,72})(?=\s*[,，:：])|(?:当)?([^，,。；;：:\n]{2,72}?)(?:的时候|时)(?=\s*(?:[,，:：]|应|须|要|请|先|固定|总是|用|列|说明|记录))|(?:when|while|if|whenever|for)\s+([^,;:\n]{3,100})(?=\s*[,;:]))"#,
         options: .caseInsensitive)
 
     static func leadingCondition(in text: String) -> (premise: String, bodyStart: String.Index)? {
         guard let match = matches(conditional, in: text).first, let entire = Range(match.range, in: text),
-              let premise = (1...2).compactMap({ Range(match.range(at: $0), in: text) }).first else { return nil }
+              let premise = (1...3).compactMap({ Range(match.range(at: $0), in: text) }).first else { return nil }
         return (String(text[premise]), entire.upperBound)
     }
 
@@ -203,6 +203,8 @@ struct LocalMemorySignals {
             projects.insert(label)
         }
     }
+
+    mutating func includeProject(_ name: String) { projects.insert(name) }
 
     private static func disjoint(_ left: Set<String>, _ right: Set<String>) -> Bool {
         !left.isEmpty && !right.isEmpty && left.isDisjoint(with: right)
